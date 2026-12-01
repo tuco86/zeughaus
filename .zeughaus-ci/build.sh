@@ -75,6 +75,24 @@ stage_dir() {
     cp LICENSE-MIT LICENSE-APACHE "$stage/"
 }
 
+# The user's keychain search list as it is now, one path per line, for
+# `security list-keychains -d user -s $(keychain_list)` (paths of keychains
+# have no spaces). Other jobs on the host, of other repositories too, add
+# and remove their own keychains while this job runs, so the list is read
+# anew each time and never restored from a snapshot. Leaves out keychains
+# whose file is gone, and every zeughaus-signing keychain: only
+# build-darwin-arm64 signs, and a place runs one job at a time, so any
+# other one is the leftover of a job killed before its EXIT trap ran. The
+# loop keeps the pipeline's status 0 when nothing is left.
+keychain_list() {
+    security list-keychains -d user | sed 's/^ *"//; s/"$//' | while IFS= read -r kc; do
+        case $kc in
+            */zeughaus-signing.*) ;;
+            *) if [ -e "$kc" ]; then printf '%s\n' "$kc"; fi ;;
+        esac
+    done
+}
+
 # macOS keys a grant (Local Network, TCC) to a program's designated
 # requirement. An ad-hoc signature's requirement is one build's cdhash, so
 # every update would be a new program; a fixed identifier and certificate
@@ -90,9 +108,6 @@ macos_signing_begin() {
     fi
     signing_dir=$(mktemp -d "${TMPDIR:-/tmp}/zeughaus-signing.XXXXXX")
     signing_kc="$signing_dir/signing.keychain-db"
-    # Drops a keychain an earlier job left in the search list when it was
-    # killed before its EXIT trap ran.
-    signing_saved=$(security list-keychains -d user | sed 's/^ *"//; s/"$//' | grep -v '/zeughaus-signing\.' || true)
     # The CI stops a job with SIGTERM, and sh runs the EXIT trap only on exit.
     trap macos_signing_end EXIT
     trap 'exit 143' TERM
@@ -109,8 +124,8 @@ macos_signing_begin() {
     rm -f "$signing_dir/signing.p12"
     # cargo and build scripts never see the secrets.
     unset ZEUGHAUS_MACOS_SIGNING_P12 ZEUGHAUS_MACOS_SIGNING_PASSWORD kc_pw
-    # One path per field, so $signing_saved stays unquoted.
-    security list-keychains -d user -s "$signing_kc" $signing_saved
+    # Unquoted: one path per field.
+    security list-keychains -d user -s "$signing_kc" $(keychain_list)
     # All identities, not only valid ones: the self-signed certificate is
     # untrusted, so `-v` would hide it.
     ZEUGHAUS_CODESIGN_IDENTITY=$(security find-identity -p codesigning "$signing_kc" | awk '$1 == "1)" {print $2; exit}')
@@ -123,10 +138,11 @@ macos_signing_begin() {
     echo "signing with certificate $ZEUGHAUS_CODESIGN_IDENTITY"
 }
 
-# Puts the keychain search list back and deletes the job's keychain.
+# Deletes the job's keychain and takes it out of the search list, leaving
+# the keychains of other jobs in it.
 macos_signing_end() {
-    security list-keychains -d user -s $signing_saved
     security delete-keychain "$signing_kc" 2>/dev/null || true
+    security list-keychains -d user -s $(keychain_list)
     rm -rf "$signing_dir"
 }
 
