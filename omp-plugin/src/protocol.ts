@@ -1,6 +1,6 @@
 // The CI's `/ci` API as this plugin speaks it (zeughaus-link/src/ci.rs): the requests and replies
 // it uses, their limits, which requests may be asked twice, and where the CI and this machine's
-// client key are named (zeughaus-link/src/credentials.rs, zeughaus-runner/src/mcp/client.rs).
+// client key are named (zeughaus-link/src/credentials.rs, zeughaus-cli/src/mcp/client.rs).
 // Pure: no fs, no process, no network.
 
 import { posix, win32 } from "node:path";

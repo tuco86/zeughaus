@@ -34,9 +34,9 @@ New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -PropertyType S
     -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" | Out-Null
 
 # Editors and the CI's relay reach the runner over WireGuard only.
-$exe = Join-Path $Root 'bin\zeughaus-runner.exe'
-Get-NetFirewallRule -DisplayName 'zeughaus-runner' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-NetFirewallRule -DisplayName 'zeughaus-runner' -Direction Inbound -Action Allow -Program $exe `
+$exe = Join-Path $Root 'bin\zeughausd.exe'
+Get-NetFirewallRule -DisplayName 'zeughausd' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+New-NetFirewallRule -DisplayName 'zeughausd' -Direction Inbound -Action Allow -Program $exe `
     -RemoteAddress 10.8.0.0/24 -Profile Any | Out-Null
 
 # The runner as a task at boot, under this account without a stored password
@@ -51,7 +51,7 @@ Set-Content -Path $wrapper -Encoding ascii -Value @(
     '@echo off',
     ':loop',
     "for %%F in (`"$log`") do if %%~zF GTR 10485760 move /y `"$log`" `"$log.1`" >nul",
-    "`"$exe`" --state-dir `"$state`" --feed-addr $FeedAddr >> `"$log`" 2>&1",
+    "`"$exe`" worker --state-dir `"$state`" --feed-addr $FeedAddr >> `"$log`" 2>&1",
     'ping -n 6 127.0.0.1 >nul',
     'goto loop'
 )
@@ -60,7 +60,7 @@ $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType S4U -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -StartWhenAvailable
-Register-ScheduledTask -TaskName 'zeughaus-runner' -Action $action -Trigger $trigger `
+Register-ScheduledTask -TaskName 'zeughausd' -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings -Force | Out-Null
 
 Write-Output "set up $Root for $account, endpoint $FeedAddr"

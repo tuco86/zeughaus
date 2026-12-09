@@ -1,5 +1,5 @@
-// What the plugin asks the CI, one function per question it used to put to a `zeughaus-runner
-// ci` subcommand (zeughaus-runner/src/mcp/mod.rs, `ci_answer`): the requests, and the text the
+// What the plugin asks the CI, one function per question it used to put to a `zeughaus-cli
+// ci` subcommand (zeughaus-cli/src/mcp/mod.rs, `ci_answer`): the requests, and the text the
 // runner would have printed around the reply.
 
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";

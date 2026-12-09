@@ -1,4 +1,4 @@
-//! `zeughaus-runner mcp`: the CI and manual job runs as tools of an agent.
+//! `zeughaus-cli mcp`: the CI and manual job runs as tools of an agent.
 //!
 //! A Model Context Protocol server on stdio, started by the agent that uses
 //! it and living as long as its session. It executes nothing and holds no
@@ -15,7 +15,7 @@
 //! Nothing but protocol messages may reach stdout, so every log line goes to
 //! stderr.
 //!
-//! `zeughaus-runner ci` puts two of these questions to the same CI for a
+//! `zeughaus-cli ci` puts two of these questions to the same CI for a
 //! script that is no MCP client; [`cli`] answers them on stdout.
 //!
 //! - [`rpc`]: the JSON-RPC framing and the calls running in parallel;
@@ -60,7 +60,7 @@ pub fn run(args: &[String], state_dir: &Path) -> ExitCode {
     let ci = match parse_args(args) {
         Ok(ci) => ci,
         Err(e) => {
-            eprintln!("[mcp] {e}\nusage: zeughaus-runner [--state-dir <dir>] mcp [--ci <url>]");
+            eprintln!("[mcp] {e}\nusage: zeughaus-cli [--state-dir <dir>] mcp [--ci <url>]");
             return ExitCode::FAILURE;
         }
     };
@@ -114,7 +114,7 @@ fn parse_args(args: &[String]) -> Result<Option<String>, String> {
     }
 }
 
-/// What `zeughaus-runner ci` exits with when it has no answer, so that a
+/// What `zeughaus-cli ci` exits with when it has no answer, so that a
 /// script can tell the cases apart: the arguments or the directory were
 /// wrong, the CI could not be asked, the CI has no such repository.
 const EXIT_BAD_INPUT: u8 = 1;
@@ -123,7 +123,7 @@ const EXIT_NOT_A_REPOSITORY: u8 = 3;
 /// `ci wait` only: a running job reached a multiple of its expected time.
 const EXIT_LATE: u8 = 4;
 
-/// `zeughaus-runner ci <subcommand>`: one question to
+/// `zeughaus-cli ci <subcommand>`: one question to
 /// the CI, answered on stdout, for a script that is no MCP client (an
 /// agent's extension asks them at session start, after a push and when a
 /// plan is saved). The CI is dialled as `mcp` does without `--ci`, and the
@@ -223,7 +223,7 @@ pub fn cli(args: &[String], state_dir: &Path) -> ExitCode {
     }
 }
 
-/// What `zeughaus-runner ci` was asked.
+/// What `zeughaus-cli ci` was asked.
 #[derive(Debug, PartialEq, Eq)]
 enum CiCommand {
     Repo {

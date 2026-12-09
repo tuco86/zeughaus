@@ -1,4 +1,4 @@
-//! `zeughaus-runner claude login|status|token`: the CI's Claude sign-in,
+//! `zeughaus-cli claude login|status|token`: the CI's Claude sign-in,
 //! from the machine the browser runs on, and its current access token.
 //!
 //! `login` asks the CI to start a sign-in (`CiRequest::ClaudeStart`: the CI
@@ -31,7 +31,7 @@ const WAIT: Duration = Duration::from_secs(600);
 /// The most of a request line and headers read.
 const MAX_HEAD: usize = 16 << 10;
 
-const USAGE: &str = "usage: zeughaus-runner claude login [--ci <url>] [--no-browser] | \
+const USAGE: &str = "usage: zeughaus-cli claude login [--ci <url>] [--no-browser] | \
                      status [--ci <url>] | token [--ci <url>]";
 
 pub fn run(args: &[String], state_dir: &Path) -> ExitCode {
@@ -154,7 +154,7 @@ fn status(ci: Option<String>, state_dir: &Path) -> Result<String, String> {
             claude.ends.saturating_sub(now) / 86_400,
             claude.expires.saturating_sub(now) / 60
         ),
-        None => "signed out; `zeughaus-runner claude login` signs in".to_owned(),
+        None => "signed out; `zeughaus-cli claude login` signs in".to_owned(),
     };
     if let Some(error) = claude.error {
         line.push_str(&format!("\nlast error: {error}"));

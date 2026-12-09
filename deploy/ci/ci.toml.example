@@ -90,9 +90,9 @@ timeout_seconds = 5
 # hook_url = "https://ci.doodleshnookie.net/hook"
 
 # The Claude subscription the CI holds (Claude Code's OAuth client), signed
-# in with `zeughaus-runner claude login` on a machine with a browser. It
+# in with `zeughaus-cli claude login` on a machine with a browser. It
 # keeps the refresh and access tokens in [secrets]' document and hands the
-# access token out over /ci (`zeughaus-runner claude token`). Adding it
+# access token out over /ci (`zeughaus-cli claude token`). Adding it
 # takes a restart.
 # [claude]
 # account = "owner@example.org"

@@ -880,7 +880,7 @@ impl Toolbox {
     }
 
     /// The late report of one running job, measured against the CI's
-    /// expected time, for `zeughaus-runner ci overdue`.
+    /// expected time, for `zeughaus-cli ci overdue`.
     pub(super) async fn late_report(
         &self,
         repo: &str,
@@ -1537,7 +1537,7 @@ fn waiting_text(pipeline: &PipelineView, job: Option<&str>, waited_seconds: u64)
     let mut text = pipeline_text(pipeline);
     text.push_str(&format!(
         "still running after {waited_seconds} s; call ci_wait again with repo={} number={}{job_arg}\n\
-         to keep working meanwhile, run `zeughaus-runner ci wait {} {}{job_operand}` as a \
+         to keep working meanwhile, run `zeughaus-cli ci wait {} {}{job_operand}` as a \
          background command; it answers once the pipeline has settled\n",
         pipeline.repo, pipeline.number, pipeline.repo, pipeline.number
     ));
@@ -1693,7 +1693,7 @@ fn late_advice(view: &PipelineView, job: Option<&str>, given_minutes: Option<u64
     format!(
         "the CI stops it only at its timeout_minutes; to wait on call ci_wait repo={repo} \
          number={number}{job_arg}{minutes} (it answers again at the next multiple) or run \
-         `zeughaus-runner ci wait {repo} {number}{job_operand}` in the background; to stop it \
+         `zeughaus-cli ci wait {repo} {number}{job_operand}` in the background; to stop it \
          call ci_cancel repo={repo} number={number}\n"
     )
 }
@@ -2116,7 +2116,7 @@ fn definitions() -> Vec<Value> {
              as ci_pipeline does. Name the pipeline by number, or by the sha of its commit right \
              after a push: a pipeline that does not exist yet is waited for. With neither, it \
              waits for the pipeline of the working directory's HEAD. For a wait longer than a \
-             few minutes, run `zeughaus-runner ci wait <repo> <number>` as a background command \
+             few minutes, run `zeughaus-cli ci wait <repo> <number>` as a background command \
              instead and keep working. When a running job reaches a multiple of its expected \
              time it answers early, with the job's last lines and what else runs on its \
              machine; the CI stops a job only at its timeout_minutes.",
@@ -3695,7 +3695,7 @@ mod tests {
         assert_eq!(err, "no document #5 in demo");
     }
 
-    /// A `zeughaus-runner ci` client of the fake CI.
+    /// A `zeughaus-cli ci` client of the fake CI.
     fn ci_client(ci: &FakeCi) -> Arc<Client> {
         Arc::new(client_for(ci))
     }
@@ -3727,7 +3727,7 @@ mod tests {
         assert!(
             text.ends_with(
                 "still running after 0 s; call ci_wait again with repo=demo number=4 \
-                     job=build\nto keep working meanwhile, run `zeughaus-runner ci wait demo 4 \
+                     job=build\nto keep working meanwhile, run `zeughaus-cli ci wait demo 4 \
                      build` as a background command; it answers once the pipeline has settled\n"
             ),
             "{text}"
@@ -4191,7 +4191,7 @@ mod tests {
             assert!(
                 text.ends_with(
                     "still running after 1 s; call ci_wait again with repo=demo number=1\n\
-                     to keep working meanwhile, run `zeughaus-runner ci wait demo 1` as a \
+                     to keep working meanwhile, run `zeughaus-cli ci wait demo 1` as a \
                      background command; it answers once the pipeline has settled\n"
                 ),
                 "{text}"
@@ -4850,7 +4850,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(unborn.parent().unwrap());
         }
 
-        // `zeughaus-runner ci` is tested here because the fake CI is: what a
+        // `zeughaus-cli ci` is tested here because the fake CI is: what a
         // script gets, and the exit code that goes with it.
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10,7 +10,7 @@
 // - claims the tickets a plan includes when the plan is executed from omp's own review;
 // - in a session a master started on a ticket (`ZEUGHAUS_PLAN=<repo>#<n>`), ends the session
 //   once that ticket is done and the agent is idle, so the master goes on with the next one;
-// - in a session `zeughaus-runner plan` started (`ZEUGHAUS_PLAN_SESSION=<repo>`, with
+// - in a session `zeughaus-cli plan` started (`ZEUGHAUS_PLAN_SESSION=<repo>`, with
 //   `ZEUGHAUS_TICKET=<n>` for a ticket), supplies the plan mode: its prompt, a read-only working
 //   tree and a turn-end reminder; the `submit_plan` tool stores the plan on the ticket for the
 //   user's review in zeughaus (with this session's file, which a Refine resumes) and ends the
@@ -39,7 +39,7 @@
 //
 // Every exchange with the CI is a request on its weida API (`/ci`, client.ts and calls.ts), made
 // as this machine's editor (`client.pem` of the zeughaus state directory); only git, get-secret
-// and `zeughaus-runner claude` run as programs.
+// and `zeughaus-cli claude` run as programs.
 //
 // The factory only registers: `omp plugin install` runs it against a throwaway API, so it must
 // do no work at load. Every handler skips subagents, which have prompts of their own, except the
@@ -217,9 +217,9 @@ interface Watch {
   claimed: boolean;
 }
 
-const RUNNER = "zeughaus-runner";
+const CLI = "zeughaus-cli";
 const CONTEXT_TIMEOUT_MS = 15_000;
-// The runner waits up to ten minutes for the browser to come back.
+// `zeughaus-cli claude login` waits up to ten minutes for the browser to come back.
 const CLAUDE_LOGIN_TIMEOUT_MS = 11 * 60_000;
 const FIND_TIMEOUT_MS = 10_000;
 const GIT_TIMEOUT_MS = 10_000;
@@ -261,11 +261,11 @@ async function exec(
   }
 }
 
-/** Why `zeughaus-runner` gave no answer. */
+/** Why `zeughaus-cli` gave no answer. */
 function failure(r: Exec, what: string): string {
-  if (r.code === 127) return `${RUNNER} not found`;
+  if (r.code === 127) return `${CLI} not found`;
   const line = r.stderr.split("\n").find((l) => l.trim() !== "");
-  return line?.trim() || (r.killed ? `${what} timed out` : `${RUNNER} exited with ${r.code}`);
+  return line?.trim() || (r.killed ? `${what} timed out` : `${CLI} exited with ${r.code}`);
 }
 
 const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -1209,14 +1209,14 @@ export default function zeughausCi(pi: Pi): void {
   /**
    * The CI's Claude sign-in, which every omp's Anthropic token comes from:
    * its state, or with `login` a sign-in through this machine's browser
-   * (`zeughaus-runner claude login` takes claude.ai's redirect on
+   * (`zeughaus-cli claude login` takes claude.ai's redirect on
    * localhost:54545 and hands it to the CI).
    */
   const claude = async (ctx: CommandCtx, login: boolean): Promise<void> => {
     if (login) ctx.ui.notify("signing the CI in to Claude: finish in the browser", "info");
     const r = await exec(
       pi,
-      RUNNER,
+      CLI,
       ["claude", login ? "login" : "status"],
       ctx.cwd,
       login ? CLAUDE_LOGIN_TIMEOUT_MS : CONTEXT_TIMEOUT_MS,

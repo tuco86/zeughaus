@@ -3,8 +3,8 @@
 # machine = "wohnzimmer"
 # timeout_minutes = 180
 # ///
-# The windows-amd64 release archive: editor and runner built on the Windows
-# runner, zipped into the job's output for publish.sh.
+# The windows-amd64 release archive: editor, daemon and command line built
+# on the Windows runner, zipped into the job's output for publish.sh.
 . (Join-Path $env:CI_WORKSPACE '.zeughaus-ci\windows.ps1')
 
 # The workspace version names the archive and its top directory.
@@ -17,13 +17,13 @@ if (-not $version) {
     exit 1
 }
 
-Run 'cargo' @('build', '--locked', '--release', '-p', 'zeughaus', '-p', 'zeughaus-runner')
+Run 'cargo' @('build', '--locked', '--release', '-p', 'zeughaus', '-p', 'zeughausd', '-p', 'zeughaus-cli')
 
 $name = "zeughaus-$version-windows-amd64"
 $stage = Join-Path (Join-Path $cache 'stage') $name
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-foreach ($file in 'zeughaus.exe', 'zeughaus-runner.exe') {
+foreach ($file in 'zeughaus.exe', 'zeughausd.exe', 'zeughaus-cli.exe') {
     Copy-Item (Join-Path $env:CARGO_TARGET_DIR "release\$file") $stage
 }
 Copy-Item 'LICENSE-MIT', 'LICENSE-APACHE' $stage
@@ -32,13 +32,15 @@ Copy-Item 'LICENSE-MIT', 'LICENSE-APACHE' $stage
 $share = Join-Path $stage 'share\deploy\windows'
 New-Item -ItemType Directory -Force -Path $share | Out-Null
 Copy-Item (Join-Path $env:CI_WORKSPACE 'deploy\windows\maintain.toml') $share
-# The pipeline number is written into the staged binary, not compiled in.
-$runner = Join-Path $stage 'zeughaus-runner.exe'
-Run (Join-Path $env:CARGO_TARGET_DIR 'release\zeughaus-runner.exe') @('release', 'stamp', $env:CI_PIPELINE, $runner)
-$answer = & $runner version
-if ($answer -ne "$version build $($env:CI_PIPELINE)") {
-    Write-Host "$runner version: $answer, expected $version build $($env:CI_PIPELINE)"
-    exit 1
+# The pipeline number is written into the staged binaries, not compiled in.
+$stamped = @((Join-Path $stage 'zeughausd.exe'), (Join-Path $stage 'zeughaus-cli.exe'))
+Run (Join-Path $env:CARGO_TARGET_DIR 'release\zeughaus-cli.exe') (@('release', 'stamp', $env:CI_PIPELINE) + $stamped)
+foreach ($binary in $stamped) {
+    $answer = & $binary version
+    if ($answer -ne "$version build $($env:CI_PIPELINE)") {
+        Write-Host "$binary version: $answer, expected $version build $($env:CI_PIPELINE)"
+        exit 1
+    }
 }
 
 # Windows' bsdtar rather than Compress-Archive: Windows PowerShell 5.1 writes

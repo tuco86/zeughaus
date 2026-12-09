@@ -1,4 +1,4 @@
-//! `zeughaus-runner tidy [--dry-run] [--list]`: keeps the checkouts of the
+//! `zeughaus-cli tidy [--dry-run] [--list]`: keeps the checkouts of the
 //! CI's repositories on this host in shape. A maintenance task runs it.
 //!
 //! The repositories are the ones the CI lists. For each, the checkouts are
@@ -41,7 +41,7 @@ const CHECKOUT_IDLE: Duration = Duration::from_secs(72 * 3_600);
 const REFLOG_ACTION: &str = "zeughaus-tidy";
 /// The first line of the `CACHEDIR.TAG` cargo writes into its `target/`.
 const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
-const USAGE: &str = "usage: zeughaus-runner tidy [--dry-run] [--list]";
+const USAGE: &str = "usage: zeughaus-cli tidy [--dry-run] [--list]";
 
 pub fn run(args: &[String], state_dir: &Path) -> ExitCode {
     let (mut dry_run, mut list) = (false, false);

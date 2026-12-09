@@ -23,7 +23,7 @@ under "Not built", so that nothing above that heading is aspirational.
         |                              |
         v                              v
  +------------------+          +------------------+
- |  zeughaus-runner |          |  zeughaus-runner |
+ |  zeughausd       |          |  zeughausd       |
  |  holds its graph |   ...    |  (another host)  |
  |  executes it,    |          |                  |
  |  owns terminals  |          |                  |
@@ -31,7 +31,7 @@ under "Not built", so that nothing above that heading is aspirational.
 ```
 
 Two processes do the work, and the split is not optional. `zeughaus` is an editor that
-never executes a node; `zeughaus-runner` is a headless process that does
+never executes a node; `zeughausd` is a headless process that does
 nothing else. That is what makes every editor -- the one on the same machine,
 one on another continent, one in a browser -- the same thing, a remote view,
 and what keeps a side effect from happening twice: a screen capture fires once
@@ -45,7 +45,7 @@ There is no central store. Everything travels over one weida link per runner
 - **The graph (`/graph`, `zeughaus-link/src/graph.rs`)** is the document: nodes
   (id, type_id, display_name, x, y, params as JSON, parent) and edges (id,
   from_node, from_pin, to_node, to_pin), and nothing a pass produces. The
-  runner holds it (`zeughaus-runner/src/graphs.rs`). An editor sends
+  runner holds it (`zeughausd/src/graphs.rs`). An editor sends
   `Attach { major }` (protocol major `GRAPH_MAJOR`, currently 1) as the first
   frame and gets `Attached { revision, document }`, then a stream of
   `Changed { revision, change }` (`NodeUpsert`, `NodeRemove`, `EdgeInsert`,
@@ -119,7 +119,7 @@ until `wg0` is up at boot, and the service manager retries.
 | `zeughaus-link` | the runner<->editor protocol over weida: paths, graph, feed, events, snapshot, triggers, run files, hold, the CI view, the runner<->CI enlist protocol, and the credentials both ends present | native |
 | `zeughaus-mux` | terminal mux wire model: stable ids, workspace topology, rows/deltas, bounded codec, client-side `TerminalView` | yes |
 | `zeughaus-terminal` | the terminal engine: PTYs (`portable-pty`) and a pinned `wezterm-term` in the runner; byte-fed sessions and the read-only stream in both runner and CI | native |
-| `zeughaus-runner` | the executing process: graph document, executor, weida listener, feed server, mux service, job host, and the executor of the CI jobs it is assigned |
+| `zeughausd` | the executing process: graph document, executor, weida listener, feed server, mux service, job host, and the executor of the CI jobs it is assigned |
 | `zeughaus-ci` | the CI service: pipelines, scheduler, webhook intake, runner registry, stored transcripts; executes nothing |
 | `zeughaus` | the editor | native + wasm32 |
 | `iced_terminal` | terminal widget: one wgpu primitive per pane, input to `TerminalCommand`s, bundled font | native |
@@ -206,7 +206,7 @@ it (a table's field list).
 periodically; the host schedules it. `flow.timer` is that clock: without one
 upstream, a capture node produces one frame and stops.
 
-## 5. Execution (`zeughaus-runtime`, host loop in `zeughaus-runner`)
+## 5. Execution (`zeughaus-runtime`, host loop in `zeughausd`)
 
 `GraphExecutor` owns the graph and the node instances; every mutation goes
 through it (`add_node`, `add_edge`, `remove_node`, `disconnect_edge`,
@@ -238,7 +238,7 @@ once per graph revision. Semantics:
   last output into the edge and dirties only the target's subtree, so a node
   with side effects does not re-fire because someone drew a wire.
 
-The runner's loop (`zeughaus-runner/src/runner.rs`) applies document changes to the
+The runner's loop (`zeughausd/src/runner.rs`) applies document changes to the
 executor, diffing parameters against what it last applied so a drag (which
 changes the node) does not rerun a node; serves clocked nodes; runs a pass;
 publishes what changed since the last publish (outputs, cleared pins, errors,
@@ -348,7 +348,7 @@ winit 0.30, which iced 0.14 pins, makes `set_window_icon` a no-op there, and
 `xdg_toplevel_icon_v1` -- the protocol that carries an icon per toplevel, and
 which KWin implements -- is supported from winit 0.31. Until iced moves, a
 Wayland compositor finds the icon through the desktop entry
-`zeughaus-runner install desktop` writes, named after the window's `app_id`. macOS has no
+`zeughausd install desktop` writes, named after the window's `app_id`. macOS has no
 window icon at all: the icon of an app is the Dock's, and macOS reads it from
 the `Info.plist` of the bundle the app runs in. `deploy/macos-app.sh` is that
 bundle -- `deploy/macos/Info.plist` and an icns `render.py` draws at the ten
@@ -447,7 +447,7 @@ removing a field drops the column.
 The runner is also a terminal multiplexer, in the shape of WezTerm's mux and
 without its code: `portable-pty` spawns the child, a pinned `wezterm-term`
 parses its output into a canonical screen with stable row indices and change
-sequence numbers (`zeughaus-terminal`), and `zeughaus-runner/src/mux` serves
+sequence numbers (`zeughaus-terminal`), and `zeughausd/src/mux` serves
 that screen to every editor over one `/mux` path. PTY bytes never leave the
 runner; what travels is `zeughaus-mux`'s wire model: rows as spans with
 wire-stable styles, deltas of the rows that changed since the sequence number
@@ -525,7 +525,7 @@ for ten seconds so a redial does not turn a shell read-only. Closing a pane
 kills its child; closing an editor window does not.
 
 **Shims and restart.** On unix every terminal's PTY and child live in a shim
-process, the runner binary started as `zeughaus-runner shim
+process, the runner binary started as `zeughausd shim
 <state-dir>/terminals/<id>` (`zeughaus-terminal/src/shim`). It detaches into
 a session of its own, starts the profile from `spec.json`, writes the
 terminal's WAL, keeps the last 4 MiB of output, and serves one session at a time on `sock`
@@ -617,7 +617,7 @@ results keyed by (pin, tier, sequence).
 | what | where |
 |---|---|
 | runners to dial | the local runner's `<state-dir>/endpoint` (written by the runner at start) plus `remotes = ["weida://..."]` in `<state-dir>/zeughaus.toml`; both are re-read when they change. A graph lives on the runner it was created on and in its `<state-dir>/graphs/<id>.zgh` |
-| feed/listener bind | `zeughaus-runner --feed-addr <host:port>`; default loopback with an OS-chosen port, so two runners on one host do not collide |
+| feed/listener bind | `zeughausd --feed-addr <host:port>`; default loopback with an OS-chosen port, so two runners on one host do not collide |
 | credentials | `--state-dir <path>` on the runner, else `ZEUGHAUS_STATE_DIR`, else XDG state; a remote editor needs `client.pem` copied into its own state directory |
 | editor preferences | `<state-dir>/editor.toml` (`theme`, `tabs`), written by the editor when they change; `<state-dir>/themes/*.toml` are WezTerm colour schemes offered as themes by file name |
 | capture backend | the portal is used when `WAYLAND_DISPLAY` is set |
@@ -626,7 +626,7 @@ results keyed by (pin, tier, sequence).
 | runs | `<state-dir>/runs/<run-id>/` holds `wal` (a run from before the WAL: `log`), `exit` and `artifacts/` of every job run this runner executed; `--keep-runs <n>` (default 50) is how many successful runs stay, pruned when a run starts; failed runs and runs without an exit record are never pruned |
 | terminals | `<state-dir>/terminals/<id>/` (`spec.json`, `sock`, `shim.log`, a shell's `wal` and `wal.1`) per live terminal, `<state-dir>/workspace.json` for the tabs a restarted runner restores |
 | editor restart | `SIGUSR1` writes `<state-dir>/restore-<pid>.json` (window size and maximized state, active tab, focused pane and collapsed sections and groups by runner, cameras, node sizes, selection, an open palette with its input, a rename in progress, terminal scroll-back, nested views open in a section without a runner, the scratch document without a runner) and `exec`s the editor, which reads and deletes it through `ZEUGHAUS_RESTORE`. The window's position is not restored: a Wayland client can neither read nor set it |
-| deployment | A host is bootstrapped once by `deploy/bootstrap.sh <profile>` (or a `deploy/setup-*.sh` that ends in it) and then updates itself (section 14, **Releases and the updater**). The `desktop` profile (`zeughaus-runner install desktop`) puts the binaries in `~/.cargo/bin`, the systemd user unit `zeughaus-runner` (`KillMode=process`: the shims outlive the runner process; `reload` is `SIGUSR1`), and `~/.local/share/applications/net.doodleshnookie.Zeughaus.desktop` with its icon, which is how a Wayland compositor shows the editor's icon. Where `systemd-run --user --scope true` succeeds at start, the runner starts every shim in a transient scope of its own, so systemd-oomd, which kills whole cgroups, takes one terminal instead of the unit with every shell |
+| deployment | A host is bootstrapped once by `deploy/bootstrap.sh <profile>` (or a `deploy/setup-*.sh` that ends in it) and then updates itself (section 14, **Releases and the updater**). The `desktop` profile (`zeughausd install desktop`) puts the binaries in `~/.cargo/bin`, the systemd user unit `zeughausd` (`KillMode=process`: the shims outlive the runner process; `reload` is `SIGUSR1`), and `~/.local/share/applications/net.doodleshnookie.Zeughaus.desktop` with its icon, which is how a Wayland compositor shows the editor's icon. Where `systemd-run --user --scope true` succeeds at start, the runner starts every shim in a transient scope of its own, so systemd-oomd, which kills whole cgroups, takes one terminal instead of the unit with every shell |
 | self-update | `<state-dir>/update.toml` (`channel`, optional `url`) turns the updater of the runner and of the CI on (section 14, **Releases and the updater**); every host has one, on `dev`. It works in `<state-dir>/updates/<build>/` and keeps its trial state in `<state-dir>/updates/state.json`; `<state-dir>/install.toml` (`profile`, `bin_dir`, optional `feed_addr`) says which files of the release's `share/` it rewrites for a new build. Without `update.toml` nothing is checked or fetched |
 | maintenance | `<state-dir>/maintain.toml` (`[[task]]`: `name`, `command` argv, `every_minutes`, `timeout_minutes`, default 30) lists tasks the runner runs itself (section 13, **Maintenance**); `<state-dir>/maintain/<name>.json` records each one's last start. Without the file nothing runs |
 
@@ -649,7 +649,7 @@ results keyed by (pin, tier, sequence).
   paced over an optional duration, so a one-command `drag` behaves like a
   hand; `record`/`record-stop` pipe frames at 30 fps through `ffmpeg` into
   an MP4 with the pointer painted in, for showing a change in a PR.
-- Shims: `zeughaus-runner/tests/shim.rs` starts real shims through the
+- Shims: `zeughausd/tests/shim.rs` starts real shims through the
   runner binary: a shell survives its session and is reattached with its
   screen, and the replay is bounded to the newest 4 MiB.
 - Terminal: engine tests (`zeughaus-terminal`) for styles, Unicode, alternate
@@ -687,7 +687,7 @@ carried text -- a `trigger` payload, or a string on `run` --
 `ZEUGHAUS_PAYLOAD`. The mux stays argv-free: no `TopologyCommand` carries
 a command, the graph does. The plugin defines `ProcessHost` (`held`,
 `new_run_dir`, `spawn`); the runner implements it in
-`zeughaus-runner/src/jobs.rs` over its `MuxService`, the editor registers
+`zeughausd/src/jobs.rs` over its `MuxService`, the editor registers
 `JobPlugin::detached()`, which only contributes the catalog entry.
 
 **A run.** `JobHost::spawn` allocates `<state-dir>/runs/<id>/` (ids continue
@@ -746,19 +746,19 @@ it: the binary prints its usage instead.
 that becomes the node's `fire` parameter; a bare press sends none. They come
 through weida only: no HTTP listener and no polling in the runner.
 
-**The CLI** is the runner binary as a client (`zeughaus-runner/src/cli.rs`):
-`zeughaus-runner trigger <endpoint> <node-id> [payload]` pushes on
+**The CLI** is the runner binary as a client (`zeughausd/src/cli.rs`):
+`zeughaus-cli trigger <endpoint> <node-id> [payload]` pushes on
 `/triggers` marked `external`: the run it starts gets a tab in the runner's
 locked `Triggered` group, which only the runner fills and from which no tab
 is dragged and which exists only while it holds a tab (the next run creates
 it again); a press from an editor leaves its run detached. The group shows
 runs that are still going: a run's terminal closes when its program ends.
-`zeughaus-runner hold <endpoint> on|off` asks `/hold` and
+`zeughaus-cli hold <endpoint> on|off` asks `/hold` and
 prints the reply. `<endpoint>` is the pinned root URL a runner prints at
 start; the client identity comes from the state directory (`--state-dir`,
 `ZEUGHAUS_STATE_DIR`), so a script, a cron entry or a webhook relay is the
 same principal as an editor on that machine. No graph is involved.
-`zeughaus-runner mcp` is the subcommand that serves instead of asking once:
+`zeughaus-cli mcp` is the subcommand that serves instead of asking once:
 see "The CI over MCP" in section 14.
 
 **Project groups.** A plan session, a master and a work shell get a tab in
@@ -771,7 +771,7 @@ which stays for `Triggered`, so without a slot such a run lands there.
 Closing a tab of a locked group ends its run or session. A CI job's run is
 detached: it is watched through the CI's transcript. A work shell comes from
 the mux command `OpenProject { origin, branch }`: the runner starts
-`zeughaus-runner work <origin> --branch <branch>`, which clones
+`zeughaus-cli work <origin> --branch <branch>`, which clones
 `<work root>/<origin>` when it is missing (the work root is
 `$ZEUGHAUS_WORK`, else `~/work`) and becomes `$SHELL` there.
 
@@ -781,7 +781,7 @@ runner's user can open: the repositories each forge of `[projects]` in
 with `kind = "forgejo"` and its `url`, or `kind = "github"`, and `token`,
 the argv whose stdout is the token), a mirror of a repository on
 `primary` left out, plus every checkout under the work root
-(`zeughaus-runner/src/projects.rs`). A listing is kept 300 s unless the
+(`zeughausd/src/projects.rs`). A listing is kept 300 s unless the
 request asks for a refresh; a forge that fails adds a line to `errors`.
 
 **Agent status.** Every terminal the runner starts sees its id as
@@ -800,7 +800,7 @@ pinned notice for an agent that waits for its user while nobody looks at
 its terminal (resolved once it works again, ends or is looked at), and
 lists agents on the CI page's Overview.
 
-**Maintenance** (`zeughaus-runner/src/maintain.rs`). One thread reads
+**Maintenance** (`zeughausd/src/maintain.rs`). One thread reads
 `<state-dir>/maintain.toml` every 60 s, after 30 s at start; a file that
 does not parse or hold (bad or duplicate name, empty `command`, a period
 outside 1 to 10080 minutes, a deadline outside 1 to 1440) is logged once as
@@ -815,7 +815,7 @@ is refused, so a toolchain update never swaps files under a build. A task
 that does not end with code 0 is logged as `[maintain] <name>: exited N |
 timed out | killed; log <run>/wal` and sent as `RuntimeEvent::Alert` on the
 `machine` topic, which every editor shows as a notice.
-`zeughaus-runner maintain` prints one line per task from the files alone,
+`zeughaus-cli maintain` prints one line per task from the files alone,
 so it runs beside the serving runner: `<name>  every <m> min  <never | ok |
 exit N | timed out | killed | running>  <age> ago  <run dir>`.
 
@@ -825,7 +825,7 @@ exit N | timed out | killed | running>  <age> ago  <run dir>`.
 pipelines onto the runners that enlist into it and keeps their records and
 transcripts. It executes nothing. A runner executes: with an
 `<state-dir>/enlist.toml` it dials the CI and runs what it is assigned as
-jobs of its own `JobHost` (`zeughaus-runner/src/enlist/`). An editor lists CIs
+jobs of its own `JobHost` (`zeughausd/src/enlist/`). An editor lists CIs
 as `ci = ["<endpoint>"]` next to `remotes` in `zeughaus.toml`. In production:
 
 | host | process | Unix user | address | enlisted as |
@@ -1044,7 +1044,7 @@ pins the CI. Both sides log it: `[enlist] connected to <ci> as <name>`,
 `refused: <message>`, `lost: <cause>`.
 
 **A run on the runner** (`run.rs`). `Assign` is prepared on a thread of its
-own, after the runner is no longer held (`zeughaus-runner hold`):
+own, after the runner is no longer held (`zeughaus-cli hold`):
 
 1. Fetch the mirror `ci/mirrors/<repo>.git` (the CI's own copy is a separate
    one), check the commit is there, pin it as `refs/ci/<n>`. A manual run has
@@ -1082,7 +1082,7 @@ checks the commit out and runs `git clean -ffdq`, which keeps ignored files
 such as `target/`; `Wipe` runs `git clean -ffdxq`, which keeps nothing. Then
 it starts the job:
 
-- **Host:** directly, under `zeughaus-runner timeout <seconds> -- <program>`
+- **Host:** directly, under `zeughausd timeout <seconds> -- <program>`
   (a process group that gets `SIGTERM`, `SIGKILL` 60 s later, exit 124;
   macOS has no `timeout`). On a Windows runner `launch.ps1` replaces
   `launch.sh` and `inner.sh`: the same checkout, the secrets dot-sourced from
@@ -1497,7 +1497,7 @@ their options as pills, a box for an answer of the user's own and `Send`
 (`AskAnswer`); the same form stands over the docked terminal of the
 agent's row in Needs you, or alone for an ask whose agent has no row.
 The CI keeps asks in memory under a 30 s lease that the omp plugin, which
-posted the ask, renews by polling it (`zeughaus-runner ci ask` does the
+posted the ask, renews by polling it (`zeughaus-cli ci ask` does the
 same for a script); the
 first answer, an editor's or the terminal's, wins. Escape or a press on the scrim closes it; `New
 ticket` on the Board writes one in it. A card the CI moved to another
@@ -1555,7 +1555,7 @@ them (`SurfaceRef::Ci` stays in the wire type, unused). An editor's link to
 a CI takes no workspace, graph or feed of its own: only `/events`,
 `/snapshot`, `/ci` and `/mux`.
 
-**The CI over MCP** (`zeughaus-runner/src/mcp/`). `zeughaus-runner
+**The CI over MCP** (`zeughaus-cli/src/mcp/`). `zeughaus-cli
 [--state-dir <dir>] mcp [--ci <url>]` is one more client of `/ci`, for an
 agent: a Model Context Protocol server on stdin and stdout that the agent
 starts and keeps for its session. It executes nothing and holds no graph. It
@@ -1596,7 +1596,7 @@ pipeline, named by number or by the sha of its commit, or one job of it,
 looked at every 2 s until it has settled; a sha that matches nothing yet is
 waited for, and then followed by its number; at the end of the wait it
 says `still running after <s> s; call ci_wait again with repo=.. number=..`
-and names `zeughaus-runner ci wait <repo> <number>` for a background wait),
+and names `zeughaus-cli ci wait <repo> <number>` for a background wait),
 `ci_rerun` and `ci_run` (`CiRequest::Queue`: a push or nightly event of the
 default branch, with the asker's `<user>@<host>` as its actor; both look
 for the pipeline the CI numbers for it for up to 30 s and answer with its
@@ -1620,7 +1620,7 @@ VM)` for a job on a machine, `cannot be placed: <why>`), the runners and
 machines and the platforms. Every tool that takes `repo` may omit it: the
 working directory's checkout is then resolved the same way (without the
 jobs) and its name kept for the session; `ci_wait` with neither `number`
-nor `sha` waits for the sha of that checkout's `HEAD`. `zeughaus-runner
+nor `sha` waits for the sha of that checkout's `HEAD`. `zeughaus-cli
 [--state-dir D] ci repo [--json] [<path>]` and `ci find [--json] <repo>
 <sha>` are the same two exchanges for a script (the `zeughaus-ci` omp
 plugin): `--json` prints `{"repo": RepoView, "text": ..}` or the
@@ -1666,7 +1666,7 @@ the user owns), removes image tags no pipeline uses (`podman rmi`,
 drops it, and a run's `inputs/` when the run ends. Image removal and the
 engine's prune collect blobs no tag references yet, which includes an image
 that a `build` is loading, so a container job builds its image under
-`zeughaus-runner image-lock <state-dir>/ci/images.lock -- <build>` (a shared
+`zeughausd image-lock <state-dir>/ci/images.lock -- <build>` (a shared
 `flock`) and the removal takes that file exclusively; it skips while a build
 holds it, and the end of the next container run prunes instead.
 
@@ -1722,12 +1722,12 @@ Windows) into `CI_OUTPUT`, with the workspace version, `LICENSE-*` and a
 `share/` directory in a top directory `zeughaus-<version>-<platform>/`.
 `share/` holds repository files under their repository paths, which `install`
 and the refresh after an update read instead of the checkout (`stage_share`
-in `build.sh`): on Linux `deploy/zeughaus-runner.service`,
+in `build.sh`): on Linux `deploy/zeughausd.service`,
 `deploy/net.doodleshnookie.Zeughaus.desktop`,
-`zeughaus/assets/icon/zeughaus.svg`, `deploy/runner/zeughaus-runner.service`,
+`zeughaus/assets/icon/zeughaus.svg`, `deploy/runner/zeughausd.service`,
 `deploy/runner/ssh_config`, `deploy/ci/zeughaus-ci.service` and
 `vm/win11/{vm.sh,autounattend.xml,setup.ps1,firstboot.ps1,toolchain.ps1,prepare.ps1}`;
-on `darwin-arm64` `deploy/macos/net.doodleshnookie.zeughaus-runner.plist`; on
+on `darwin-arm64` `deploy/macos/net.doodleshnookie.zeughausd.plist`; on
 `windows-amd64` `deploy/windows/maintain.toml`. They are files of the archive
 and not `include_str!`, because every crate is published and a package
 cannot include files outside its directory. The build number
@@ -1735,7 +1735,7 @@ cannot include files outside its directory. The build number
 rebuild every unit that read it in the shared workspace. The binary carries
 a 20-digit slot of zeros instead (`BUILD_SLOT` in
 `zeughaus-update/src/manifest.rs`), and the build job writes the number into
-the staged copies with `zeughaus-runner release stamp <n> <file>...`
+the staged copies with `zeughaus-cli release stamp <n> <file>...`
 (`stamp_build` in `build.sh`, which signs them again on macOS and checks
 that each answers `version` with the number). A binary nobody stamped has
 build 0. Per platform one check job, `check-<platform>`, `needs` the build
@@ -1779,8 +1779,8 @@ tag and the nightly round; a check job has no `on`, so it runs with the
 build it needs. A push to any other branch starts nothing, and no channel is
 named after a branch.
 
-`publish.sh` needs an aarch64 host: it extracts `zeughaus-runner` from the
-`linux-arm64` archive and runs `zeughaus-runner release bundle` over the
+`publish.sh` needs an aarch64 host: it extracts `zeughaus-cli` from the
+`linux-arm64` archive and runs `zeughaus-cli release bundle` over the
 four archives, then `release verify`. The directory it makes holds the
 archives, `manifest.json` (format 1: channel, build, version, commit, and
 per platform file, size and SHA-256), `manifest.sig` (the raw Ed25519
@@ -1798,7 +1798,7 @@ newest stay) for the nightly, `v<version>` with the version's CHANGELOG section
 as its body for a tag, a prerelease when the version has a `-`. The two
 secrets this needs are in the OpenBao document next to the others and
 granted to `push main`, `nightly` and `tag v*`: `ZEUGHAUS_UPDATE_KEY` (64 hex
-characters, the Ed25519 seed from `zeughaus-runner release keygen`) and
+characters, the Ed25519 seed from `zeughaus-cli release keygen`) and
 `ZEUGHAUS_GITHUB_TOKEN`. `publish.sh` reaches GitHub through a header file,
 never through argv.
 
@@ -1812,7 +1812,7 @@ download that is not signature-checked is `deploy/bootstrap.sh`'s first
 one, which trusts HTTPS to the update host and the archive's `SHA256SUMS`
 line.
 
-**The updater** (the `zeughaus-update` crate, which `zeughaus-runner` and
+**The updater** (the `zeughaus-update` crate, which `zeughausd` and
 `zeughaus-ci` both use; `Product::Runner` or `Product::Ci`) starts with the
 process when `<state-dir>/update.toml` exists. Its keys are `channel` and
 `url` (default `https://zeughaus.doodleshnookie.net/updates`); an unknown key
@@ -1884,7 +1884,7 @@ carries on). Starts are counted across the supervisors' restarts (systemd's
 about 3 to 5 s the 3 starts stay under systemd's default `StartLimitBurst`.
 A refused build is not installed again; a newer one is tried normally.
 
-`zeughaus-runner [--state-dir D] update status|rollback` and `zeughaus-ci
+`zeughausd [--state-dir D] update status|rollback` and `zeughaus-ci
 [--state-dir D] update status|rollback` read and undo the state. `status`
 prints `following <channel> at <url>` (or `not following a channel (no
 update.toml)`), `running build <own> (<version>)`, `installed <n>, previous
@@ -1892,16 +1892,16 @@ update.toml)`), `running build <own> (<version>)`, `installed <n>, previous
 restores the `.previous` files and records it as the automatic rollback does,
 but does not restart: it answers `rolled back to build <m>; restart the
 service to run it: <hint>`, the hint chosen by the `profile` in `install.toml`
-(`systemctl --user reload zeughaus-runner` for desktop, `sudo systemctl
---user -M zeughaus@ reload zeughaus-runner` for service, `launchctl kill
-SIGUSR1 gui/$(id -u)/net.doodleshnookie.zeughaus-runner` for macos,
-`schtasks /End /TN zeughaus-runner && schtasks /Run /TN zeughaus-runner` for
+(`systemctl --user reload zeughausd` for desktop, `sudo systemctl
+--user -M zeughaus@ reload zeughausd` for service, `launchctl kill
+SIGUSR1 gui/$(id -u)/net.doodleshnookie.zeughausd` for macos,
+`schtasks /End /TN zeughausd && schtasks /Run /TN zeughausd` for
 windows, `sudo systemctl --user -M zeughaus-ci@ restart zeughaus-ci` for ci);
 without a `.previous` it fails with `no previous build to go back to`. Both
 binaries also answer `version` with `<version> build <n>` without touching
 the state lock, which is what the preflight runs.
 
-**Install profiles and refresh.** `zeughaus-runner install
+**Install profiles and refresh.** `zeughausd install
 <desktop|macos|service|windows>` and `zeughaus-ci install ci` (`--channel`,
 `--from`, `--bin-dir`, `--feed-addr`, `--no-service`; the details are in
 `AGENTS.md`) write a host's binaries with the updater's own staged rename
@@ -2051,7 +2051,7 @@ over `/ci`, and nothing signs in per machine. It is Claude Code's
 public OAuth client (authorization code with PKCE S256, the scopes Claude
 Code asks for), whose only redirect is `http://localhost:54545/callback`
 (`zeughaus_link::CLAUDE_CALLBACK`), so the sign-in runs where the browser
-is: `zeughaus-runner claude login` (`zeughaus-runner/src/claude.rs`) binds
+is: `zeughaus-cli claude login` (`zeughaus-cli/src/claude.rs`) binds
 that port on IPv4 and IPv6, asks the CI over `/ci` for `ClaudeStart` (the
 CI keeps a state and verifier for 10 minutes and answers the claude.ai
 address), opens the browser, takes the first `GET /callback` and sends its
@@ -2067,7 +2067,7 @@ rotated refresh token and the new access token with its expiry back at
 once; a write that fails is kept in memory and retried the next minute. A
 start reads the access token too and goes on with it, so a restart (every
 update is one) renews nothing. A refresh revokes the previous access token,
-so no machine keeps a copy: `zeughaus-runner claude token` asks the CI
+so no machine keeps a copy: `zeughaus-cli claude token` asks the CI
 (`ClaudeToken`, an editor's request like `ClaudeStart`) and prints the
 current token, which omp's `models.yml` runs as its `apiKey` command. omp
 caches it and runs the command again after a 401, so a renewal costs one
@@ -2077,7 +2077,7 @@ days after it was made. `ClaudeView` in the overview carries the account,
 when the sign-in ends, the token's expiry and the last error; the editor's
 Overview lists it under Needs you while the CI is signed out, three days
 before the sign-in ends, or while renewing fails, and a press runs
-`zeughaus-runner claude login` beside the editor and reports the result as
+`zeughaus-cli claude login` beside the editor and reports the result as
 a notice; omp's plugin offers `/zeughaus claude [login]`.
 
 **Advice.** `[advice]` of `ci.toml` (a `model`, by default
@@ -2085,7 +2085,7 @@ a notice; omp's plugin offers `/zeughaus claude [login]`.
 with the Claude sign-in about a project that has not joined
 (`zeughaus-ci/src/advice.rs`). The
 editor asks its local runner on `/projects` for the facts
-(`ProjectsRequest::facts`, `zeughaus-runner/src/projects/facts.rs`: the
+(`ProjectsRequest::facts`, `zeughausd/src/projects/facts.rs`: the
 skills `omp skill list --json` finds there, its listing, the work checkout
 at `HEAD` with its top level, CI folders, manifests, README, remotes and
 last commit, or else what the forge's API says, with push mirrors and a
@@ -2135,7 +2135,7 @@ down: it holds the ticket's clone and omp session), the others on distinct
 connected runners with `ssh`, reserved for that master. A runner's labels are
 `ci.toml`'s plus `runner=`, `os=` and `arch=` from its offer. The CI sends
 the host `ToRunner::OpenSession` with a `SessionSpec`; the runner's agents
-(`zeughaus-runner/src/agents.rs`, Unix) open the session in a terminal of
+(`zeughausd/src/agents.rs`, Unix) open the session in a terminal of
 its mux and answer `SessionOpened` or `SessionFailed`, and a watcher per
 session reports `SessionEnded` from the terminal's end, which the mux
 remembers for closed terminals. A runner keeps its sessions in

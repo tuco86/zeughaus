@@ -12,7 +12,7 @@
 #   2. SHA256SUMS of that build, and the archive for this platform, checked
 #      against its line;
 #   3. the archive unpacked into a temporary directory;
-#   4. `<top>/zeughaus-runner install <profile> ...` (`zeughaus-ci` for the
+#   4. `<top>/zeughausd install <profile> ...` (`zeughaus-ci` for the
 #      profile `ci`), which puts the binaries, units and desktop files in
 #      place, starts the service and writes update.toml.
 #
@@ -22,7 +22,7 @@
 #
 # --channel defaults to dev, --url to https://zeughaus.doodleshnookie.net/updates;
 # --feed-addr is handed to `install` (required for `service`, see
-# `zeughaus-runner install`). The profiles `service` and `ci` use ~/state as
+# `zeughausd install`). The profiles `service` and `ci` use ~/state as
 # the state directory, as their units do.
 set -eu
 
@@ -67,7 +67,7 @@ esac
 if [ "$profile" = ci ]; then
     binary=zeughaus-ci
 else
-    binary=zeughaus-runner
+    binary=zeughausd
 fi
 
 tmp=$(mktemp -d)

@@ -2,7 +2,7 @@
 //! over `/ci`, in place of a login per machine (`[claude]` of `ci.toml`).
 //!
 //! The sign-in is Claude Code's own OAuth client (authorization code with
-//! PKCE), whose only redirect is `localhost`: `zeughaus-runner claude
+//! PKCE), whose only redirect is `localhost`: `zeughaus-cli claude
 //! login` on the owner's machine asks the CI to start one
 //! (`CiRequest::ClaudeStart`; the CI keeps state and verifier), opens the
 //! browser at claude.ai, takes the redirect on `localhost:54545` and hands
@@ -15,7 +15,7 @@
 //!
 //! A renewal revokes the previous access token, so the CI is the only one
 //! that holds the token and every machine asks it for the current one
-//! (`CiRequest::ClaudeToken`, `zeughaus-runner claude token`): an omp whose
+//! (`CiRequest::ClaudeToken`, `zeughaus-cli claude token`): an omp whose
 //! token was revoked asks again and gets the new one. The access token and
 //! its expiry are kept in the CI's document too, so a restart (every update
 //! is one) goes on with the token it had instead of renewing; a thread
@@ -331,7 +331,7 @@ impl Claude {
 
     fn signed_out(&self, state: &State) -> String {
         let why = state.error.as_deref().unwrap_or("not signed in");
-        format!("Claude: {why}; sign in with `zeughaus-runner claude login`")
+        format!("Claude: {why}; sign in with `zeughaus-cli claude login`")
     }
 }
 

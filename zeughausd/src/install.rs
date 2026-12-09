@@ -3,7 +3,7 @@
 //! runner updates itself from then on.
 //!
 //! ```text
-//! zeughaus-runner [--state-dir D] install <desktop|macos|service|windows>
+//! zeughausd [--state-dir D] install <desktop|macos|service|windows>
 //!     [--channel C] [--feed-addr A] [--bin-dir B] [--from DIR] [--no-service]
 //! ```
 //!
@@ -21,15 +21,15 @@ use std::process::Command;
 use zeughaus_update::Product;
 use zeughaus_update::host::{self, FileStep, InstallConfig};
 
-const USAGE: &str = "usage: zeughaus-runner [--state-dir D] install \
+const USAGE: &str = "usage: zeughausd [--state-dir D] install \
 <desktop|macos|service|windows> [--channel C] [--feed-addr A] [--bin-dir B] [--from DIR] \
 [--no-service]";
 
 /// The systemd user unit of the desktop and the service profile.
-const UNIT: &str = "zeughaus-runner.service";
+const UNIT: &str = "zeughausd.service";
 
 /// The launchd agent of the macos profile.
-const LABEL: &str = "net.doodleshnookie.zeughaus-runner";
+const LABEL: &str = "net.doodleshnookie.zeughausd";
 
 /// The address atik's runner serves on, which its editors and the CI name.
 const MACOS_FEED_ADDR: &str = "10.8.0.7:7443";
@@ -157,7 +157,7 @@ fn file_steps(profile: Profile, dirs: &Dirs) -> Vec<FileStep> {
     let step = |share, to, mode| FileStep { share, to, mode };
     match profile {
         Profile::Desktop => vec![
-            step("deploy/zeughaus-runner.service", dirs.unit(), 0o644),
+            step("deploy/zeughausd.service", dirs.unit(), 0o644),
             step(
                 "deploy/net.doodleshnookie.Zeughaus.desktop",
                 dirs.desktop_entry(),
@@ -166,7 +166,7 @@ fn file_steps(profile: Profile, dirs: &Dirs) -> Vec<FileStep> {
             step("zeughaus/assets/icon/zeughaus.svg", dirs.icon(), 0o644),
         ],
         Profile::Macos => vec![step(
-            "deploy/macos/net.doodleshnookie.zeughaus-runner.plist",
+            "deploy/macos/net.doodleshnookie.zeughausd.plist",
             dirs.plist(),
             0o644,
         )],
@@ -181,7 +181,7 @@ fn file_steps(profile: Profile, dirs: &Dirs) -> Vec<FileStep> {
                 0o600,
             ));
             steps.push(step(
-                "deploy/runner/zeughaus-runner.service",
+                "deploy/runner/zeughausd.service",
                 dirs.unit(),
                 0o644,
             ));
@@ -544,8 +544,8 @@ mod tests {
             (Path::new("/var/lib/zeughaus/.ssh/config"), 0o600)
         );
         assert_eq!(
-            find("deploy/runner/zeughaus-runner.service").to,
-            Path::new("/var/lib/zeughaus/.config/systemd/user/zeughaus-runner.service")
+            find("deploy/runner/zeughausd.service").to,
+            Path::new("/var/lib/zeughaus/.config/systemd/user/zeughausd.service")
         );
     }
 
@@ -564,12 +564,12 @@ mod tests {
         };
         let values = values(&dirs, Some("10.8.0.7:7443"));
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let plist = "<string>@BINDIR@/zeughaus-runner</string><string>@FEED_ADDR@</string>\
-                     <string>@LOGS@/zeughaus-runner.log</string><string>@BINDIR@:/usr/bin</string>";
+        let plist = "<string>@BINDIR@/zeughausd</string><string>@FEED_ADDR@</string>\
+                     <string>@LOGS@/zeughausd.log</string><string>@BINDIR@:/usr/bin</string>";
         assert_eq!(
             host::render(plist, &pairs),
-            "<string>/Users/u/.cargo/bin/zeughaus-runner</string><string>10.8.0.7:7443</string>\
-             <string>/Users/u/Library/Logs/zeughaus-runner.log</string>\
+            "<string>/Users/u/.cargo/bin/zeughausd</string><string>10.8.0.7:7443</string>\
+             <string>/Users/u/Library/Logs/zeughausd.log</string>\
              <string>/Users/u/.cargo/bin:/usr/bin</string>"
         );
         // Without a feed address its placeholder stays, visibly.
@@ -613,7 +613,7 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&root);
                 let release = root.join("release");
                 std::fs::create_dir_all(&release).unwrap();
-                let runner = release.join("zeughaus-runner");
+                let runner = release.join("zeughausd");
                 std::fs::write(
                     &runner,
                     "#!/bin/sh\n[ \"$1\" = version ] && echo '1.2.3 build 42'\n",
@@ -626,8 +626,8 @@ mod tests {
                 }
                 fx.share("deploy/runner/ssh_config", "Host win11\n");
                 fx.share(
-                    "deploy/runner/zeughaus-runner.service",
-                    "ExecStart=@BINDIR@/zeughaus-runner --feed-addr @FEED_ADDR@\n",
+                    "deploy/runner/zeughausd.service",
+                    "ExecStart=@BINDIR@/zeughausd --feed-addr @FEED_ADDR@\n",
                 );
                 fx
             }
@@ -685,8 +685,8 @@ mod tests {
                 .unwrap();
             assert_eq!(answer, "[install] service from build 42");
 
-            assert!(fx.text("home/bin/zeughaus-runner").contains("build 42"));
-            assert_eq!(fx.mode("home/bin/zeughaus-runner"), 0o755);
+            assert!(fx.text("home/bin/zeughausd").contains("build 42"));
+            assert_eq!(fx.mode("home/bin/zeughausd"), 0o755);
             assert_eq!(fx.text("home/lib/vm/win11/vm.sh"), "vm/win11/vm.sh body");
             assert_eq!(fx.mode("home/lib/vm/win11/vm.sh"), 0o755);
             assert_eq!(fx.mode("home/lib/vm/win11/autounattend.xml"), 0o644);
@@ -694,9 +694,9 @@ mod tests {
             assert_eq!(fx.mode("home/.ssh/config"), 0o600);
             let bin = fx.root.join("home/bin");
             assert_eq!(
-                fx.text("home/.config/systemd/user/zeughaus-runner.service"),
+                fx.text("home/.config/systemd/user/zeughausd.service"),
                 format!(
-                    "ExecStart={}/zeughaus-runner --feed-addr 10.8.0.10:7444\n",
+                    "ExecStart={}/zeughausd --feed-addr 10.8.0.10:7444\n",
                     bin.display()
                 )
             );
@@ -715,7 +715,7 @@ mod tests {
                 .install("service --feed-addr 10.8.0.10:7444 --no-service")
                 .unwrap_err();
             assert_eq!(err, "the release has no share/deploy/runner/ssh_config");
-            assert!(!fx.root.join("home/bin/zeughaus-runner").exists());
+            assert!(!fx.root.join("home/bin/zeughausd").exists());
             assert!(!fx.root.join("home/state/install.toml").exists());
 
             assert!(fx.install("service --no-service").is_err());

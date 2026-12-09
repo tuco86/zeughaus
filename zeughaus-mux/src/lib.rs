@@ -3,7 +3,7 @@
 //!
 //! Pure types and a bounded codec. Nothing in here opens a PTY, parses an
 //! escape sequence, draws a glyph or touches a socket; those live in
-//! `zeughaus-terminal` (runner), `zeughaus-runner/src/mux.rs` (service) and
+//! `zeughaus-terminal` (runner), `zeughausd/src/mux` (service) and
 //! `zeughaus/src/mux.rs` plus `zeughaus/src/terminal/` (editor), and they meet
 //! only here. The crate therefore has no dependency on tokio, iced, weida or
 //! WezTerm, and no type of theirs ever crosses this boundary: a

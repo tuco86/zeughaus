@@ -18,7 +18,7 @@ import {
   sessionText,
 } from "./text.ts";
 
-// The cases zeughaus-runner's and zeughaus-link's tests run against the Rust originals.
+// The cases zeughaus-cli's and zeughaus-link's tests run against the Rust originals.
 
 describe("describe", () => {
   for (const c of describeCases) {

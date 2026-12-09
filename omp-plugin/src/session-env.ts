@@ -9,7 +9,7 @@ export function masterPlan(): { repo: string; number: number } | undefined {
   return m ? { repo: m[1] as string, number: Number(m[2]) } : undefined;
 }
 
-/** `ZEUGHAUS_PLAN_SESSION=<repo>`, `ZEUGHAUS_TICKET=<n>`: a planning session `zeughaus-runner plan` started. */
+/** `ZEUGHAUS_PLAN_SESSION=<repo>`, `ZEUGHAUS_TICKET=<n>`: a planning session `zeughaus-cli plan` started. */
 export function planSession(): { repo: string; ticket?: number } | undefined {
   const repo = process.env.ZEUGHAUS_PLAN_SESSION ?? "";
   if (!/^[a-z0-9][a-z0-9-]*$/.test(repo)) return undefined;

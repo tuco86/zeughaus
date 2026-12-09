@@ -1,4 +1,4 @@
-// The plan mode of a session `zeughaus-runner plan` started: its system prompt. omp's own plan
+// The plan mode of a session `zeughaus-cli plan` started: its system prompt. omp's own plan
 // mode is not started there; the plugin enforces the read-only tree and offers `submit_plan`.
 
 /** The system prompt block of a plan session for `repo`, planning ticket `ticket` if given. */

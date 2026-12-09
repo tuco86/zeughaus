@@ -1,6 +1,6 @@
-# Maintenance tasks of the wohnzimmer runner; `zeughaus-runner install windows`
+# Maintenance tasks of the wohnzimmer runner; `zeughausd install windows`
 # writes this from the release to C:\zeughaus\state\maintain.toml, and every
-# update rewrites it. See zeughaus-runner/src/maintain.rs. omp, its config and
+# update rewrites it. See zeughausd/src/maintain.rs. omp, its config and
 # the zeughaus omp plugin serve the agent sessions this runner hosts.
 
 [[task]]

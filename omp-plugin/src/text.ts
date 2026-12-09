@@ -1,6 +1,6 @@
-// The texts zeughaus-runner renders around the CI's answers, ported character for character so
-// that the plugin tells an agent what `zeughaus-runner ci` would: the <zeughaus-ci> block
-// (zeughaus-runner/src/mcp/repo.rs), a late job's report (tools.rs), a session's description and
+// The texts zeughaus-cli renders around the CI's answers, ported character for character so
+// that the plugin tells an agent what `zeughaus-cli ci` would: the <zeughaus-ci> block
+// (zeughaus-cli/src/mcp/repo.rs), a late job's report (tools.rs), a session's description and
 // the claim lines (mcp/mod.rs), and the plan header readers (zeughaus-link/src/ci.rs). The shared
 // cases in ../fixtures/ hold both sides to the same output. Pure.
 
@@ -178,7 +178,7 @@ export function lateJob(view: PipelineView, job: string, now: number): Lateness 
 }
 
 /**
- * The late report `zeughaus-runner ci overdue` prints: how long the job runs against its expected
+ * The late report `zeughaus-cli ci overdue` prints: how long the job runs against its expected
  * time, what else its machine runs, its last lines, and what the agent can do about it.
  */
 export function lateReport(
@@ -211,7 +211,7 @@ export function lateReport(
     text += "  last lines:\n";
     for (const line of lines(log)) text += `    ${line.trimEnd()}\n`;
   }
-  text += `the CI stops it only at its timeout_minutes; to wait on call ci_wait repo=${repo} number=${number} (it answers again at the next multiple) or run \`zeughaus-runner ci wait ${repo} ${number}\` in the background; to stop it call ci_cancel repo=${repo} number=${number}\n`;
+  text += `the CI stops it only at its timeout_minutes; to wait on call ci_wait repo=${repo} number=${number} (it answers again at the next multiple) or run \`zeughaus-cli ci wait ${repo} ${number}\` in the background; to stop it call ci_cancel repo=${repo} number=${number}\n`;
   return text;
 }
 

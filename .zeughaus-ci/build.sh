@@ -195,10 +195,10 @@ stage_share() {
 # scripts, and the CI's unit.
 stage_linux_share() {
     stage_share \
-        deploy/zeughaus-runner.service \
+        deploy/zeughausd.service \
         deploy/net.doodleshnookie.Zeughaus.desktop \
         zeughaus/assets/icon/zeughaus.svg \
-        deploy/runner/zeughaus-runner.service \
+        deploy/runner/zeughausd.service \
         deploy/runner/ssh_config \
         deploy/ci/zeughaus-ci.service \
         vm/win11/vm.sh \

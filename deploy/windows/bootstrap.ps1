@@ -7,7 +7,7 @@
 #      build, and the windows-amd64 archive checked against its line;
 #   2. the archive unpacked into a temporary directory (tar.exe reads zip);
 #   3. the runner's boot task, its wrapper and the runner stopped;
-#   4. `zeughaus-runner.exe install windows` of the unpacked build: both
+#   4. `zeughausd.exe install windows` of the unpacked build: both
 #      binaries into $Root\bin, maintain.toml, update.toml and install.toml
 #      in $Root\state;
 #   5. the boot task started, and a wait for the runner's endpoint file.
@@ -53,7 +53,7 @@ function Get-Text([string]$Uri) {
 }
 
 $bin = Join-Path $Root 'bin'
-$exe = Join-Path $bin 'zeughaus-runner.exe'
+$exe = Join-Path $bin 'zeughausd.exe'
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zeughaus-bootstrap-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
@@ -86,7 +86,7 @@ try {
     New-Item -ItemType Directory -Force -Path $unpacked | Out-Null
     Run 'tar.exe' @('-xf', $archive, '-C', $unpacked)
     $top = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($file))
-    $new = Join-Path $top 'zeughaus-runner.exe'
+    $new = Join-Path $top 'zeughausd.exe'
     if (-not (Test-Path $new)) {
         throw "the archive has no $new"
     }
@@ -94,11 +94,11 @@ try {
     # The boot task's wrapper starts the runner again whenever it exits, so the
     # wrapper goes first; then the runner, found by its path.
     Write-Host '[deploy] stopping the runner'
-    Stop-ScheduledTask -TaskName 'zeughaus-runner'
+    Stop-ScheduledTask -TaskName 'zeughausd'
     Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" |
         Where-Object { $_.CommandLine -like '*\bin\runner.cmd*' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Get-Process -Name 'zeughaus-runner' -ErrorAction SilentlyContinue |
+    Get-Process -Name 'zeughausd' -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq $exe } |
         ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit(30000) | Out-Null }
 
@@ -108,7 +108,7 @@ try {
     Write-Host '[deploy] starting the runner'
     $endpoint = Join-Path $Root 'state\endpoint'
     $before = if (Test-Path $endpoint) { (Get-Item $endpoint).LastWriteTimeUtc } else { [DateTime]::MinValue }
-    Start-ScheduledTask -TaskName 'zeughaus-runner'
+    Start-ScheduledTask -TaskName 'zeughausd'
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
         if ((Test-Path $endpoint) -and (Get-Item $endpoint).LastWriteTimeUtc -gt $before) {

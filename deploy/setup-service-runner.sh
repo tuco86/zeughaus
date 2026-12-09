@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sets up the service runner of this workstation: a second zeughaus-runner
+# Sets up the service runner of this workstation: a second zeughausd
 # that runs as its own Unix user `zeughaus` and executes CI jobs in rootless
 # containers and the Windows VM once it is enlisted into a CI
 # (`<state>/enlist.toml`, written by hand: it needs the CI's URL). Run as the
@@ -106,12 +106,12 @@ fi
 say "7/8 bin and lib directories"
 $SUDO install -d -o "$run_user" -g "$run_user" -m755 "$run_home/bin" "$run_home/lib"
 # Only a regular file is an old install; a symlink is a finished migration.
-if $SUDO test -f "$old_lib/bin/zeughaus-runner" && ! $SUDO test -L "$old_lib/bin/zeughaus-runner"; then
-    $SUDO install -o "$run_user" -g "$run_user" -m755 "$old_lib/bin/zeughaus-runner" "$run_home/bin/zeughaus-runner"
+if $SUDO test -f "$old_lib/bin/zeughausd" && ! $SUDO test -L "$old_lib/bin/zeughausd"; then
+    $SUDO install -o "$run_user" -g "$run_user" -m755 "$old_lib/bin/zeughausd" "$run_home/bin/zeughausd"
     # Renamed over the old path: the rename is atomic, so a reload that
     # re-executes the path never finds it missing.
-    $SUDO ln -sfn "$run_home/bin/zeughaus-runner" "$old_lib/bin/zeughaus-runner.new"
-    $SUDO mv -f "$old_lib/bin/zeughaus-runner.new" "$old_lib/bin/zeughaus-runner"
+    $SUDO ln -sfn "$run_home/bin/zeughausd" "$old_lib/bin/zeughausd.new"
+    $SUDO mv -f "$old_lib/bin/zeughausd.new" "$old_lib/bin/zeughausd"
     if $SUDO test -f "$run_home/state/enlist.toml"; then
         $SUDO sed -i 's|/usr/local/lib/zeughaus/vm/win11/vm.sh|/var/lib/zeughaus/lib/vm/win11/vm.sh|' \
             "$run_home/state/enlist.toml"

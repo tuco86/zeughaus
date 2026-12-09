@@ -3,10 +3,11 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>net.doodleshnookie.zeughaus-runner</string>
+    <string>net.doodleshnookie.zeughausd</string>
     <key>ProgramArguments</key>
     <array>
-        <string>@BINDIR@/zeughaus-runner</string>
+        <string>@BINDIR@/zeughausd</string>
+        <string>worker</string>
         <string>--feed-addr</string>
         <string>@FEED_ADDR@</string>
     </array>
@@ -26,8 +27,8 @@
         <string>@BINDIR@:@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>@LOGS@/zeughaus-runner.log</string>
+    <string>@LOGS@/zeughausd.log</string>
     <key>StandardErrorPath</key>
-    <string>@LOGS@/zeughaus-runner.log</string>
+    <string>@LOGS@/zeughausd.log</string>
 </dict>
 </plist>

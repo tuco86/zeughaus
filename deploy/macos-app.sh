@@ -14,7 +14,7 @@
 #
 # The runner is built in the same invocation, so both binaries share one
 # feature resolution and compile their dependencies once, as the release
-# does. The bundle holds only the editor: `zeughaus-runner install macos`
+# does. The bundle holds only the editor: `zeughausd install macos`
 # installs the runner as a launchd agent.
 set -eu
 
@@ -26,12 +26,12 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 
 say() { printf '[deploy] %s\n' "$*"; }
 
-say "building the editor and the runner"
+say "building the editor, the daemon and the command line"
 if [ -n "$triple" ]; then
-    cargo build --locked --release --manifest-path "$root/Cargo.toml" -p zeughaus -p zeughaus-runner --target "$triple"
+    cargo build --locked --release --manifest-path "$root/Cargo.toml" -p zeughaus -p zeughausd -p zeughaus-cli --target "$triple"
     release=${CARGO_TARGET_DIR:-$root/target}/$triple/release
 else
-    cargo build --locked --release --manifest-path "$root/Cargo.toml" -p zeughaus -p zeughaus-runner
+    cargo build --locked --release --manifest-path "$root/Cargo.toml" -p zeughaus -p zeughausd -p zeughaus-cli
     release=${CARGO_TARGET_DIR:-$root/target}/release
 fi
 

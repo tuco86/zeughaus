@@ -1,10 +1,10 @@
-//! `zeughaus-runner release`: making and checking signed release bundles.
+//! `zeughaus-cli release`: making and checking signed release bundles.
 //!
 //! ```text
-//! zeughaus-runner release keygen <file>
-//! zeughaus-runner release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
-//! zeughaus-runner release stamp <build> <file>...
-//! zeughaus-runner release verify <dir>
+//! zeughaus-cli release keygen <file>
+//! zeughaus-cli release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
+//! zeughaus-cli release stamp <build> <file>...
+//! zeughaus-cli release verify <dir>
 //! ```
 //!
 //! The CI's publish job runs `bundle` over the archives the platform jobs

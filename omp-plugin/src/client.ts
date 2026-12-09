@@ -1,4 +1,4 @@
-// The CI's `/ci` API over weida, the way zeughaus-runner/src/mcp/client.rs asks it: the pinned URL
+// The CI's `/ci` API over weida, the way zeughaus-cli/src/mcp/client.rs asks it: the pinned URL
 // names the CI's fingerprint, and this machine's client key (the editor's `client.pem`) is what
 // the CI admits. The only module that imports weida, and only at the first question, so
 // loading the extension never fails where the addon has no prebuild.

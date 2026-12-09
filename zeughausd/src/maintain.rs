@@ -12,12 +12,12 @@
 //! toolchain update never swaps files under a build.
 //!
 //! `<state-dir>/maintain/<name>.json` records the last start of each task;
-//! it is what makes a task due again, and what `zeughaus-runner maintain`
+//! it is what makes a task due again, and what `zeughaus-cli maintain`
 //! prints. A failed task sends an [`Alert`], which the runner publishes to
 //! every editor.
 //!
 //! A task sees `ZEUGHAUS_MAINTAIN` (its name) and `ZEUGHAUS_STATE_DIR` (this
-//! runner's state directory), so a `zeughaus-runner tidy` task works on the
+//! runner's state directory), so a `zeughaus-cli tidy` task works on the
 //! runner's own state.
 
 use std::path::{Path, PathBuf};

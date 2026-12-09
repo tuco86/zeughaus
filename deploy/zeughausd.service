@@ -4,8 +4,8 @@ Documentation=file://%h/work/git.doodleshnookie.net/tuco86/zeughaus/DESIGN.md
 
 [Service]
 Type=simple
-# The binary directory is filled in by `zeughaus-runner install desktop`.
-ExecStart=@BINDIR@/zeughaus-runner
+# The binary directory is filled in by `zeughausd install desktop`.
+ExecStart=@BINDIR@/zeughausd worker
 # SIGUSR1 saves the workspace and execs the binary at the same path: an
 # update the runner installed over it is picked up without touching a
 # terminal.

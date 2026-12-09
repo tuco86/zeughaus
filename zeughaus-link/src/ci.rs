@@ -152,7 +152,7 @@ pub const MAX_LOG_CONTEXT: u32 = 20;
 
 /// Where claude.ai sends the browser back after a sign-in of the CI's
 /// Claude subscription: the only redirect Claude Code's OAuth client takes,
-/// served by `zeughaus-runner claude login` on the machine the browser runs
+/// served by `zeughaus-cli claude login` on the machine the browser runs
 /// on.
 pub const CLAUDE_CALLBACK: &str = "http://localhost:54545/callback";
 
@@ -391,7 +391,7 @@ pub enum CiRequest {
     /// [`CiReply::ClaudeSignedIn`].
     ClaudeFinish { code: String, state: String },
     /// The CI's current Claude access token, for omp on the asker's machine
-    /// (`zeughaus-runner claude token`). Answers [`CiReply::ClaudeToken`].
+    /// (`zeughaus-cli claude token`). Answers [`CiReply::ClaudeToken`].
     /// Every machine asks the CI instead of keeping a copy: a renewal
     /// revokes the previous token, and the next ask gets the new one.
     ClaudeToken,

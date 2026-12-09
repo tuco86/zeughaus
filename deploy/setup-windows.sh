@@ -11,7 +11,7 @@
 #      need;
 #   2. deploy/windows/bootstrap.ps1 into C:\zeughaus\src and run there: it
 #      downloads the latest dev build, stops the runner, has the new
-#      zeughaus-runner.exe install itself and zeughaus.exe into
+#      zeughausd.exe install itself and zeughaus.exe into
 #      C:\zeughaus\bin (`install windows`), and starts the boot task.
 #
 #   deploy/setup-windows.sh [--setup] [--feed-addr <host:port>] <ssh-host>

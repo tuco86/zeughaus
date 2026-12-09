@@ -358,7 +358,7 @@ fn own_tree(word: &str) -> Option<crate::winjob::Job> {
     }
 }
 
-/// `zeughaus-runner plan <repo> --branch <b> --origin <o> [--ticket <n>
+/// `zeughaus-cli plan <repo> --branch <b> --origin <o> [--ticket <n>
 /// [--resume <file>]]`: brings the plan clone to the default branch and
 /// runs omp in plan mode there, planning ticket `n` of the CI when one is
 /// named, and resuming the omp session `file` with the user's review
@@ -574,7 +574,7 @@ fn ask_ci(request: CiRequest, state_dir: &Path) -> Result<CiReply, String> {
     })
 }
 
-/// `zeughaus-runner master <repo> --ticket <n> --branch <b> --origin
+/// `zeughaus-cli master <repo> --ticket <n> --branch <b> --origin
 /// <o>` in the master clone: runs omp on the plan of ticket `n`, which
 /// the CI put in progress on this runner, until the ticket is no longer
 /// in progress, resuming the ticket's omp session after each exit. It
@@ -755,7 +755,7 @@ fn run_omp(
         .map_err(|e| format!("cannot start omp: {e}"))
 }
 
-/// `zeughaus-runner work <host/owner/name> [--branch <branch>]`: clones
+/// `zeughaus-cli work <host/owner/name> [--branch <branch>]`: clones
 /// the work checkout of the origin when it is missing, then replaces
 /// itself with the user's shell in it (in the work root when the clone
 /// failed).
@@ -764,7 +764,7 @@ pub fn work(args: &[String], _state_dir: &Path) -> ExitCode {
     use std::os::unix::process::CommandExt;
 
     let Some((origin, branch)) = parse_work_args(args) else {
-        eprintln!("usage: zeughaus-runner work <host/owner/name> [--branch <branch>]");
+        eprintln!("usage: zeughaus-cli work <host/owner/name> [--branch <branch>]");
         return ExitCode::FAILURE;
     };
     let Some(root) = work_root() else {

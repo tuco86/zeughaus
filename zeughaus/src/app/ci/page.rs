@@ -856,28 +856,24 @@ impl App {
     }
 
     /// Signs CI `ci` in to Claude through this machine's browser: runs
-    /// `zeughaus-runner claude login` (the one beside this editor, else the
+    /// `zeughaus-cli claude login` (the one beside this editor, else the
     /// one on `PATH`) against that CI, and says how it went as a notice.
     fn claude_sign_in(&mut self, ci: &RunnerKey) -> Task<Message> {
         let Some(client) = self.ci.get(ci) else {
             return Task::none();
         };
         let url = client.endpoint.0.clone();
-        let runner = std::env::current_exe()
+        let cli = std::env::current_exe()
             .ok()
             .map(|exe| {
-                exe.with_file_name(if cfg!(windows) {
-                    "zeughaus-runner.exe"
-                } else {
-                    "zeughaus-runner"
-                })
+                exe.with_file_name(format!("zeughaus-cli{}", std::env::consts::EXE_SUFFIX))
             })
             .filter(|path| path.is_file())
-            .unwrap_or_else(|| "zeughaus-runner".into());
+            .unwrap_or_else(|| "zeughaus-cli".into());
         let state_dir = zeughaus_link::credentials::state_dir();
         let (sender, answer) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let output = std::process::Command::new(&runner)
+            let output = std::process::Command::new(&cli)
                 .arg("--state-dir")
                 .arg(&state_dir)
                 .args(["claude", "login", "--ci", &url])
@@ -890,10 +886,10 @@ impl App {
                 Ok(output) => Err(String::from_utf8_lossy(&output.stderr)
                     .lines()
                     .rfind(|line| !line.trim().is_empty())
-                    .unwrap_or("zeughaus-runner claude login failed")
+                    .unwrap_or("zeughaus-cli claude login failed")
                     .trim_start_matches("[claude] ")
                     .to_owned()),
-                Err(e) => Err(format!("cannot run {}: {e}", runner.display())),
+                Err(e) => Err(format!("cannot run {}: {e}", cli.display())),
             };
             let _ = sender.send(result);
         });

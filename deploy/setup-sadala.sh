@@ -5,7 +5,7 @@
 #
 #   zeughaus-ci  /var/lib/zeughaus-ci  `zeughaus-ci serve` (weida 10.8.0.1:7444,
 #                                      webhooks 127.0.0.1:8686 behind Caddy)
-#   zeughaus     /var/lib/zeughaus     zeughaus-runner (10.8.0.1:7443),
+#   zeughaus     /var/lib/zeughaus     zeughausd (10.8.0.1:7443),
 #                                      enlisted as `sadala`
 #
 #   deploy/setup-sadala.sh --ci-toml <file>   first setup
@@ -122,7 +122,7 @@ install -d -o zeughaus-ci -g zeughaus-ci -m755 $ci_home/bin
 install -d -o zeughaus -g zeughaus -m755 $run_home/bin $run_home/lib /var/www/zeughaus-updates
 # Only a regular file is an old install; a symlink is a finished migration.
 # The symlink is renamed over the old path: the rename is atomic.
-for entry in "zeughaus-ci zeughaus-ci $ci_home" "zeughaus-runner zeughaus $run_home"; do
+for entry in "zeughaus-ci zeughaus-ci $ci_home" "zeughausd zeughaus $run_home"; do
     set -- \$entry
     old=$old_lib/bin/\$1
     if test -f "\$old" && ! test -L "\$old"; then
