@@ -155,6 +155,13 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The URL of `path` on the CI's root URL.
+fn url_of(root: &str, path: &str) -> Result<String, String> {
+    let mut addr = EndpointAddr::parse(root).map_err(|e| format!("CI {root}: {e}"))?;
+    addr.path = path.to_owned();
+    Ok(addr.to_string())
+}
+
 /// What is built on first use.
 #[derive(Default)]
 struct State {
@@ -294,7 +301,7 @@ impl Client {
     /// The connected requester for `path`, made now if there is none.
     async fn requester(&self, path: &'static str) -> Result<(Arc<Requester>, String), String> {
         let link = self.link.as_ref().map_err(Clone::clone)?;
-        let url = crate::endpoint::url_of(&link.url, path)?;
+        let url = url_of(&link.url, path)?;
         // Held across the dial: two calls that both find nothing would dial
         // twice.
         let mut state = self.state.lock().await;

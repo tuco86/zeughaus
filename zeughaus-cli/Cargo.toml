@@ -6,16 +6,27 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "The zeughaus command line: the CI and manual job runs as tools of an agent, questions to the CI from a script, the agent sessions a worker opens, and the signed release bundles"
+description = "The zeughaus command line: the CI and manual job runs as tools of an agent, questions to the CI from a script, the agent sessions a worker opens, a host's workers and terminals, and the signed release bundles"
 
 [dependencies]
-# The CI's `/ci`, `/manual` and `/state` exchanges, a worker's trigger and
-# hold, and what the worker shares on one host: names, files,
-# `maintain.toml` and the agent sessions' clones. The `tokio` feature adds
-# the frame helpers of an upload and a state download.
+# The CI's `/ci`, `/manual` and `/state` exchanges, the frames of a
+# worker's trigger and hold and of a daemon's activity, and what the worker
+# shares on one host: names, files, `maintain.toml` and the agent sessions'
+# clones. The `tokio` feature adds the frame helpers of an upload, a state
+# download and the activity stream.
 zeughaus-link = { workspace = true, features = ["tokio"] }
 # The transport every one of those exchanges travels on.
 weida.workspace = true
+# The route to a host's daemon: its local socket, a direct dial or a CI.
+zeughaus-route.workspace = true
+# `term spawn` speaks the daemon's workspace control codec.
+zeughaus-mux.workspace = true
+# `term dump` and `term send` join a terminal's kraxn session as a viewer.
+kraxn.workspace = true
+kraxn-weida.workspace = true
+# `term dump` draws a restore and history rows into a grid to read their
+# text: the emulator `iced_kraxn` draws them with, without its renderer.
+alacritty_terminal = { version = "0.26", default-features = false }
 # A state download arrives as blobs by content and is materialized from
 # them.
 zeughaus-blobs.workspace = true

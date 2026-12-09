@@ -1,28 +1,35 @@
 //! The zeughaus command line: what a script, an agent or a terminal asks of
-//! the CI and of a worker, beside the daemon that serves.
+//! the CI and of a host, beside the daemon that serves.
 //!
 //! `mcp` gives an agent the CI's pipelines and manual job runs as tools, `ci`
 //! answers a script's question to that CI, `claude` is the CI's Claude
 //! sign-in, `plan`, `master` and `work` are the agent sessions and work
 //! shells a worker opens in a terminal, `trigger` and `hold` talk to a
-//! running worker, `maintain` reports its maintenance tasks, `tidy` keeps the
-//! checkouts of the CI's repositories on this host, `release` makes and
-//! checks signed release bundles, and `version` names the build. None of
-//! them serves or takes a lock, so each runs beside the worker of the same
-//! state directory.
+//! user's worker on a host, `hosts` lists the hosts and the route to each,
+//! `term` lists, reads, types into and opens a host's terminals, `maintain`
+//! reports the worker's maintenance tasks, `tidy` keeps the checkouts of the
+//! CI's repositories on this host, `release` makes and checks signed release
+//! bundles, and `version` names the build. None of them serves or takes a
+//! lock, so each runs beside the daemon and the worker of the same state
+//! directory.
+//!
+//! A host is reached as an editor reaches it ([`hosts`]): its own socket on
+//! this machine, else a direct dial, else through a CI.
 
 mod agents;
 mod claude;
-mod endpoint;
+mod hosts;
 mod maintain;
 mod mcp;
 mod release;
 #[cfg(test)]
 mod sim;
+mod term;
 #[cfg(unix)]
 mod tidy;
 #[cfg(windows)]
 mod winjob;
+mod worker;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,6 +48,7 @@ usage: zeughaus-cli [--state-dir <dir>] <subcommand>
        zeughaus-cli ci wait <repo> <number|sha> [<job>]
        zeughaus-cli ci overdue <repo> <number> <job>
        zeughaus-cli ci session [--json] <id>
+       zeughaus-cli ci open-session [--json] [--runner <runner>] <repo>
        zeughaus-cli ci claim [--json] <repo> ticket|pipeline <n>
        zeughaus-cli ci renew
        zeughaus-cli ci release [<repo> ticket|pipeline <n>]
@@ -51,8 +59,13 @@ usage: zeughaus-cli [--state-dir <dir>] <subcommand>
        zeughaus-cli plan <repo> --branch <branch> --origin <origin> [--ticket <n> [--resume <file>]]
        zeughaus-cli master <repo> --ticket <n> --branch <branch> --origin <origin>
        zeughaus-cli work <host/owner/name> [--branch <branch>]
-       zeughaus-cli trigger <endpoint> <node-id> [payload]
-       zeughaus-cli hold <endpoint> on|off
+       zeughaus-cli trigger [--host <host>] [--user <user>] <node-id> [payload]
+       zeughaus-cli hold [--host <host>] [--user <user>] on|off
+       zeughaus-cli hosts
+       zeughaus-cli term list [--host <host>] [--user <user>]
+       zeughaus-cli term dump [--host <host>] [--user <user>] <n> [--rows <N>]
+       zeughaus-cli term send [--host <host>] [--user <user>] <n> <text>
+       zeughaus-cli term spawn [--host <host>] [--user <user>]
        zeughaus-cli maintain
        zeughaus-cli tidy [--dry-run] [--list]
        zeughaus-cli release keygen <file>
@@ -102,8 +115,11 @@ fn main() -> ExitCode {
         Some("plan") => agents::plan(&positional[1..], state_dir),
         Some("master") => agents::master(&positional[1..], state_dir),
         Some("work") => agents::work(&positional[1..], state_dir),
-        Some("trigger") => endpoint::trigger(&positional[1..], state_dir),
-        Some("hold") => endpoint::hold(&positional[1..], state_dir),
+        // A user's worker on a host, by a routed exchange.
+        Some("trigger") => worker::trigger(&positional[1..], state_dir),
+        Some("hold") => worker::hold(&positional[1..], state_dir),
+        Some("hosts") => hosts::list(&positional[1..], state_dir),
+        Some("term") => term::run_term(&positional[1..], state_dir),
         Some("maintain") => maintain::run(&positional[1..], state_dir),
         #[cfg(unix)]
         Some("tidy") => tidy::run(&positional[1..], state_dir),

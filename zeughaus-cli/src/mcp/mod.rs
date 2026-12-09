@@ -267,6 +267,11 @@ enum CiCommand {
         json: bool,
         id: u64,
     },
+    OpenSession {
+        json: bool,
+        repo: String,
+        runner: Option<String>,
+    },
     Claim {
         json: bool,
         subject: ClaimSubject,
@@ -334,13 +339,14 @@ const CLI_WAIT_LIMIT: Duration = Duration::from_secs(4 * 3600);
 /// The arguments that follow `ci`.
 fn parse_ci(args: &[String]) -> Result<CiCommand, String> {
     const SUBCOMMANDS: &str = "repo, find, doc, reevaluate, plan-write, wait, overdue, session, \
-                               claim, renew, release, responsible, ask or ask-close";
+                               open-session, claim, renew, release, responsible, ask or ask-close";
     let Some((subcommand, rest)) = args.split_first() else {
         return Err(format!("ci needs a subcommand: {SUBCOMMANDS}"));
     };
     let mut json = false;
     let mut ticket = None;
     let mut omp_session = None;
+    let mut runner = None;
     let mut operands: Vec<&String> = Vec::new();
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
@@ -362,6 +368,10 @@ fn parse_ci(args: &[String]) -> Result<CiCommand, String> {
             "--omp-session" if subcommand == "plan-write" => match rest.next() {
                 Some(value) if !value.is_empty() => omp_session = Some(PathBuf::from(value)),
                 _ => return Err("--omp-session needs a file".to_owned()),
+            },
+            "--runner" if subcommand == "open-session" => match rest.next() {
+                Some(value) if valid_name(value) => runner = Some(value.clone()),
+                _ => return Err("--runner needs a runner name".to_owned()),
             },
             flag if flag.len() > 1 && flag.starts_with('-') => {
                 return Err(format!("unknown flag {flag:?} for ci {subcommand}"));
@@ -463,6 +473,12 @@ fn parse_ci(args: &[String]) -> Result<CiCommand, String> {
             _ => Err(format!("{id:?} is no session number")),
         },
         ("session", _) => Err("ci session takes a session number".to_owned()),
+        ("open-session", [repo]) => Ok(CiCommand::OpenSession {
+            json,
+            repo: (*repo).clone(),
+            runner,
+        }),
+        ("open-session", _) => Err("ci open-session takes a repository name".to_owned()),
         ("claim", [repo, kind, number]) => Ok(CiCommand::Claim {
             json,
             subject: subject_of(repo, kind, number)?,
@@ -701,6 +717,33 @@ fn encoded<T: Serialize>(value: &T) -> Result<String, Failure> {
         .map_err(|e| Failure::no_answer(format!("cannot encode the answer: {e}")))
 }
 
+/// What `ci session` and `ci open-session` print of a session: itself, the
+/// runners and the other live sessions.
+async fn session_answer(
+    client: &Client,
+    session: SessionView,
+    json: bool,
+) -> Result<String, Failure> {
+    let overview = match client
+        .ci(CiRequest::Overview)
+        .await
+        .map_err(Failure::no_answer)?
+    {
+        CiReply::Overview { overview } => overview,
+        other => return Err(Failure::no_answer(unexpected(&other))),
+    };
+    let (runners, others) = session_peers(session.id, overview.machines, overview.sessions);
+    if json {
+        encoded(&SessionAnswer {
+            session: &session,
+            runners: &runners,
+            others: &others,
+        })
+    } else {
+        Ok(session_text(&session, &runners, &others))
+    }
+}
+
 /// Runs one `ci` command. `Ok` is what goes to stdout, newline included.
 async fn ci_answer(client: &Arc<Client>, command: CiCommand) -> Result<String, Failure> {
     match command {
@@ -884,24 +927,18 @@ async fn ci_answer(client: &Arc<Client>, command: CiCommand) -> Result<String, F
                 CiReply::Session { session } => session,
                 other => return Err(Failure::no_answer(unexpected(&other))),
             };
-            let overview = match client
-                .ci(CiRequest::Overview)
+            session_answer(client, session, json).await
+        }
+        CiCommand::OpenSession { json, repo, runner } => {
+            let session = match client
+                .ci(CiRequest::OpenSession { repo, runner })
                 .await
                 .map_err(Failure::no_answer)?
             {
-                CiReply::Overview { overview } => overview,
+                CiReply::Session { session } => session,
                 other => return Err(Failure::no_answer(unexpected(&other))),
             };
-            let (runners, others) = session_peers(id, overview.machines, overview.sessions);
-            if json {
-                encoded(&SessionAnswer {
-                    session: &session,
-                    runners: &runners,
-                    others: &others,
-                })
-            } else {
-                Ok(session_text(&session, &runners, &others))
-            }
+            session_answer(client, session, json).await
         }
         CiCommand::Claim { json, subject } => {
             let holder =
@@ -1287,6 +1324,40 @@ mod tests {
             (&["ask", "--json", "f"][..], "unknown flag \"--json\""),
             (&["ask"][..], "ci ask takes a file"),
             (&["ask-close", "x"][..], "ci ask-close takes nothing"),
+        ] {
+            let err = parse_ci(&args(given)).expect_err(&format!("{given:?}"));
+            assert!(err.contains(reason), "{given:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn ci_open_session_names_a_repo_and_maybe_a_runner() {
+        assert_eq!(
+            parse_ci(&args(&["open-session", "sim", "--runner", "home-a-hannes"])),
+            Ok(CiCommand::OpenSession {
+                json: false,
+                repo: "sim".to_owned(),
+                runner: Some("home-a-hannes".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_ci(&args(&["open-session", "--json", "sim"])),
+            Ok(CiCommand::OpenSession {
+                json: true,
+                repo: "sim".to_owned(),
+                runner: None,
+            })
+        );
+        for (given, reason) in [
+            (
+                &["open-session"][..],
+                "ci open-session takes a repository name",
+            ),
+            (&["open-session", "sim", "--runner"][..], "--runner needs"),
+            (
+                &["session", "1", "--runner", "a"][..],
+                "unknown flag \"--runner\"",
+            ),
         ] {
             let err = parse_ci(&args(given)).expect_err(&format!("{given:?}"));
             assert!(err.contains(reason), "{given:?}: {err}");
