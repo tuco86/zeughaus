@@ -34,9 +34,12 @@ mod io {
         fn drop(&mut self) {
             let _ = self.daemon.kill();
             let _ = self.daemon.wait();
-            // The worker it started runs detached; it holds the lock file.
-            if let Ok(pid) = std::fs::read_to_string(self.dir.join("runner.lock")) {
-                let _ = Command::new("kill").arg(pid.trim()).status();
+            // The worker and the shims run detached from the daemon, and a
+            // shim of a terminal nobody closed outlives a failed test. Each
+            // names the directory in its arguments, percent-encoding leaves
+            // the name as it is, and no other process carries it.
+            if let Some(name) = self.dir.file_name().and_then(|n| n.to_str()) {
+                let _ = Command::new("pkill").args(["-f", name]).status();
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
