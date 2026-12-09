@@ -10,20 +10,19 @@
 
 . "$(dirname "$0")/lib.sh"
 
-# The toolchain image and the build, with the workspace's parent mounted so
-# that sibling path dependencies are found where Cargo.toml names them.
+# The toolchain image and the build; cargo's registry and git checkouts are
+# the host's, so a second build fetches nothing.
 build() {
     say "building the toolchain and machine images"
     podman build -q -t "$TOOLCHAIN" -f "$ROOT/.zeughaus-ci/trixie.Containerfile" \
         "$ROOT/.zeughaus-ci" >/dev/null
     podman build -q -t "$IMAGE" -f "$SIM_DIR/Containerfile" "$SIM_DIR" >/dev/null
     say "building the binaries into $BIN"
-    local parent cargo_home
-    parent=$(dirname "$ROOT")
+    local cargo_home
     cargo_home=${CARGO_HOME:-$HOME/.cargo}
     mkdir -p "$TARGET/trixie" "$cargo_home/registry" "$cargo_home/git"
     podman run --rm --network=host \
-        -v "$parent:$parent:ro" -v "$ROOT:$ROOT" -v "$TARGET/trixie:$TARGET/trixie" \
+        -v "$ROOT:$ROOT" -v "$TARGET/trixie:$TARGET/trixie" \
         -v "$cargo_home/registry:/usr/local/cargo/registry" \
         -v "$cargo_home/git:/usr/local/cargo/git" \
         -w "$ROOT" -e CARGO_TARGET_DIR="$TARGET/trixie" -e CARGO_TERM_COLOR=never \

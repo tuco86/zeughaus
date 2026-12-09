@@ -54,9 +54,11 @@ omp-plugin/            # the zeughaus-ci omp plugin (skill + extension), publish
 weida (the QUIC transport) is a crates.io release pinned exactly in the root
 `Cargo.toml` (`=0.1.0-alpha.21`); a newer weida is a change of that pin.
 kraxn (`kraxn`, `kraxn-fs`, `kraxn-weida`, `iced_kraxn`: terminal
-recording, its stores, sessions over weida and the terminal widget) is a
-path dependency on the sibling checkout `../kraxn`, which every build needs
-beside this one. The node graph widget is `iced_nodegraph` from crates.io.
+recording, its stores, sessions over weida and the terminal widget) is a git
+dependency on its public GitHub mirror `tuco86/kraxn`, pinned to one commit
+(`rev` in the root `Cargo.toml`); a newer kraxn is a change of that `rev`,
+never a local checkout. The node graph widget is `iced_nodegraph` from
+crates.io.
 
 Every crate of the workspace is published to crates.io under the workspace
 version; `main` carries the next version with a `-dev` suffix.
@@ -876,11 +878,11 @@ and its own processes run from `target/agent`.
 `sim/` runs the whole stack on podman machines from this checkout. `sim/up.sh`
 builds `zeughaus` (with `remote`), `zeughausd`, `zeughaus-cli` and
 `zeughaus-ci` in the `.zeughaus-ci/trixie.Containerfile` toolchain image
-with the parent directory mounted, so `../kraxn` is found (`CARGO_TARGET_DIR`
-defaults to `target/sim`), and starts the machines: `ci` (`10.77.0.2:7450`)
-on the wan; `home-gw` and `work-gw`, which masquerade their LANs (`work-gw`
-refuses connections from the wan); `home-a` (`10.77.1.10`, systemd,
-`install system`, users `hannes` and `zeughaus`, `listen` 7460); `home-b`
+(`CARGO_TARGET_DIR` defaults to `target/sim`), and starts the machines: `ci`
+(`10.77.0.2:7450`) on the wan; `home-gw` and `work-gw`, which masquerade
+their LANs (`work-gw` refuses connections from the wan); `home-a`
+(`10.77.1.10`, systemd, `install system`, users `hannes` and `zeughaus`,
+`listen` 7460); `home-b`
 (`10.77.1.11`, a root daemon without systemd); `work-a` (`10.77.2.10`, a
 daemon of the user `runner` without `listen`, reached through the CI); and
 `desk` (`10.77.1.20`, a headless editor on `/tmp/zh.sock` and

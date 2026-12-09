@@ -35,25 +35,6 @@ $env:CARGO_TARGET_DIR = Join-Path $cache 'target'
 # it; release builds are unaffected; local builds keep full debug info.
 $env:CARGO_PROFILE_DEV_DEBUG = 'line-tables-only'
 
-# A sibling path dependency (`../<dir>` in Cargo.toml) of a manual run is
-# uploaded to `$env:CI_SIBLINGS\<dir>`; a junction beside the workspace is
-# where Cargo.toml looks for it. `rmdir` takes only the junction, never what
-# it points to. A pipeline has no siblings and builds what the manifests pin.
-if ($env:CI_SIBLINGS -and (Test-Path $env:CI_SIBLINGS)) {
-    foreach ($dir in Get-ChildItem -Directory -LiteralPath $env:CI_SIBLINGS) {
-        $link = Join-Path (Split-Path -Parent $env:CI_WORKSPACE) $dir.Name
-        if (Test-Path -LiteralPath $link) {
-            $item = Get-Item -LiteralPath $link -Force
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                cmd /c rmdir "$link" | Out-Null
-            }
-        }
-        if (-not (Test-Path -LiteralPath $link)) {
-            New-Item -ItemType Junction -Path $link -Target $dir.FullName | Out-Null
-        }
-    }
-}
-
 # cargo-nextest from its prebuilt release into `$cache\bin`, kept between runs
 # by the warm workspace; on PATH so `cargo nextest` finds it.
 function Install-Nextest {

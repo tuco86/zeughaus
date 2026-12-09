@@ -243,8 +243,8 @@ start, and the service manager starts it again.
 | `zeughaus-job` | the `job.run` node and the `ProcessHost` trait it executes through; the worker implements the host, the editor registers the plugin detached | yes |
 | `zeughaus-capture`, `-db`, `-record`, `-llm` | plugins that touch the OS | native |
 
-Terminals are kraxn's, a path dependency on the sibling checkout
-`../kraxn`: `kraxn` records a PTY's output, `kraxn-fs` keeps a log in a
+Terminals are kraxn's, a git dependency on its public GitHub mirror pinned to
+one commit: `kraxn` records a PTY's output, `kraxn-fs` keeps a log in a
 directory (the CI's archive), `kraxn-weida` serves and joins sessions and
 replicas over weida, `iced_kraxn` draws a session.
 
@@ -1510,7 +1510,7 @@ Then it removes the bundles, touches `.git/zci-last-used` (what the runner's
 budget reads) and starts the job in the workspace: `CI_WORKSPACE` is the
 workspace (`/work` in a container, which always mounts the workspace there)
 and `CI_SIBLINGS` is `<workspace>/.zci-siblings` (`/work/.zci-siblings`), so
-a job finds a sibling path dependency where its script links it. The
+a job finds the sibling checkouts there. The
 runner refuses an upload that has no checkouts, more than `MAX_MANUAL_DIRS`,
 a name or commit that is not plain, or a machine place.
 
@@ -1932,9 +1932,8 @@ image's `FROM` tag, so all places build with one compiler. The jobs of a
 platform share their place and so their workspace. weida is a crates.io
 release pinned exactly in the root `Cargo.toml` (`=0.1.0-alpha.21`): cargo
 fetches it into the workspace's cargo home and no job needs a secret for it.
-kraxn is a path dependency on the sibling checkout `../kraxn`: a manual run
-uploads it with the working tree, and `build.sh` (`link_siblings`) and
-`windows.ps1` link it beside the workspace, where `Cargo.toml` looks for it.
+kraxn is pinned the same way, to one commit (`rev`) of its public GitHub
+mirror, which cargo fetches into the cargo home without a secret.
 
 |platform|build job and check job|where (`[platforms]` of the production `ci.toml`)|
 |---|---|---|

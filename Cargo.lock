@@ -2210,6 +2210,7 @@ dependencies = [
 [[package]]
 name = "iced_kraxn"
 version = "0.1.0"
+source = "git+https://github.com/tuco86/kraxn.git?rev=e7cea77491fa2b74649a8d123cafbe42851b91b7#e7cea77491fa2b74649a8d123cafbe42851b91b7"
 dependencies = [
  "alacritty_terminal",
  "bytemuck",
@@ -2710,6 +2711,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kraxn"
 version = "0.1.0"
+source = "git+https://github.com/tuco86/kraxn.git?rev=e7cea77491fa2b74649a8d123cafbe42851b91b7#e7cea77491fa2b74649a8d123cafbe42851b91b7"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2729,6 +2731,7 @@ dependencies = [
 [[package]]
 name = "kraxn-fs"
 version = "0.1.0"
+source = "git+https://github.com/tuco86/kraxn.git?rev=e7cea77491fa2b74649a8d123cafbe42851b91b7#e7cea77491fa2b74649a8d123cafbe42851b91b7"
 dependencies = [
  "kraxn",
 ]
@@ -2736,6 +2739,7 @@ dependencies = [
 [[package]]
 name = "kraxn-weida"
 version = "0.1.0"
+source = "git+https://github.com/tuco86/kraxn.git?rev=e7cea77491fa2b74649a8d123cafbe42851b91b7#e7cea77491fa2b74649a8d123cafbe42851b91b7"
 dependencies = [
  "kraxn",
  "postcard",
