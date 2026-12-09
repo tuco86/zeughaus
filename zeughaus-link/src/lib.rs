@@ -41,9 +41,12 @@ pub mod credentials;
 pub mod enlist;
 pub mod events;
 pub mod feed;
+#[cfg(feature = "tokio")]
+pub mod frame;
 pub mod graph;
 pub mod manual;
 pub mod projects;
+pub mod route;
 pub mod runs;
 pub mod selector;
 pub mod ticket_text;

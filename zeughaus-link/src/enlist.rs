@@ -703,65 +703,8 @@ pub fn parse_run_id(s: &str) -> Option<(String, u64, String)> {
     Some((repo.to_owned(), number, job.to_owned()))
 }
 
-/// Writes one frame. A body above [`MAX_ENLIST_FRAME_BYTES`] is refused.
 #[cfg(feature = "tokio")]
-pub async fn write_frame<W, T>(w: &mut W, msg: &T) -> Result<(), String>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-    T: Serialize,
-{
-    use tokio::io::AsyncWriteExt;
-
-    let body = postcard::to_stdvec(msg).map_err(|e| format!("encode frame: {e}"))?;
-    if body.len() > MAX_ENLIST_FRAME_BYTES {
-        return Err(format!(
-            "frame of {} bytes exceeds {MAX_ENLIST_FRAME_BYTES}",
-            body.len()
-        ));
-    }
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&body);
-    w.write_all(&frame)
-        .await
-        .map_err(|e| format!("write frame: {e}"))
-}
-
-/// Reads one frame. `None` is a clean end at a frame boundary; a length above
-/// [`MAX_ENLIST_FRAME_BYTES`] is an error raised before the body is read.
-#[cfg(feature = "tokio")]
-pub async fn read_frame<R, T>(r: &mut R) -> Result<Option<T>, String>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    T: serde::de::DeserializeOwned,
-{
-    use tokio::io::{AsyncReadExt, ErrorKind};
-
-    let mut len = [0u8; 4];
-    let mut got = 0;
-    while got < len.len() {
-        match r.read(&mut len[got..]).await {
-            Ok(0) if got == 0 => return Ok(None),
-            Ok(0) => return Err("stream ended inside a frame length".to_owned()),
-            Ok(n) => got += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(format!("read frame: {e}")),
-        }
-    }
-    let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_ENLIST_FRAME_BYTES {
-        return Err(format!(
-            "frame of {len} bytes exceeds {MAX_ENLIST_FRAME_BYTES}"
-        ));
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)
-        .await
-        .map_err(|e| format!("read frame: {e}"))?;
-    postcard::from_bytes(&body)
-        .map(Some)
-        .map_err(|e| format!("decode frame: {e}"))
-}
+pub use crate::frame::{read_frame, write_frame};
 
 /// Writes one chunk of an artifact transfer: its length, then `bytes`, which
 /// must be `1..=`[`ARTIFACT_CHUNK`] long. A length of 0 ends the set, which
