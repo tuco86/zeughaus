@@ -1,0 +1,11 @@
+# /etc/gitconfig of every machine of the simulation. The repository is known
+# by a forge URL, so its origin names a checkout (`git.sim/sim/sim`) the way
+# the agent sessions need it, and every fetch and clone of that URL, the ssh
+# form a session clones included, reads the bare repository sim/up.sh
+# mounted. The bare repository belongs to another user than the ones that
+# fetch it.
+[safe]
+	directory = *
+[url "file:///srv/git/sim.git"]
+	insteadOf = https://git.sim/sim/sim.git
+	insteadOf = git@git.sim:sim/sim.git

@@ -1,0 +1,4 @@
+# The one channel of the simulation's repository: every push to main.
+[[channel]]
+name = "dev"
+on = ["push main"]
