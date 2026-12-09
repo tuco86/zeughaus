@@ -12,7 +12,7 @@
 //! zeughausd image-lock <file> -- <program> [args..]
 //! zeughausd version
 //! zeughausd update status|rollback
-//! zeughausd install <desktop|macos|service|windows> [--channel <c>] [--feed-addr <a>] [--bin-dir <dir>] [--from <dir>] [--no-service]
+//! zeughausd install <system|desktop|macos|windows> [--channel <c>] [--bin-dir <dir>] [--from <dir>] [--no-service]
 //! ```
 
 use std::path::Path;
@@ -28,7 +28,7 @@ usage: zeughausd serve [--state-dir <dir>] [--config <file>]
        zeughausd image-lock <file> -- <program> [args..]
        zeughausd version
        zeughausd update status|rollback
-       zeughausd install <desktop|macos|service|windows> [--channel <c>] [--feed-addr <a>] [--bin-dir <dir>] [--from <dir>] [--no-service]";
+       zeughausd install <system|desktop|macos|windows> [--channel <c>] [--bin-dir <dir>] [--from <dir>] [--no-service]";
 
 /// Runs the subcommand `args` name.
 ///

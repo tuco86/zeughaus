@@ -9,8 +9,8 @@
 #   3. the boot task, its wrapper and the daemon stopped;
 #   4. `zeughausd.exe install windows` of the unpacked build: zeughausd,
 #      zeughaus-cli and the editor into $Root\bin, update.toml and
-#      install.toml in $Root\state, maintain.toml in the worker's state
-#      directory;
+#      install.toml in the daemon's $Root\state\zeughausd, maintain.toml in
+#      the worker's $Root\state;
 #   5. the boot task started, and a wait for the daemon's local.json.
 #
 # This is the only download that is not checked against a signature: it
@@ -103,12 +103,14 @@ try {
         Where-Object { $_.Path -eq $exe } |
         ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit(30000) | Out-Null }
 
-    Run $new @('--state-dir', (Join-Path $Root 'state'), 'install', 'windows',
-        '--bin-dir', $bin, '--channel', $Channel)
+    # The account's state directory, as the boot task's wrapper sets it: the
+    # daemon's is its zeughausd\, the worker's the directory itself.
+    $env:ZEUGHAUS_STATE_DIR = Join-Path $Root 'state'
+    Run $new @('install', 'windows', '--bin-dir', $bin, '--channel', $Channel)
 
     # The daemon writes local.json anew at every start, once it is bound.
     Write-Host '[deploy] starting the daemon'
-    $local = Join-Path $Root 'state\local.json'
+    $local = Join-Path $Root 'state\zeughausd\local.json'
     $before = if (Test-Path $local) { (Get-Item $local).LastWriteTimeUtc } else { [DateTime]::MinValue }
     Start-ScheduledTask -TaskName 'zeughausd'
     $deadline = (Get-Date).AddSeconds(60)

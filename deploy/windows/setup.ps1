@@ -4,7 +4,8 @@
 # -CacheRoot set to the same root.
 #
 # Everything lives under $Root, readable by this account and SYSTEM only:
-# bin\ (the installed binaries), state\ (the daemon's state directory, with
+# bin\ (the installed binaries), state\ (the worker's state directory:
+# enlist.toml, maintain.toml, ci\work; the daemon's is state\zeughausd, with
 # zeughausd.toml), src\ (deploy\windows\bootstrap.ps1, copied there by
 # setup-windows.sh), cargo\ and rustup\.
 param(
@@ -42,15 +43,18 @@ New-NetFirewallRule -DisplayName 'zeughausd' -Direction Inbound -Action Allow -P
 # (S4U: no network credentials, which the daemon does not use). Task
 # Scheduler restarts a task that failed to launch, not one whose program
 # exited, and the daemon exits when its listen address is not up yet: the
-# wrapper loops. It keeps one previous log beyond 10 MB.
+# wrapper loops. It keeps one previous log beyond 10 MB. ZEUGHAUS_STATE_DIR
+# is the account's state directory, so the worker the daemon starts keeps
+# its state under $Root as well.
 $state = Join-Path $Root 'state'
 $log = Join-Path $state 'zeughausd.log'
 $wrapper = Join-Path $Root 'bin\zeughausd.cmd'
 Set-Content -Path $wrapper -Encoding ascii -Value @(
     '@echo off',
+    "set `"ZEUGHAUS_STATE_DIR=$state`"",
     ':loop',
     "for %%F in (`"$log`") do if %%~zF GTR 10485760 move /y `"$log`" `"$log.1`" >nul",
-    "`"$exe`" serve --state-dir `"$state`" >> `"$log`" 2>&1",
+    "`"$exe`" serve >> `"$log`" 2>&1",
     'ping -n 6 127.0.0.1 >nul',
     'goto loop'
 )
@@ -62,4 +66,4 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName 'zeughausd' -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings -Force | Out-Null
 
-Write-Output "set up $Root for $account; the daemon reads $state\zeughausd.toml"
+Write-Output "set up $Root for $account; the daemon reads $state\zeughausd\zeughausd.toml"

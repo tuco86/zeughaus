@@ -17,12 +17,12 @@
 #   deploy/setup-windows.sh [--setup] <ssh-host>
 #
 # Where the daemon listens, which CI it parks at and which keys reach it is
-# C:\zeughaus\state\zeughausd.toml on the host, written by hand. The ssh
-# host logs in as the daemon's account, an administrator.
+# C:\zeughaus\state\zeughausd\zeughausd.toml on the host, written by hand.
+# The ssh host logs in as the daemon's account, an administrator.
 #
-# Windows has no exec: every update restarts the daemon, which ends its
-# terminals and the CI job its worker is running, so it installs one only
-# while the worker is idle. Log: C:\zeughaus\state\zeughausd.log on the host.
+# Windows has no exec: an update ends the daemon, and the boot task's
+# wrapper starts the new binary about 5 s later. Log:
+# C:\zeughaus\state\zeughausd.log on the host.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
