@@ -66,10 +66,10 @@ weida-openbao = "=0.1.0-alpha.21"
 # restore, replicas, and sessions served over weida. Pinned to one commit of
 # kraxn's public GitHub mirror, so every build fetches the same sources
 # without credentials; a newer kraxn is a change of `rev`.
-kraxn = { git = "https://github.com/tuco86/kraxn.git", rev = "e7cea77491fa2b74649a8d123cafbe42851b91b7", version = "0.1.0" }
-kraxn-fs = { git = "https://github.com/tuco86/kraxn.git", rev = "e7cea77491fa2b74649a8d123cafbe42851b91b7", version = "0.1.0" }
-kraxn-weida = { git = "https://github.com/tuco86/kraxn.git", rev = "e7cea77491fa2b74649a8d123cafbe42851b91b7", version = "0.1.0" }
-iced_kraxn = { git = "https://github.com/tuco86/kraxn.git", rev = "e7cea77491fa2b74649a8d123cafbe42851b91b7", version = "0.1.0" }
+kraxn = { git = "https://github.com/tuco86/kraxn.git", rev = "ba654b648d4898f0461ca2b1f8a59aad89e1069b", version = "0.1.0" }
+kraxn-fs = { git = "https://github.com/tuco86/kraxn.git", rev = "ba654b648d4898f0461ca2b1f8a59aad89e1069b", version = "0.1.0" }
+kraxn-weida = { git = "https://github.com/tuco86/kraxn.git", rev = "ba654b648d4898f0461ca2b1f8a59aad89e1069b", version = "0.1.0" }
+iced_kraxn = { git = "https://github.com/tuco86/kraxn.git", rev = "ba654b648d4898f0461ca2b1f8a59aad89e1069b", version = "0.1.0" }
 # Artifact files by content: manifests, the CI's store, the runners' caches.
 zeughaus-blobs = { path = "zeughaus-blobs", version = "0.3.0-dev" }
 # The self-updater both binaries that follow a release channel share: the

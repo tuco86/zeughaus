@@ -24,7 +24,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc;
-use iced::futures::{FutureExt, SinkExt, Stream};
+use iced::futures::{SinkExt, Stream};
 use iced_kraxn::{Action, History, Terminal};
 use kraxn::{Input, KeyKind, LogId, Target, TerminalInfo, clipboard_reply};
 use kraxn_weida::{Access, Dial, Down, Refusal, Up, VIEW_PATH, View};
@@ -42,9 +42,6 @@ pub const HISTORY_ROWS: u64 = 1_000;
 /// session that ends every stream at once is joined again after a growing
 /// pause rather than in a loop.
 const STABLE_UPTIME: Duration = Duration::from_secs(5);
-
-/// The most live output one message to the window carries.
-const MAX_MERGED_LIVE: usize = 1 << 20;
 
 /// Where a view's session is.
 #[derive(Debug, Clone)]
@@ -99,8 +96,8 @@ enum StreamEnd {
 /// at most `access`.
 pub fn follow(source: Source, access: Access) -> impl Stream<Item = ViewEvent> {
     // One message waits at a time: the window draws once per message, at
-    // the display's pace, so output that arrives meanwhile has to wait in
-    // the view and go out merged (`stream`), not queue up a frame per read.
+    // the display's pace, and live output that arrives meanwhile waits in
+    // the view, which hands it over merged (`View::next`).
     iced::stream::channel(1, async move |mut out| {
         let Some(runtime) = QUIC.as_ref() else {
             eprintln!("[term] no QUIC runtime");
@@ -200,24 +197,13 @@ async fn join(
     .map_err(|e| e.to_string())
 }
 
-/// Forwards one stream's frames until it ends. Live output that is already
-/// there when a frame goes out goes with it, up to [`MAX_MERGED_LIVE`].
+/// Forwards one stream's frames until it ends.
 async fn stream(mut view: View, out: &mut mpsc::Sender<ViewEvent>) -> StreamEnd {
     if out.send(ViewEvent::Joined(view.sender())).await.is_err() {
         return StreamEnd::Unwanted;
     }
-    let mut held = None;
-    let mut ended = false;
-    loop {
-        let down = match held.take() {
-            Some(down) => down,
-            None if ended => return StreamEnd::Ended,
-            None => match view.next().await {
-                Some(down) => down,
-                None => return StreamEnd::Ended,
-            },
-        };
-        let down = match down {
+    while let Some(down) = view.next().await {
+        match down {
             Down::Lagged => return StreamEnd::Rejoin,
             Down::Refused(Refusal::OtherEngine { engine }) => {
                 return StreamEnd::OtherEngine(engine);
@@ -226,38 +212,14 @@ async fn stream(mut view: View, out: &mut mpsc::Sender<ViewEvent>) -> StreamEnd 
                 eprintln!("[term] the session refused: {refusal:?}");
                 return StreamEnd::Ended;
             }
-            Down::Live {
-                mut bytes,
-                mut rows,
-            } => {
-                while bytes.len() < MAX_MERGED_LIVE {
-                    match view.next().now_or_never() {
-                        Some(Some(Down::Live {
-                            bytes: more,
-                            rows: after,
-                        })) => {
-                            bytes.extend_from_slice(&more);
-                            rows = after;
-                        }
-                        Some(Some(other)) => {
-                            held = Some(other);
-                            break;
-                        }
-                        Some(None) => {
-                            ended = true;
-                            break;
-                        }
-                        None => break,
-                    }
+            down => {
+                if out.send(ViewEvent::Down(Box::new(down))).await.is_err() {
+                    return StreamEnd::Unwanted;
                 }
-                Down::Live { bytes, rows }
             }
-            down => down,
-        };
-        if out.send(ViewEvent::Down(Box::new(down))).await.is_err() {
-            return StreamEnd::Unwanted;
         }
     }
+    StreamEnd::Ended
 }
 
 /// Rows asked of the session, and those that arrived.
