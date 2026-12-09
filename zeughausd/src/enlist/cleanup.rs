@@ -193,7 +193,7 @@ pub fn remove_tree(ws: &Path) -> Result<(), String> {
 /// (`localhost/zci-<repo>-<image>:<digest>`, set in zeughaus-ci's scheduler).
 const IMAGE_PREFIX: &str = "localhost/zci-";
 
-/// The images lock: image builds (`zeughaus-runner image-lock`) hold it
+/// The images lock: image builds (`zeughausd image-lock`) hold it
 /// shared, image removal holds it exclusively.
 pub fn images_lock_path(state_dir: &Path) -> PathBuf {
     super::ci_dir(state_dir).join("images.lock")

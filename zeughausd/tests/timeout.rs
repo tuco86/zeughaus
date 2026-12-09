@@ -8,7 +8,7 @@ mod io {
     use std::time::{Duration, Instant};
 
     fn runner() -> Command {
-        Command::new(env!("CARGO_BIN_EXE_zeughaus-runner"))
+        Command::new(env!("CARGO_BIN_EXE_zeughausd"))
     }
 
     /// `script` run by this host's shell: `sh -c` on unix, PowerShell on

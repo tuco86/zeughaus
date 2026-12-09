@@ -1,4 +1,4 @@
-//! `zeughaus-runner timeout <seconds> -- <program> [args..]`: a program with a
+//! `zeughausd timeout <seconds> -- <program> [args..]`: a program with a
 //! deadline.
 //!
 //! A host CI job runs under this because macOS has no coreutils `timeout`
@@ -35,7 +35,7 @@ pub struct Request {
 
 /// Parses `<seconds> -- <program> [args..]`.
 pub fn parse(args: &[String]) -> Result<Request, String> {
-    const USAGE: &str = "usage: zeughaus-runner timeout <seconds> -- <program> [args..]";
+    const USAGE: &str = "usage: zeughausd timeout <seconds> -- <program> [args..]";
     let [seconds, separator, program, rest @ ..] = args else {
         return Err(USAGE.to_owned());
     };

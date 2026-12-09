@@ -412,7 +412,7 @@ mod tests {
             fn new(tag: &str) -> TempState {
                 let mut path = std::env::temp_dir();
                 path.push(format!(
-                    "zeughaus-runner-{tag}-{}-{}",
+                    "zeughausd-{tag}-{}-{}",
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));

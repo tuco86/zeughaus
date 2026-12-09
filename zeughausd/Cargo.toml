@@ -1,12 +1,12 @@
 [package]
-name = "zeughaus-runner"
+name = "zeughausd"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "The headless zeughaus process that executes the node graph and owns the terminals"
+description = "The zeughaus host daemon: routes exchanges to its users' workers and terminals, starts them as their users, and runs a user's graphs and CI jobs as that user's worker"
 
 [dependencies]
 zeughaus-core.workspace = true

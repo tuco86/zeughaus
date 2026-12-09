@@ -15,7 +15,7 @@ members = [
     "zeughaus-record",
     "zeughaus-link",
     "zeughaus-route",
-    "zeughaus-runner",
+    "zeughausd",
     "zeughaus-ci",
     "zeughaus-blobs",
     "zeughaus-update",

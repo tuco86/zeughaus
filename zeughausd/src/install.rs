@@ -318,10 +318,10 @@ fn install(request: &Request, state_dir: &Path, from: &Path, env: &Env) -> Resul
     // Everything is read before anything is written: a release that lacks a
     // file or a binary that does not run changes nothing.
     let files = render(profile, &dirs, feed_addr.as_deref(), from)?;
-    let build = host::release_build(from, Product::Runner)?;
+    let build = host::release_build(from, Product::Daemon)?;
 
     let editor = format!("zeughaus{}", std::env::consts::EXE_SUFFIX);
-    let runner = Product::Runner.file_name();
+    let runner = Product::Daemon.file_name();
     host::install_binary(&from.join(&runner), &bin.join(&runner))?;
     match profile {
         Profile::Desktop | Profile::Windows => {

@@ -1,4 +1,4 @@
-//! `zeughaus-runner image-lock <file> -- <program> [args..]`: runs the
+//! `zeughausd image-lock <file> -- <program> [args..]`: runs the
 //! program while holding a shared `flock` on `<file>`.
 //!
 //! A container job's launcher builds its image under it, and the runner's
@@ -20,7 +20,7 @@ pub struct Request {
 
 /// Parses `<file> -- <program> [args..]`.
 pub fn parse(args: &[String]) -> Result<Request, String> {
-    const USAGE: &str = "usage: zeughaus-runner image-lock <file> -- <program> [args..]";
+    const USAGE: &str = "usage: zeughausd image-lock <file> -- <program> [args..]";
     let [file, separator, program, rest @ ..] = args else {
         return Err(USAGE.to_owned());
     };

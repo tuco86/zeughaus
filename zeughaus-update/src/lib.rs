@@ -76,8 +76,9 @@ const DOWNLOAD_SECONDS: &str = "600";
 /// The binary an updater replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Product {
-    /// `zeughaus-runner`, and the editor installed beside it.
-    Runner,
+    /// `zeughausd`, and the editor and command-line client installed beside
+    /// it.
+    Daemon,
     /// `zeughaus-ci` alone.
     Ci,
 }
@@ -86,7 +87,7 @@ impl Product {
     /// The binary's name without the platform's suffix.
     pub fn binary(self) -> &'static str {
         match self {
-            Product::Runner => "zeughaus-runner",
+            Product::Daemon => "zeughausd",
             Product::Ci => "zeughaus-ci",
         }
     }
@@ -372,7 +373,7 @@ fn roll_back(
     }
     replace::restore(exe, false)?;
     let editor = match product {
-        Product::Runner => Editor::find(exe, home),
+        Product::Daemon => Editor::find(exe, home),
         Product::Ci => None,
     };
     if let Some(editor) = &editor
@@ -642,7 +643,7 @@ impl Updater {
         )?;
 
         let editor = match self.product {
-            Product::Runner => Editor::find(&self.exe, self.home.as_deref()),
+            Product::Daemon => Editor::find(&self.exe, self.home.as_deref()),
             Product::Ci => None,
         };
         let mut replacements = vec![Replacement::new(binary, self.exe.clone(), false)];
@@ -872,7 +873,7 @@ mod tests {
                     .join(format!("zeughaus-update-{tag}-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&root);
                 std::fs::create_dir_all(root.join("bin")).unwrap();
-                std::fs::write(root.join("bin/zeughaus-runner"), "old runner").unwrap();
+                std::fs::write(root.join("bin/zeughausd"), "old runner").unwrap();
                 std::fs::write(root.join("bin/zeughaus"), "old editor").unwrap();
                 let root = std::fs::canonicalize(&root).unwrap();
                 Fixture { root }
@@ -902,7 +903,7 @@ mod tests {
                 let pack = self.path("pack");
                 let top = pack.join(&stem);
                 std::fs::create_dir_all(&top).unwrap();
-                let runner = top.join("zeughaus-runner");
+                let runner = top.join("zeughausd");
                 std::fs::write(
                     &runner,
                     format!(
@@ -969,8 +970,8 @@ mod tests {
                     platform: PLATFORM,
                     work: self.path("state/updates"),
                     state_dir: self.state_dir(),
-                    exe: self.path("bin/zeughaus-runner"),
-                    product: Product::Runner,
+                    exe: self.path("bin/zeughausd"),
+                    product: Product::Daemon,
                     home: None,
                     keys: vec![manifest::public_key(&SEED)],
                     own: 3,
@@ -980,14 +981,14 @@ mod tests {
             }
 
             fn runner_is_new(&self) -> bool {
-                self.text("bin/zeughaus-runner").contains("# new runner")
+                self.text("bin/zeughausd").contains("# new runner")
             }
 
             /// Nothing the update was to replace has changed.
             fn assert_untouched(&self) {
-                assert_eq!(self.text("bin/zeughaus-runner"), "old runner");
+                assert_eq!(self.text("bin/zeughausd"), "old runner");
                 assert_eq!(self.text("bin/zeughaus"), "old editor");
-                assert!(!self.path("bin/zeughaus-runner.new").exists());
+                assert!(!self.path("bin/zeughausd.new").exists());
                 assert!(!self.path("bin/zeughaus.new").exists());
             }
         }
@@ -1008,12 +1009,12 @@ mod tests {
             let installed = updater.install(7).unwrap();
             assert_eq!(installed.version, VERSION);
             assert!(fx.runner_is_new());
-            let mode = std::fs::metadata(fx.path("bin/zeughaus-runner"))
+            let mode = std::fs::metadata(fx.path("bin/zeughausd"))
                 .unwrap()
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o755);
-            assert!(!fx.path("bin/zeughaus-runner.new").exists());
+            assert!(!fx.path("bin/zeughausd.new").exists());
             // What was downloaded stays until the next update prunes it.
             assert!(fx.path("state/updates/7/manifest.json").is_file());
             assert!(
@@ -1029,7 +1030,7 @@ mod tests {
             fx.publish_build(7);
             fx.updater().update(7);
             assert!(fx.runner_is_new());
-            assert_eq!(fx.text("bin/zeughaus-runner.previous"), "old runner");
+            assert_eq!(fx.text("bin/zeughausd.previous"), "old runner");
             let state = fx.state();
             assert_eq!((state.installed, state.previous), (7, 3));
             assert_eq!((state.starts, state.confirmed), (0, false));
@@ -1066,8 +1067,8 @@ mod tests {
             let fx = Fixture::new("rollback");
             fx.publish_build(7);
             fx.updater().update(7);
-            let exe = fx.path("bin/zeughaus-runner");
-            let boot = || boot_restore(&fx.state_dir(), &exe, Product::Runner, None, 7);
+            let exe = fx.path("bin/zeughausd");
+            let boot = || boot_restore(&fx.state_dir(), &exe, Product::Daemon, None, 7);
             for starts in 1..=STARTS {
                 assert_eq!(boot(), Ok(false));
                 assert_eq!(fx.state().starts, starts);
@@ -1083,7 +1084,7 @@ mod tests {
 
             // Build 3 is not on trial: its starts are not counted.
             assert_eq!(
-                boot_restore(&fx.state_dir(), &exe, Product::Runner, None, 3),
+                boot_restore(&fx.state_dir(), &exe, Product::Daemon, None, 3),
                 Ok(false)
             );
             assert_eq!(fx.state().starts, 0);
@@ -1091,9 +1092,9 @@ mod tests {
 
         #[cfg(not(target_os = "macos"))]
         fn assert_untouched_after_rollback(fx: &Fixture) {
-            assert_eq!(fx.text("bin/zeughaus-runner"), "old runner");
+            assert_eq!(fx.text("bin/zeughausd"), "old runner");
             assert_eq!(fx.text("bin/zeughaus"), "old editor");
-            assert!(!fx.path("bin/zeughaus-runner.previous").exists());
+            assert!(!fx.path("bin/zeughausd.previous").exists());
             assert!(!fx.path("bin/zeughaus.previous").exists());
         }
 
@@ -1103,8 +1104,8 @@ mod tests {
             let fx = Fixture::new("rollback-command");
             fx.publish_build(7);
             fx.updater().update(7);
-            let exe = fx.path("bin/zeughaus-runner");
-            let rollback = || command(&["rollback".into()], &fx.state_dir(), &exe, Product::Runner);
+            let exe = fx.path("bin/zeughausd");
+            let rollback = || command(&["rollback".into()], &fx.state_dir(), &exe, Product::Daemon);
             let answer = rollback().unwrap();
             assert!(answer.starts_with("rolled back to build 3;"), "{answer}");
             assert!(answer.ends_with("restart it"), "{answer}");
@@ -1112,7 +1113,7 @@ mod tests {
             assert_eq!(fx.state().refused, Some(7));
 
             assert_eq!(rollback(), Err("no previous build to go back to".into()));
-            assert!(command(&["sideways".into()], &fx.state_dir(), &exe, Product::Runner).is_err());
+            assert!(command(&["sideways".into()], &fx.state_dir(), &exe, Product::Daemon).is_err());
         }
 
         #[test]
@@ -1156,7 +1157,7 @@ mod tests {
             fx.publish(7, &fx.manifest(7, &archive), &SEED, &archive);
             let err = fx.updater().install(7).err().unwrap();
             assert!(
-                err.contains("the new zeughaus-runner does not start"),
+                err.contains("the new zeughausd does not start"),
                 "{err}"
             );
             assert!(err.contains("build 6"), "{err}");
@@ -1166,26 +1167,26 @@ mod tests {
         #[test]
         fn a_windows_style_replace_renames_the_running_file_aside() {
             let fx = Fixture::new("aside");
-            let target = fx.path("bin/zeughaus-runner");
-            let staged = fx.path("bin/zeughaus-runner.new");
+            let target = fx.path("bin/zeughausd");
+            let staged = fx.path("bin/zeughausd.new");
             let previous = previous_of(&target);
             std::fs::write(&staged, "new runner").unwrap();
             std::fs::write(&previous, "older runner").unwrap();
 
             replace_aside(&staged, &target, &previous, false).unwrap();
-            assert_eq!(fx.text("bin/zeughaus-runner"), "new runner");
-            assert_eq!(fx.text("bin/zeughaus-runner.previous"), "old runner");
+            assert_eq!(fx.text("bin/zeughausd"), "new runner");
+            assert_eq!(fx.text("bin/zeughausd.previous"), "old runner");
             assert!(!staged.exists());
 
             // Nothing to put in place: both builds stay as they are.
             assert!(replace_aside(&staged, &target, &previous, false).is_err());
-            assert_eq!(fx.text("bin/zeughaus-runner"), "new runner");
-            assert_eq!(fx.text("bin/zeughaus-runner.previous"), "old runner");
+            assert_eq!(fx.text("bin/zeughausd"), "new runner");
+            assert_eq!(fx.text("bin/zeughausd.previous"), "old runner");
 
             restore_aside(&target, &previous, false).unwrap();
-            assert_eq!(fx.text("bin/zeughaus-runner"), "old runner");
+            assert_eq!(fx.text("bin/zeughausd"), "old runner");
             assert!(!previous.exists());
-            assert!(!fx.path("bin/zeughaus-runner.failed").exists());
+            assert!(!fx.path("bin/zeughausd.failed").exists());
         }
 
         #[test]
@@ -1292,7 +1293,7 @@ mod tests {
             let fx = Fixture::new("all-or-nothing");
             std::fs::write(fx.path("first-new"), "first").unwrap();
             let replacements = [
-                Replacement::new(fx.path("first-new"), fx.path("bin/zeughaus-runner"), false),
+                Replacement::new(fx.path("first-new"), fx.path("bin/zeughausd"), false),
                 // Nothing to write the second one from.
                 Replacement::new(fx.path("no-such-file"), fx.path("bin/zeughaus"), false),
             ];

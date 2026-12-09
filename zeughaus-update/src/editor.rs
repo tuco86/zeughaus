@@ -164,12 +164,12 @@ mod tests {
             editor
         ));
         assert!(!runs_file(
-            Path::new("/home/u/.cargo/bin/zeughaus-runner"),
+            Path::new("/home/u/.cargo/bin/zeughausd"),
             editor
         ));
         assert!(!runs_file(Path::new("/usr/bin/zeughaus"), editor));
         assert!(!runs_file(
-            Path::new("/home/u/.cargo/bin/zeughaus-runner (deleted)"),
+            Path::new("/home/u/.cargo/bin/zeughausd (deleted)"),
             editor
         ));
     }

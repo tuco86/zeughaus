@@ -16,37 +16,37 @@
 //! means, and the fingerprint in the URL is what makes that safe.
 //!
 //! ```text
-//! zeughaus-runner trigger <endpoint> <node-id> [payload]
-//! zeughaus-runner hold <endpoint> on|off
-//! zeughaus-runner mcp [--ci <url>]
-//! zeughaus-runner ci repo [--json] [<path>]
-//! zeughaus-runner ci find [--json] <repo> <sha>
-//! zeughaus-runner ci doc [--json] <repo> <number>
-//! zeughaus-runner ci reevaluate [--json] <repo> <number>
-//! zeughaus-runner ci plan-write [--json] [--ticket <n>] [--omp-session <file>] <repo> <file>
-//! zeughaus-runner ci wait <repo> <number|sha> [<job>]
-//! zeughaus-runner ci overdue <repo> <number> <job>
-//! zeughaus-runner ci session [--json] <id>
-//! zeughaus-runner ci claim [--json] <repo> ticket|pipeline <n>
-//! zeughaus-runner ci renew
-//! zeughaus-runner ci release [<repo> ticket|pipeline <n>]
-//! zeughaus-runner ci responsible [--json] <repo> <n>
-//! zeughaus-runner ci ask <file>
-//! zeughaus-runner ci ask-close
-//! zeughaus-runner plan <repo> --branch <branch> --origin <origin> [--ticket <n> [--resume <file>]]
-//! zeughaus-runner master <repo> --ticket <n> --branch <branch> --origin <origin>
-//! zeughaus-runner maintain
-//! zeughaus-runner tidy [--dry-run] [--list]
-//! zeughaus-runner claude login [--ci <url>] [--no-browser] | status [--ci <url>] | token [--ci <url>]
-//! zeughaus-runner timeout <seconds> -- <program> [args..]
-//! zeughaus-runner image-lock <file> -- <program> [args..]
-//! zeughaus-runner release keygen <file>
-//! zeughaus-runner release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
-//! zeughaus-runner release stamp <build> <file>...
-//! zeughaus-runner release verify <dir>
-//! zeughaus-runner version
-//! zeughaus-runner update status|rollback
-//! zeughaus-runner install <desktop|macos|service|windows> [--channel <c>] [--feed-addr <a>] [--bin-dir <dir>] [--from <dir>] [--no-service]
+//! zeughausd trigger <endpoint> <node-id> [payload]
+//! zeughausd hold <endpoint> on|off
+//! zeughausd mcp [--ci <url>]
+//! zeughausd ci repo [--json] [<path>]
+//! zeughausd ci find [--json] <repo> <sha>
+//! zeughausd ci doc [--json] <repo> <number>
+//! zeughausd ci reevaluate [--json] <repo> <number>
+//! zeughausd ci plan-write [--json] [--ticket <n>] [--omp-session <file>] <repo> <file>
+//! zeughausd ci wait <repo> <number|sha> [<job>]
+//! zeughausd ci overdue <repo> <number> <job>
+//! zeughausd ci session [--json] <id>
+//! zeughausd ci claim [--json] <repo> ticket|pipeline <n>
+//! zeughausd ci renew
+//! zeughausd ci release [<repo> ticket|pipeline <n>]
+//! zeughausd ci responsible [--json] <repo> <n>
+//! zeughausd ci ask <file>
+//! zeughausd ci ask-close
+//! zeughausd plan <repo> --branch <branch> --origin <origin> [--ticket <n> [--resume <file>]]
+//! zeughausd master <repo> --ticket <n> --branch <branch> --origin <origin>
+//! zeughausd maintain
+//! zeughausd tidy [--dry-run] [--list]
+//! zeughausd claude login [--ci <url>] [--no-browser] | status [--ci <url>] | token [--ci <url>]
+//! zeughausd timeout <seconds> -- <program> [args..]
+//! zeughausd image-lock <file> -- <program> [args..]
+//! zeughausd release keygen <file>
+//! zeughausd release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
+//! zeughausd release stamp <build> <file>...
+//! zeughausd release verify <dir>
+//! zeughausd version
+//! zeughausd update status|rollback
+//! zeughausd install <desktop|macos|service|windows> [--channel <c>] [--feed-addr <a>] [--bin-dir <dir>] [--from <dir>] [--no-service]
 //! ```
 
 use std::path::Path;
@@ -57,43 +57,43 @@ use zeughaus_link::{
     HOLD_PATH, HoldReply, HoldRequest, MAX_HOLD_BYTES, TRIGGERS_PATH, TriggerRequest, credentials,
 };
 
-/// What the binary accepts. A runner serves on whatever state directory it
+/// What the binary accepts. A worker serves on whatever state directory it
 /// is given, so an argument it does not know must never fall through to
-/// serving: a second runner on the same state directory takes the first
+/// serving: a second worker on the same state directory takes the first
 /// one's terminals.
 pub(crate) const USAGE: &str = "\
-usage: zeughaus-runner [--state-dir <dir>] [--feed-addr <host:port>] [--keep-runs <n>]
-       zeughaus-runner trigger <endpoint> <node-id> [payload]
-       zeughaus-runner hold <endpoint> on|off
-       zeughaus-runner mcp [--ci <url>]
-       zeughaus-runner ci repo [--json] [<path>]
-       zeughaus-runner ci find [--json] <repo> <sha>
-       zeughaus-runner ci doc [--json] <repo> <number>
-       zeughaus-runner ci reevaluate [--json] <repo> <number>
-       zeughaus-runner ci plan-write [--json] [--ticket <n>] [--omp-session <file>] <repo> <file>
-       zeughaus-runner ci wait <repo> <number|sha> [<job>]
-       zeughaus-runner ci overdue <repo> <number> <job>
-       zeughaus-runner ci session [--json] <id>
-       zeughaus-runner ci claim [--json] <repo> ticket|pipeline <n>
-       zeughaus-runner ci renew
-       zeughaus-runner ci release [<repo> ticket|pipeline <n>]
-       zeughaus-runner ci responsible [--json] <repo> <n>
-       zeughaus-runner ci ask <file>
-       zeughaus-runner ci ask-close
-       zeughaus-runner plan <repo> --branch <branch> --origin <origin> [--ticket <n> [--resume <file>]]
-       zeughaus-runner master <repo> --ticket <n> --branch <branch> --origin <origin>
-       zeughaus-runner maintain
-       zeughaus-runner tidy [--dry-run] [--list]
-       zeughaus-runner claude login [--ci <url>] [--no-browser] | status [--ci <url>] | token [--ci <url>]
-       zeughaus-runner timeout <seconds> -- <program> [args..]
-       zeughaus-runner image-lock <file> -- <program> [args..]
-       zeughaus-runner release keygen <file>
-       zeughaus-runner release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
-       zeughaus-runner release stamp <build> <file>...
-       zeughaus-runner release verify <dir>
-       zeughaus-runner version
-       zeughaus-runner update status|rollback
-       zeughaus-runner install <desktop|macos|service|windows> [--channel <c>] [--feed-addr <a>] [--bin-dir <dir>] [--from <dir>] [--no-service]";
+usage: zeughausd worker [--state-dir <dir>] [--feed-addr <host:port>] [--keep-runs <n>]
+       zeughausd trigger <endpoint> <node-id> [payload]
+       zeughausd hold <endpoint> on|off
+       zeughausd mcp [--ci <url>]
+       zeughausd ci repo [--json] [<path>]
+       zeughausd ci find [--json] <repo> <sha>
+       zeughausd ci doc [--json] <repo> <number>
+       zeughausd ci reevaluate [--json] <repo> <number>
+       zeughausd ci plan-write [--json] [--ticket <n>] [--omp-session <file>] <repo> <file>
+       zeughausd ci wait <repo> <number|sha> [<job>]
+       zeughausd ci overdue <repo> <number> <job>
+       zeughausd ci session [--json] <id>
+       zeughausd ci claim [--json] <repo> ticket|pipeline <n>
+       zeughausd ci renew
+       zeughausd ci release [<repo> ticket|pipeline <n>]
+       zeughausd ci responsible [--json] <repo> <n>
+       zeughausd ci ask <file>
+       zeughausd ci ask-close
+       zeughausd plan <repo> --branch <branch> --origin <origin> [--ticket <n> [--resume <file>]]
+       zeughausd master <repo> --ticket <n> --branch <branch> --origin <origin>
+       zeughausd maintain
+       zeughausd tidy [--dry-run] [--list]
+       zeughausd claude login [--ci <url>] [--no-browser] | status [--ci <url>] | token [--ci <url>]
+       zeughausd timeout <seconds> -- <program> [args..]
+       zeughausd image-lock <file> -- <program> [args..]
+       zeughausd release keygen <file>
+       zeughausd release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
+       zeughausd release stamp <build> <file>...
+       zeughausd release verify <dir>
+       zeughausd version
+       zeughausd update status|rollback
+       zeughausd install <desktop|macos|service|windows> [--channel <c>] [--feed-addr <a>] [--bin-dir <dir>] [--from <dir>] [--no-service]";
 
 /// Runs `timeout` if the first argument names it. Checked before the serving
 /// flags are read and before `--state-dir` is stripped: everything after the
@@ -217,18 +217,32 @@ pub fn run(args: &[String], state_dir: &Path) -> Option<ExitCode> {
                 }
             });
         }
-        _ => {
-            return match check_serve_args(&positional) {
+        Some("worker") => {
+            return match check_serve_args(&positional[1..]) {
                 Ok(ServeArgs::Serve) => None,
                 Ok(ServeArgs::Help) => {
                     println!("{USAGE}");
                     Some(ExitCode::SUCCESS)
                 }
                 Err(e) => {
-                    eprintln!("[runner] {e}\n{USAGE}");
+                    eprintln!("[worker] {e}\n{USAGE}");
                     Some(ExitCode::FAILURE)
                 }
             };
+        }
+        Some("-h" | "--help" | "help") => {
+            println!("{USAGE}");
+            return Some(ExitCode::SUCCESS);
+        }
+        // Nothing serves without being asked to: a bare invocation says what
+        // the binary does.
+        None => {
+            eprintln!("{USAGE}");
+            return Some(ExitCode::FAILURE);
+        }
+        Some(other) => {
+            eprintln!("[zeughausd] unknown subcommand {other:?}\n{USAGE}");
+            return Some(ExitCode::FAILURE);
         }
     };
     let command = match command {
@@ -287,7 +301,7 @@ fn update(args: &[String], state_dir: &Path) -> ExitCode {
     let answer = std::env::current_exe()
         .map_err(|e| format!("this executable cannot be located: {e}"))
         .and_then(|exe| {
-            zeughaus_update::command(args, state_dir, &exe, zeughaus_update::Product::Runner)
+            zeughaus_update::command(args, state_dir, &exe, zeughaus_update::Product::Daemon)
         });
     match answer {
         Ok(text) => {
@@ -340,7 +354,7 @@ enum Command {
 
 fn parse_trigger(args: &[String]) -> Result<Command, String> {
     let [endpoint, node_id, rest @ ..] = args else {
-        return Err("usage: zeughaus-runner trigger <endpoint> <node-id> [payload]".to_owned());
+        return Err("usage: zeughausd trigger <endpoint> <node-id> [payload]".to_owned());
     };
     let node_id = node_id
         .parse::<u64>()
@@ -364,7 +378,7 @@ fn parse_trigger(args: &[String]) -> Result<Command, String> {
 
 fn parse_hold(args: &[String]) -> Result<Command, String> {
     let [endpoint, state] = args else {
-        return Err("usage: zeughaus-runner hold <endpoint> on|off".to_owned());
+        return Err("usage: zeughausd hold <endpoint> on|off".to_owned());
     };
     let held = match state.as_str() {
         "on" => true,

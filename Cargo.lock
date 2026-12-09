@@ -7513,39 +7513,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zeughaus-runner"
-version = "0.3.0-dev"
-dependencies = [
- "base64 0.23.1",
- "hex",
- "libc",
- "ring",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "weida",
- "weida-openbao",
- "windows-sys 0.61.2",
- "zeughaus-blobs",
- "zeughaus-capture",
- "zeughaus-core",
- "zeughaus-db",
- "zeughaus-flow",
- "zeughaus-graph",
- "zeughaus-job",
- "zeughaus-link",
- "zeughaus-llm",
- "zeughaus-ml",
- "zeughaus-mux",
- "zeughaus-record",
- "zeughaus-runtime",
- "zeughaus-terminal",
- "zeughaus-transform",
- "zeughaus-update",
-]
-
-[[package]]
 name = "zeughaus-runtime"
 version = "0.3.0-dev"
 dependencies = [
@@ -7811,6 +7778,39 @@ dependencies = [
  "zeughaus-wezterm-dynamic",
  "zeughaus-wezterm-escape-parser",
  "zeughaus-wezterm-surface",
+]
+
+[[package]]
+name = "zeughausd"
+version = "0.3.0-dev"
+dependencies = [
+ "base64 0.23.1",
+ "hex",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "weida",
+ "weida-openbao",
+ "windows-sys 0.61.2",
+ "zeughaus-blobs",
+ "zeughaus-capture",
+ "zeughaus-core",
+ "zeughaus-db",
+ "zeughaus-flow",
+ "zeughaus-graph",
+ "zeughaus-job",
+ "zeughaus-link",
+ "zeughaus-llm",
+ "zeughaus-ml",
+ "zeughaus-mux",
+ "zeughaus-record",
+ "zeughaus-runtime",
+ "zeughaus-terminal",
+ "zeughaus-transform",
+ "zeughaus-update",
 ]
 
 [[package]]

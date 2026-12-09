@@ -653,7 +653,7 @@ mod tests {
                 tag: "localhost/zci-demo-arch:0123456789abcdef",
                 cpus: 12,
                 memory: "24g",
-                runner: Path::new("/s/bin/zeughaus-runner"),
+                runner: Path::new("/s/bin/zeughausd"),
                 images_lock: Path::new("/s/ci/images.lock"),
             },
         })
@@ -672,7 +672,7 @@ mod tests {
         assert!(script.contains("podman run --rm -it --init"));
         assert!(script.contains("/ci/inputs:ro"));
         assert!(script.contains(
-            "podman image exists 'localhost/zci-demo-arch:0123456789abcdef' || '/s/bin/zeughaus-runner' image-lock '/s/ci/images.lock' -- podman build -t 'localhost/zci-demo-arch:0123456789abcdef' "
+            "podman image exists 'localhost/zci-demo-arch:0123456789abcdef' || '/s/bin/zeughausd' image-lock '/s/ci/images.lock' -- podman build -t 'localhost/zci-demo-arch:0123456789abcdef' "
         ));
     }
 
@@ -686,7 +686,7 @@ mod tests {
             "container system status >/dev/null 2>&1 || container system start --enable-kernel-install || exit 71"
         ));
         assert!(script.contains(
-            "container image inspect 'localhost/zci-demo-arch:0123456789abcdef' >/dev/null 2>&1 || '/s/bin/zeughaus-runner' image-lock '/s/ci/images.lock' -- container build -t 'localhost/zci-demo-arch:0123456789abcdef' -f '.zeughaus-ci/arch.Containerfile' --cpus 12 --memory '24g' '.zeughaus-ci' || exit 71\n"
+            "container image inspect 'localhost/zci-demo-arch:0123456789abcdef' >/dev/null 2>&1 || '/s/bin/zeughausd' image-lock '/s/ci/images.lock' -- container build -t 'localhost/zci-demo-arch:0123456789abcdef' -f '.zeughaus-ci/arch.Containerfile' --cpus 12 --memory '24g' '.zeughaus-ci' || exit 71\n"
         ));
         assert!(script.contains("container run --rm -it --init --name 'zci-demo.7.build'"));
         assert!(script.contains("-v '/s/runs/4/inputs':/ci/inputs -w /work"));
@@ -902,7 +902,7 @@ mod tests {
                     tag: "localhost/zci-demo-trixie:0123456789abcdef",
                     cpus: 4,
                     memory: "8g",
-                    runner: Path::new("/s/bin/zeughaus-runner"),
+                    runner: Path::new("/s/bin/zeughausd"),
                     images_lock: Path::new("/s/ci/images.lock"),
                 },
             );
@@ -1055,7 +1055,7 @@ mod tests {
             std::fs::create_dir_all(ws.join(CI_DIR)).unwrap();
             std::fs::create_dir_all(&run).unwrap();
             std::fs::write(ws.join(CI_DIR).join("build.sh"), "echo ran; exit 3\n").unwrap();
-            // Stands in for `zeughaus-runner timeout <secs> -- <program> ..`.
+            // Stands in for `zeughausd timeout <secs> -- <program> ..`.
             let stub = base.join("timeout-stub");
             stand_in(&stub, "shift 3\nexec \"$@\"\n");
             let a = assignment(Place::Host);

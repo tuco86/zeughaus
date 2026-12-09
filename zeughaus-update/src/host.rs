@@ -217,10 +217,10 @@ pub fn record(state_dir: &Path, config: &InstallConfig, channel: &str) -> Result
 /// that asks a person to run it.
 pub fn restart_hint(profile: Option<&str>) -> &'static str {
     match profile {
-        Some("desktop") => "systemctl --user reload zeughaus-runner",
-        Some("service") => "sudo systemctl --user -M zeughaus@ reload zeughaus-runner",
-        Some("macos") => "launchctl kill SIGUSR1 gui/$(id -u)/net.doodleshnookie.zeughaus-runner",
-        Some("windows") => "schtasks /End /TN zeughaus-runner && schtasks /Run /TN zeughaus-runner",
+        Some("desktop") => "systemctl --user reload zeughausd",
+        Some("system") => "sudo systemctl reload zeughausd",
+        Some("macos") => "launchctl kill SIGUSR1 gui/$(id -u)/net.doodleshnookie.zeughausd",
+        Some("windows") => "schtasks /End /TN zeughausd && schtasks /Run /TN zeughausd",
         Some("ci") => "sudo systemctl --user -M zeughaus-ci@ restart zeughaus-ci",
         _ => "restart it",
     }

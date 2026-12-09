@@ -99,7 +99,7 @@ fn main() -> ExitCode {
         let mut args = std::env::args_os().skip(1);
         if args.next().as_deref() == Some(std::ffi::OsStr::new("shim")) {
             let Some(dir) = args.next() else {
-                eprintln!("[shim] usage: zeughaus-runner shim <terminal-dir>");
+                eprintln!("[shim] usage: zeughausd shim <terminal-dir>");
                 return ExitCode::FAILURE;
             };
             return zeughaus_terminal::shim::run(std::path::Path::new(&dir));
@@ -194,7 +194,7 @@ fn main() -> ExitCode {
     // too often is replaced by the previous build here, before anything is
     // bound. On Windows there is no lock, but the same place.
     if let Ok(exe) = exe.as_ref() {
-        zeughaus_update::boot(&state_dir, exe, zeughaus_update::Product::Runner);
+        zeughaus_update::boot(&state_dir, exe, zeughaus_update::Product::Daemon);
     }
     // A malformed `enlist.toml` is refused before anything is bound: a runner
     // that silently stays out of the CI would leave its jobs waiting.
@@ -439,7 +439,7 @@ fn main() -> ExitCode {
             zeughaus_update::start(
                 &state_dir,
                 exe.clone(),
-                zeughaus_update::Product::Runner,
+                zeughaus_update::Product::Daemon,
                 may_restart,
                 Box::new(restart_signal::request),
                 Box::new({

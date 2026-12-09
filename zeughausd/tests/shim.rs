@@ -23,7 +23,7 @@ mod io {
         let root = std::env::temp_dir().join(format!("zh-shim-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         ShimHost {
-            program: PathBuf::from(env!("CARGO_BIN_EXE_zeughaus-runner")),
+            program: PathBuf::from(env!("CARGO_BIN_EXE_zeughausd")),
             args: vec!["shim".into()],
             root,
         }
@@ -118,7 +118,7 @@ mod io {
             &launch,
             format!(
                 "trap 'exit 129' HUP\n'{}' timeout 600 -- /bin/sh '{}'\nexit $?\n",
-                env!("CARGO_BIN_EXE_zeughaus-runner"),
+                env!("CARGO_BIN_EXE_zeughausd"),
                 job.display()
             ),
         )
