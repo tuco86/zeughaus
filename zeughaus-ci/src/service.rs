@@ -1,12 +1,14 @@
-//! `zeughaus-ci serve`: the one process that holds pipelines. Runners
-//! enlist into it, editors read from it, and forges post to its webhook
-//! intake.
+//! `zeughaus-ci serve`: the one process that holds pipelines. Hosts park at
+//! it, their runners enlist through them, editors read from it and reach
+//! hosts through it, and forges post to its webhook intake.
 //!
-//! One weida listener carries every service: `/enlist` and `/artifacts` for
-//! runners; `/ci`, `/events`, `/snapshot`, `/mux` and `/manual` for editors.
-//! Trust is pinned keys in both directions. The listener lets in the editors
-//! under `<state-dir>/clients/` and the runners `ci.toml` names, and each
-//! service then admits only the kind of peer it is for.
+//! One weida listener carries every service: `/route/park` for hosts;
+//! `/enlist` and `/artifacts` for the runners a host relays; `/route/open`,
+//! `/ci`, `/events`, `/snapshot`, `/kraxn/view`, `/kraxn/catalog`,
+//! `/manual` and `/state` for editors. Trust is pinned keys in both
+//! directions. The listener lets in the editors under
+//! `<state-dir>/clients/` and the hosts `ci.toml` names, and each service
+//! then admits only the kind of peer it is for.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -15,24 +17,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use kraxn_weida::{CATALOG_PATH, Server, VIEW_PATH};
 use weida::{
     Binding, EndpointAddr, Fingerprint, Listener, Publisher, Runtime, RuntimeConfig, ServerTls,
 };
 use zeughaus_link::{
-    ARTIFACTS_PATH, CI_PATH, ENLIST_PATH, EVENTS_PATH, MANUAL_PATH, MUX_PATH, RuntimeEvent,
-    SNAPSHOT_PATH, STATE_PATH, TOPIC_CI, credentials,
+    ARTIFACTS_PATH, CI_PATH, ENLIST_PATH, EVENTS_PATH, MANUAL_PATH, RuntimeEvent, SNAPSHOT_PATH,
+    STATE_PATH, TOPIC_CI, credentials,
 };
 
+use crate::archive::Archive;
 use crate::artifacts::ArtifactService;
 use crate::config::{CiConfig, Shared};
 use crate::enlist::EnlistService;
+use crate::route::Hosts;
 use crate::runners::Runners;
 use crate::scheduler::{self, Alert, CiChange, Started};
 use crate::secrets::{self, Secrets};
 use crate::serve::{self, CiServer};
 use crate::sessions::Sessions;
-use crate::transcripts::{self, Transcripts};
-use crate::{hook, manual, transport};
+use crate::{hook, manual, route, transport};
 
 const USAGE: &str = "usage: zeughaus-ci serve --listen <host:port> [--hook <host:port>]";
 
@@ -107,9 +111,11 @@ fn restart(_exe: &Path) {
 /// accepting.
 struct Bound {
     url: String,
+    /// The CI's own fingerprint, which hosts know it by.
+    fingerprint: String,
     listener: Listener,
     _binding: Binding,
-    _runtime: Runtime,
+    runtime: Runtime,
 }
 
 /// Binds `listen` under the identity stored in `state_dir` and returns the
@@ -123,11 +129,11 @@ async fn bind(listen: SocketAddr, state_dir: &Path, config: &CiConfig) -> Result
         .fingerprint()
         .map_err(|e| format!("cannot fingerprint the CI identity: {e}"))?;
     let mut trust = credentials::client_trust(state_dir)?;
-    for (name, runner) in &config.runners {
-        let pin = runner
+    for (alias, host) in &config.hosts {
+        let pin = host
             .fingerprint
             .parse::<Fingerprint>()
-            .map_err(|e| format!("runner {name}: {e}"))?;
+            .map_err(|e| format!("host {alias}: {e}"))?;
         trust = trust.and_pin(pin);
     }
     let runtime =
@@ -137,6 +143,7 @@ async fn bind(listen: SocketAddr, state_dir: &Path, config: &CiConfig) -> Result
         .bind_quic(listen, ServerTls::new(identity).require_client(trust))
         .await
         .map_err(|e| format!("cannot bind {listen}: {e}"))?;
+    let own = fingerprint.to_string();
     let url = EndpointAddr {
         host: announced_host(listen),
         port: Some(binding.local_addr().port()),
@@ -146,9 +153,10 @@ async fn bind(listen: SocketAddr, state_dir: &Path, config: &CiConfig) -> Result
     .to_string();
     Ok(Bound {
         url,
+        fingerprint: own,
         listener,
         _binding: binding,
-        _runtime: runtime,
+        runtime,
     })
 }
 
@@ -255,6 +263,8 @@ fn serve(args: &[String], state_dir: &Path) -> Result<std::convert::Infallible, 
     }
     let (docs_tx, docs_rx) = std::sync::mpsc::channel::<String>();
     let docs_lock = Arc::new(std::sync::Mutex::new(()));
+    let hosts = Hosts::new();
+    let (orders, archive_orders) = tokio::sync::mpsc::unbounded_channel();
     let Started {
         alerts,
         changes,
@@ -266,8 +276,20 @@ fn serve(args: &[String], state_dir: &Path) -> Result<std::convert::Infallible, 
         Arc::clone(&runners),
         Arc::clone(&docs_lock),
         docs_tx.clone(),
+        orders.clone(),
     );
-    let transcripts = Arc::new(Transcripts::new(state_dir.to_path_buf()));
+    let archive = Arc::new(Archive::new(
+        state_dir.to_path_buf(),
+        Arc::clone(&config),
+        // No listener: its streams come in through `Archive::accept`, which
+        // admits editors only.
+        Server::detached(&bound.runtime, |_, _, _| None),
+        hosts.clone(),
+        bound.fingerprint.clone(),
+        tx.clone(),
+        rt.handle().clone(),
+    ));
+    rt.spawn(Arc::clone(&archive).run(archive_orders));
     let seq = Arc::new(AtomicU64::new(0));
     let listener = &bound.listener;
     let (sessions_tx, sessions_rx) = std::sync::mpsc::channel::<()>();
@@ -280,7 +302,10 @@ fn serve(args: &[String], state_dir: &Path) -> Result<std::convert::Infallible, 
         docs_tx.clone(),
         sessions_tx,
         session_alerts_tx,
+        hosts.clone(),
+        orders,
     ));
+    sessions.follow_live();
     {
         let sessions = Arc::clone(&sessions);
         std::thread::Builder::new()
@@ -314,10 +339,16 @@ fn serve(args: &[String], state_dir: &Path) -> Result<std::convert::Infallible, 
     #[cfg(unix)]
     reload_on_hangup(&rt, Arc::clone(&config), state_dir, docs_tx.clone());
 
+    route::serve(listener, Arc::clone(&config), hosts.clone())?;
+    for path in [VIEW_PATH, CATALOG_PATH] {
+        let replier = listener
+            .replier(path)
+            .map_err(|e| format!("no archive service on {path}: {e}"))?;
+        rt.spawn(Arc::clone(&archive).accept(replier));
+    }
     match listener.replier(ENLIST_PATH) {
         Ok(replier) => {
             let service = Arc::new(EnlistService::new(
-                state_dir.to_path_buf(),
                 Arc::clone(&config),
                 Arc::clone(&runners),
                 tx,
@@ -362,7 +393,8 @@ fn serve(args: &[String], state_dir: &Path) -> Result<std::convert::Infallible, 
                 Arc::clone(&config),
                 Arc::clone(&secrets),
                 Arc::clone(&runners),
-                Arc::clone(&transcripts),
+                Arc::clone(&archive),
+                hosts,
                 docs_lock,
                 docs_tx,
                 Arc::clone(&sessions),
@@ -381,16 +413,6 @@ fn serve(args: &[String], state_dir: &Path) -> Result<std::convert::Infallible, 
             ));
         }
         Err(e) => eprintln!("[ci] no snapshot service: {e}"),
-    }
-    match listener.replier(MUX_PATH) {
-        Ok(replier) => {
-            rt.spawn(transcripts::serve(
-                replier,
-                Arc::clone(&config),
-                Arc::clone(&transcripts),
-            ));
-        }
-        Err(e) => eprintln!("[ci] no mux service: {e}"),
     }
     match listener.replier(MANUAL_PATH) {
         Ok(replier) => {

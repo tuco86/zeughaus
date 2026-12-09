@@ -921,8 +921,9 @@ mod tests {
     }
 
     /// The runner every parsed config needs.
-    const RUNNERS: &str = "default_runner = \"r\"\n[runners.r]\n\
-        fingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n";
+    const RUNNERS: &str = "default_runner = \"r\"\n[hosts.r]\n\
+        fingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+        [runners.r]\nhost = \"r\"\nuser = \"zeughaus\"\n";
 
     #[test]
     fn check_without_secrets_or_names_is_empty() {

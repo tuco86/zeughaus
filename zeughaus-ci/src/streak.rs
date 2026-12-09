@@ -193,6 +193,7 @@ mod tests {
             excerpt: None,
             expected_secs: None,
             shared_with: None,
+            terminal: None,
         }
     }
 

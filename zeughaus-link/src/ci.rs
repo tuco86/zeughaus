@@ -6,9 +6,9 @@
 //! record is announced on `/events` as [`RuntimeEvent::CiPipeline`]
 //! (crate::RuntimeEvent) and the editor then asks for the rows it shows.
 //!
-//! A transcript is a read-only terminal in the CI's mux:
-//! [`CiRequest::OpenTranscript`] answers with the terminal id, which the
-//! editor attaches through the normal mux exchanges.
+//! A transcript is a kraxn session on the CI's `/kraxn/view`:
+//! [`CiRequest::OpenTranscript`] answers with the session's name and, while
+//! the job runs, the route to its terminal on its host ([`LiveRoute`]).
 
 use std::collections::BTreeMap;
 
@@ -135,10 +135,10 @@ pub const MAX_PIPELINES_PER_REQUEST: u32 = 50;
 /// The most lines one [`CiRequest::Timing`] returns.
 pub const MAX_TIMING_LINES: u32 = 100;
 
-/// How much of a job's output, counted from its end, the CI reads to answer
-/// a [`CiRequest::Timing`]; [`JobTiming::truncated`] says when there was
-/// more.
-pub const TIMING_READ_BYTES: usize = 64 << 20;
+/// How many rows of a job's output, counted from its end, the CI reads to
+/// answer a [`CiRequest::Log`] or [`CiRequest::Timing`];
+/// [`JobTiming::truncated`] says when there were more.
+pub const MAX_TIMING_ROWS: u64 = 200_000;
 
 /// The most spans one [`CiRequest::Log`] may name.
 pub const MAX_LOG_SPANS: usize = 32;
@@ -204,14 +204,14 @@ pub enum CiRequest {
     /// [`CiReply::Pipeline`], `None` when no pipeline matches. Only the
     /// newest 500 records of the repository are looked at.
     Find { repo: String, sha: String },
-    /// A read-only terminal replaying one job's output, live while it runs.
+    /// The kraxn session of one job's output, live while it runs.
     OpenTranscript {
         repo: String,
         number: u64,
         job: String,
     },
-    /// Closes a terminal [`CiRequest::OpenTranscript`] returned.
-    CloseTranscript { terminal: u64 },
+    /// Withdraws a stored transcript [`CiRequest::OpenTranscript`] published.
+    CloseTranscript { session: String },
     /// Queues a new pipeline for the event pipeline `number` ran for, pinned
     /// to the sha it recorded. Answers [`CiReply::Accepted`].
     Rerun { repo: String, number: u64 },
@@ -609,9 +609,13 @@ pub enum CiReply {
     Pipeline {
         pipeline: Option<Box<PipelineView>>,
     },
-    /// The mux terminal id of the transcript.
+    /// The name of the transcript's session on the CI's `/kraxn/view`, and
+    /// while the job runs the route to its terminal: a viewer whose engine
+    /// cannot replay the CI's copy joins there.
     Transcript {
-        terminal: u64,
+        session: String,
+        #[serde(default)]
+        live: Option<LiveRoute>,
     },
     Closed,
     /// A [`CiRequest::Rerun`] or [`CiRequest::Cancel`] was taken; the
@@ -692,6 +696,9 @@ pub enum CiReply {
 pub struct CiOverview {
     pub channels: Vec<ChannelView>,
     pub machines: Vec<MachineView>,
+    /// Every host of `ci.toml`, offline ones too.
+    #[serde(default)]
+    pub hosts: Vec<HostView>,
     /// Events waiting for a pipeline, oldest first: behind a running
     /// pipeline of the same ref, or not yet picked up.
     #[serde(default)]
@@ -1625,7 +1632,7 @@ pub struct JobTiming {
     pub slowest: Vec<TimedLine>,
     /// The job ended: its exit record exists.
     pub finished: bool,
-    /// Only the last [`TIMING_READ_BYTES`] of the output were read; the
+    /// Only the last [`MAX_TIMING_ROWS`] rows of the output were read; the
     /// lines before them are missing.
     pub truncated: bool,
 }
@@ -1658,21 +1665,54 @@ pub struct MachineView {
     /// machine, or unknown.
     #[serde(default)]
     pub build: u64,
-    /// A runner's pinned fingerprint as `ci.toml` names it; empty for a
-    /// machine.
+    /// The fingerprint of a runner's host as `ci.toml` names it; empty for
+    /// a machine.
     #[serde(default)]
     pub fingerprint: String,
     /// A runner's labels (`os=`, `arch=`, `runner=` and the configured
     /// ones), sorted.
     #[serde(default)]
     pub labels: Vec<String>,
-    /// The `ip:port` pairs an online runner's listener answers at, best
-    /// first.
+    /// The `ip:port` pairs a runner's host is dialled at, best first, as it
+    /// announced them when it last parked.
     #[serde(default)]
     pub addresses: Vec<String>,
     /// The runner may host agent sessions.
     #[serde(default)]
     pub sessions: bool,
+    /// A runner's host, by its name in `ci.toml`; empty for a machine.
+    #[serde(default)]
+    pub host: String,
+    /// The user of its host a runner runs jobs and sessions as; empty for a
+    /// machine.
+    #[serde(default)]
+    pub user: String,
+}
+
+/// A host whose daemon parks at the CI, which routes editors to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostView {
+    /// Its name in `ci.toml`.
+    pub alias: String,
+    pub fingerprint: String,
+    /// The `ip:port` pairs it is dialled at, best first, as it announced
+    /// them when it last parked.
+    pub addresses: Vec<String>,
+    /// The users the CI may run jobs and sessions as there.
+    pub users: Vec<String>,
+    /// It holds exchanges parked, or parked within the last 30 seconds.
+    pub online: bool,
+    /// The build its daemon runs; 0 before it parked.
+    pub build: u64,
+}
+
+/// Where a running job's terminal is: terminal `terminal` of `user` on the
+/// host with fingerprint `host`, reached through a route to that host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveRoute {
+    pub host: String,
+    pub user: String,
+    pub terminal: u64,
 }
 
 /// A job running on a machine, named so that an editor can open its
@@ -1979,7 +2019,9 @@ mod tests {
                 number: 7,
                 job: "build".to_owned(),
             },
-            CiRequest::CloseTranscript { terminal: 12 },
+            CiRequest::CloseTranscript {
+                session: "griasdi.7.build".to_owned(),
+            },
             CiRequest::Rerun {
                 repo: "griasdi".to_owned(),
                 number: 7,
@@ -2270,6 +2312,10 @@ mod tests {
                                 job: "build".to_owned(),
                             }],
                             build: 116,
+                            fingerprint: "sha256:01".to_owned(),
+                            addresses: vec!["10.0.0.10:7460".to_owned()],
+                            host: "tuco-pc".to_owned(),
+                            user: "zeughaus".to_owned(),
                             ..MachineView::default()
                         },
                         MachineView {
@@ -2281,6 +2327,14 @@ mod tests {
                             ..MachineView::default()
                         },
                     ],
+                    hosts: vec![HostView {
+                        alias: "tuco-pc".to_owned(),
+                        fingerprint: "sha256:01".to_owned(),
+                        addresses: vec!["10.0.0.10:7460".to_owned()],
+                        users: vec!["zeughaus".to_owned(), "hannes".to_owned()],
+                        online: true,
+                        build: 116,
+                    }],
                     queued: vec![QueuedView {
                         repo: "griasdi".to_owned(),
                         channel: "dev".to_owned(),
@@ -2323,7 +2377,18 @@ mod tests {
                 pipeline: Some(Box::new(pipeline())),
             },
             CiReply::Pipeline { pipeline: None },
-            CiReply::Transcript { terminal: 9 },
+            CiReply::Transcript {
+                session: "griasdi.7.build".to_owned(),
+                live: Some(LiveRoute {
+                    host: "sha256:01".to_owned(),
+                    user: "zeughaus".to_owned(),
+                    terminal: 9,
+                }),
+            },
+            CiReply::Transcript {
+                session: "session-3".to_owned(),
+                live: None,
+            },
             CiReply::Closed,
             CiReply::Accepted,
             CiReply::Log {

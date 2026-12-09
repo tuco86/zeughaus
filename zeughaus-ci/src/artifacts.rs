@@ -14,7 +14,8 @@
 //! lacks. So a file crosses the producer's uplink once, and not again while
 //! the store holds it. Framing is as `zeughaus_link::enlist` describes. A
 //! `ManualBundle` is answered as chunks from the file the `/manual` service
-//! stored.
+//! stored. As on `/enlist`, the runner's host relays the exchange and its
+//! `Via` names the runner ([`crate::route::via_runner`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,7 @@ use zeughaus_link::enlist::{
 
 use crate::config::{Shared, valid_name};
 use crate::manual;
+use crate::route::via_runner;
 use crate::runners::Runners;
 use crate::scheduler::{JobStatus, Pipeline, load_pipeline};
 use crate::transport::principal_of;
@@ -179,18 +181,16 @@ impl ArtifactService {
     }
 
     async fn exchange(&self, mut request: IncomingRequest) {
-        let runner = principal_of(request.meta()).and_then(|principal| {
-            self.config
-                .get()
-                .runner_of_fingerprint(&principal)
-                .map(str::to_owned)
-        });
-        let Some(runner) = runner else {
-            eprintln!("[ci] refused an artifact exchange from a peer that is no runner");
-            request.refuse(weida::ErrorCode::Rejected).await;
-            return;
-        };
+        let principal = principal_of(request.meta());
         let mut body = request.take_body();
+        let runner = match via_runner(&self.config.get(), principal.as_deref(), &mut body).await {
+            Ok(runner) => runner,
+            Err(e) => {
+                eprintln!("[ci] refused an artifact exchange: {e}");
+                request.refuse(weida::ErrorCode::Rejected).await;
+                return;
+            }
+        };
         let first = match read_frame::<_, ArtifactRequest>(&mut body).await {
             Ok(Some(first)) => first,
             Ok(None) => return,
@@ -1220,7 +1220,8 @@ mod tests {
             std::fs::write(manual::bundle_path(&state, UPLOAD, 1), b"lib").unwrap();
             manual::write_upload(&state, UPLOAD, &upload).unwrap();
             let config = crate::config::CiConfig::parse(&format!(
-                "default_runner = \"x\"\n[runners.x]\nfingerprint = \"{FP}\"\n"
+                "default_runner = \"x\"\n[hosts.x]\nfingerprint = \"{FP}\"\n\
+                 [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n"
             ))
             .unwrap();
             let service =

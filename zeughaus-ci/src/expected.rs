@@ -133,6 +133,7 @@ mod tests {
                 excerpt: None,
                 expected_secs: None,
                 shared_with: None,
+                terminal: None,
             }],
             channel: "dev".to_owned(),
             cancelled: false,

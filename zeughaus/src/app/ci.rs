@@ -1091,16 +1091,17 @@ async fn transcript(
     job: String,
 ) -> Result<u64, String> {
     match feed::ci(endpoint, CiRequest::OpenTranscript { repo, number, job }).await? {
-        CiReply::Transcript { terminal } => Ok(terminal),
+        CiReply::Transcript { session, .. } => Err(format!(
+            "the CI serves transcript {session} as a kraxn session, which this view cannot show"
+        )),
         _ => Err(UNEXPECTED.to_owned()),
     }
 }
 
-async fn close_transcript(endpoint: Endpoint, terminal: u64) -> Result<(), String> {
-    match feed::ci(endpoint, CiRequest::CloseTranscript { terminal }).await? {
-        CiReply::Closed => Ok(()),
-        _ => Err(UNEXPECTED.to_owned()),
-    }
+/// A transcript this view opened is no terminal of the CI: nothing is left
+/// to close there.
+async fn close_transcript(_endpoint: Endpoint, _terminal: u64) -> Result<(), String> {
+    Ok(())
 }
 
 async fn act(endpoint: Endpoint, repo: String, number: u64, cancel: bool) -> Result<(), String> {
@@ -3175,6 +3176,7 @@ mod tests {
             claims: Vec::new(),
             claude: None,
             asks: Vec::new(),
+            hosts: Vec::new(),
         };
         let key = RunnerKey::new("sha256:ci");
         let mut client = CiClient::new(Endpoint("weida://ci/".to_owned()), "ci".to_owned());

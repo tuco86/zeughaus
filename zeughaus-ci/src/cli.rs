@@ -478,7 +478,7 @@ fn log(state_dir: &Path, args: &[String]) -> Result<(), String> {
         return Err(format!("{repo} #{number} has no job {job}"));
     }
     let dir = scheduler::transcript_dir(state_dir, repo, number, job);
-    if !dir.join("wal").exists() {
+    if !dir.join("log").exists() {
         return Err(format!("{repo} #{number} {job} has no transcript"));
     }
     let text = excerpt::read_log(&dir)?;

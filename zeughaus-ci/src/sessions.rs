@@ -14,7 +14,8 @@
 //! the newest [`KEPT_ENDED`] ended ones. A runner reports what became of its
 //! sessions (`SessionOpened`, `SessionFailed`, `SessionEnded`) and, when it
 //! enlists again, the sessions it still holds; a live session it no longer
-//! knows ended with it.
+//! knows ended with it. The archive follows the terminal of every live
+//! session ([`crate::archive`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use zeughaus_link::ci::LiveRoute;
 use zeughaus_link::enlist::{FromRunner, SessionReport, SessionSpec, ToRunner};
 use zeughaus_link::selector::{Selector, parse_runs_on};
 use zeughaus_link::{
@@ -29,11 +31,13 @@ use zeughaus_link::{
     DocView, SessionKind, SessionMachine, SessionState, SessionView, normalize_origin,
 };
 
+use crate::archive::{Order, Orders};
 use crate::asks;
 use crate::claims;
 use crate::config::{CiConfig, Shared};
 use crate::docs;
 use crate::files::{read_json, write_json};
+use crate::route::{Hosts, host_views};
 use crate::runners::{RunnerView, Runners};
 use crate::scheduler::{JobStatus, PipelineStatus};
 
@@ -81,6 +85,10 @@ pub struct Sessions {
     /// Live sessions the user stopped with `close`; their end restarts
     /// nothing.
     stopping: Mutex<BTreeSet<u64>>,
+    /// The exchanges the hosts parked, with what each announced.
+    hosts: Hosts,
+    /// Where the archive is told which terminals to follow.
+    archive: Orders,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -134,6 +142,7 @@ pub(crate) fn session_hosts(
 }
 
 impl Sessions {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         state_dir: PathBuf,
         config: Arc<Shared>,
@@ -142,6 +151,8 @@ impl Sessions {
         docs_tx: Sender<String>,
         events_tx: Sender<()>,
         alerts_tx: Sender<crate::scheduler::Alert>,
+        hosts: Hosts,
+        archive: Orders,
     ) -> Sessions {
         let book = read_json::<Book>(&book_path(&state_dir)).unwrap_or_default();
         Sessions {
@@ -155,7 +166,39 @@ impl Sessions {
             cooldown: Mutex::new(BTreeMap::new()),
             alerts_tx,
             stopping: Mutex::new(BTreeSet::new()),
+            hosts,
+            archive,
         }
+    }
+
+    /// Asks the archive to follow the terminal of every live session, as
+    /// after a restart.
+    pub fn follow_live(&self) {
+        let config = self.config.get();
+        for session in lock(&self.book).list.iter().filter(|s| s.state.is_live()) {
+            self.follow(&config, session);
+        }
+    }
+
+    /// Asks the archive to follow the terminal of `session` on its runner's
+    /// host, once the runner named it.
+    fn follow(&self, config: &CiConfig, session: &SessionView) {
+        let (Some(terminal), Some((_, host)), Some(runner)) = (
+            session.terminal,
+            config.host_of(&session.runner),
+            config.runners.get(&session.runner),
+        ) else {
+            return;
+        };
+        let live = LiveRoute {
+            host: host.to_owned(),
+            user: runner.user.clone(),
+            terminal,
+        };
+        let _ = self.archive.send(Order::FollowSession {
+            id: session.id,
+            live,
+        });
     }
 
     /// Keeps the live sessions and the newest ended ones, writes the book
@@ -219,15 +262,25 @@ impl Sessions {
             .collect()
     }
 
-    /// What a session needs to know of runner `name` as one of its machines.
+    /// What a session needs to know of runner `name` as one of its machines:
+    /// its ssh destination, its labels and the addresses of its host.
     fn machine(&self, name: &str, views: &BTreeMap<String, RunnerView>) -> SessionMachine {
         let view = views.get(name);
         let config = self.config.get();
+        let runner = config.runners.get(name);
+        let addresses = runner
+            .and_then(|runner| {
+                host_views(&config, &self.hosts)
+                    .into_iter()
+                    .find(|host| host.alias == runner.host)
+            })
+            .map(|host| host.addresses)
+            .unwrap_or_default();
         SessionMachine {
             name: name.to_owned(),
-            ssh: config.runners.get(name).and_then(|r| r.ssh.clone()),
+            ssh: runner.and_then(|r| r.ssh.clone()),
             labels: config.labels_of(name, view.map(|v| &v.offer)),
-            addresses: view.map(|v| v.addresses.clone()).unwrap_or_default(),
+            addresses,
         }
     }
 
@@ -615,6 +668,7 @@ impl Sessions {
                 if let Some(session) = book.list.iter_mut().find(|s| s.id == id) {
                     session.state = SessionState::Running;
                     session.terminal = Some(terminal);
+                    self.follow(&self.config.get(), session);
                 }
             }
             FromRunner::SessionFailed { message, .. } => {
@@ -630,6 +684,7 @@ impl Sessions {
                 let book = &mut *book;
                 if let Some(session) = book.list.iter_mut().find(|s| s.id == id) {
                     end(session, code, killed, now);
+                    let _ = self.archive.send(Order::SessionEnded { id });
                     claims::release_session(
                         &mut book.claims,
                         id,
@@ -652,6 +707,7 @@ impl Sessions {
     pub fn resync(&self, name: &str, reports: &[SessionReport], now: u64) {
         let mut guard = lock(&self.book);
         let book = &mut *guard;
+        let config = self.config.get();
         let mut touched = false;
         let mut ended = Vec::new();
         for session in book
@@ -677,10 +733,12 @@ impl Sessions {
                 Some(report) => {
                     session.state = SessionState::Running;
                     session.terminal = Some(report.terminal);
+                    self.follow(&config, session);
                 }
             }
         }
         for (session, lost, report) in ended {
+            let _ = self.archive.send(Order::SessionEnded { id: session.id });
             claims::release_session(&mut book.claims, session.id, name, session.terminal);
             self.plan_ended(&session, "the plan session ended with its runner", now);
             self.master_gone(&session, lost, report.as_deref(), now);
@@ -1108,8 +1166,9 @@ mod tests {
             Arc::new(
                 CiConfig::parse(&format!(
                     "default_runner = \"a\"\n\
-                     [runners.a]\nfingerprint = \"{FP}\"\nsessions = true\n\
-                     [runners.w]\nfingerprint = \"{FP}\"\nos = \"windows\"\nssh = \"z@w\"\n\
+                     [hosts.h]\nfingerprint = \"{FP}\"\n\
+                     [runners.a]\nhost = \"h\"\nuser = \"a\"\nsessions = true\n\
+                     [runners.w]\nhost = \"h\"\nuser = \"w\"\nos = \"windows\"\nssh = \"z@w\"\n\
                      [repos.demo]\nurl = \"https://git.example.org/o/demo.git\"\n"
                 ))
                 .unwrap(),
@@ -1132,7 +1191,6 @@ mod tests {
                     build: 0,
                     machines: BTreeMap::new(),
                     since: 0,
-                    addresses: Vec::new(),
                 },
             );
             rx
@@ -1144,6 +1202,7 @@ mod tests {
             runners: Arc<Runners>,
             sessions: Sessions,
             alerts: Receiver<crate::scheduler::Alert>,
+            orders: tokio::sync::mpsc::UnboundedReceiver<Order>,
             _docs: Receiver<String>,
             _events: Receiver<()>,
         }
@@ -1155,6 +1214,7 @@ mod tests {
             let (docs_tx, docs) = channel();
             let (events_tx, events) = channel();
             let (alerts_tx, alerts) = channel();
+            let (orders_tx, orders) = tokio::sync::mpsc::unbounded_channel();
             let sessions = Sessions::new(
                 state.clone(),
                 Shared::new(CiConfig::clone(&config)),
@@ -1163,6 +1223,8 @@ mod tests {
                 docs_tx,
                 events_tx,
                 alerts_tx,
+                Hosts::new(),
+                orders_tx,
             );
             Fixture {
                 state,
@@ -1170,6 +1232,7 @@ mod tests {
                 runners,
                 sessions,
                 alerts,
+                orders,
                 _docs: docs,
                 _events: events,
             }
@@ -1205,7 +1268,7 @@ mod tests {
 
         #[test]
         fn one_master_per_runner_and_a_failed_start_requeues_the_plan() {
-            let f = fixture("dispatch");
+            let mut f = fixture("dispatch");
             let mut a = connect(&f.runners, "a", "linux");
             let mut w = connect(&f.runners, "w", "windows");
             let first = approved_plan(&f, &["os=linux", "os=windows"]);
@@ -1236,6 +1299,18 @@ mod tests {
                 f.sessions.session(spec.id).unwrap().state,
                 SessionState::Running
             );
+            // The archive follows the session's terminal on its runner's host.
+            assert_eq!(
+                f.orders.try_recv(),
+                Ok(Order::FollowSession {
+                    id: spec.id,
+                    live: LiveRoute {
+                        host: FP.to_owned(),
+                        user: "a".to_owned(),
+                        terminal: 4,
+                    },
+                })
+            );
             f.sessions.on_runner(
                 "a",
                 FromRunner::SessionEnded {
@@ -1246,6 +1321,7 @@ mod tests {
                 },
                 12,
             );
+            assert_eq!(f.orders.try_recv(), Ok(Order::SessionEnded { id: spec.id }));
             // The plan stays in progress for the user or plan_done to settle.
             assert_eq!(state_of(&f, first), DocState::InProgress);
 

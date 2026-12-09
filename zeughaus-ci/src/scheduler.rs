@@ -4,24 +4,29 @@
 //! Every decision is persisted in `ci/pipelines/<repo>/<n>.json` before it
 //! is acted on, so a restart finds its pipelines on disk. The runs
 //! themselves live on the runners, which report them again when they
-//! reconnect; that report settles every job that was active.
+//! reconnect; that report settles every job that was active. A run's log
+//! comes through the archive ([`crate::archive`]), which follows its
+//! terminal once the runner names it; a run that ended is finished once
+//! the archive holds the end of its log, or after [`ARCHIVE_WAIT`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{DateTime, Local, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeughaus_link::ci::LiveRoute;
 use zeughaus_link::enlist::{
     Assignment, Checkout, FromRunner, Input, InputSource, Place, RunEnd, RunReport, SessionRequest,
     StateMount, StateOutcome, StateSave, ToRunner, TransferEvent, Upload, parse_run_id, run_id,
 };
 
+use crate::archive::{Order, Orders};
 use crate::channels::{self, Channels};
 use crate::config::{CiConfig, RepoConfig, RunnerOs, Shared};
 use crate::docs::{self, Filed};
@@ -35,6 +40,9 @@ use crate::streak::{self, Streak};
 use crate::{CI_DIR, cleanup, excerpt, expected, manual, pipeline};
 
 const TICK: Duration = Duration::from_secs(1);
+/// How long a run that ended waits for the archive to hold the end of its
+/// log, which a failed run's excerpt is read from.
+pub const ARCHIVE_WAIT: Duration = Duration::from_secs(10);
 /// Seconds after a job's timeout that a run whose runner is gone is given up.
 const LOST_GRACE_SECS: u64 = 900;
 /// How long a job of the default branch stays red before every further red
@@ -158,6 +166,11 @@ pub struct JobRecord {
     /// it was kept. A VM job counts as on its runner.
     #[serde(default)]
     pub shared_with: Option<Vec<String>>,
+    /// Where the run's terminal is, once its runner named it: the host's
+    /// fingerprint, the user and the terminal. The archive follows it while
+    /// the job is active, again after a restart.
+    #[serde(default)]
+    pub terminal: Option<(String, String, u64)>,
 }
 
 /// One artifact set moving to the runner of a consuming job. Times are
@@ -240,10 +253,10 @@ fn pipelines_dir(state_dir: &Path, repo: &str) -> PathBuf {
     crate::ci_dir(state_dir).join("pipelines").join(repo)
 }
 
-/// Where a job's transcript is kept: `wal` in this directory is the CI's
-/// copy of the run's WAL, appended as the runner streams it, and `exit`
-/// holds `code=<n|none>` once the run ended. Beside the pipeline's record,
-/// so retention takes it with the record.
+/// Where a job's transcript is kept: `log/` in this directory is the CI's
+/// archived copy of the run's log, and `exit` holds `code=<n|none>` once
+/// the run ended. Beside the pipeline's record, so retention takes it with
+/// the record.
 pub fn transcript_dir(state_dir: &Path, repo: &str, number: u64, job: &str) -> PathBuf {
     pipelines_dir(state_dir, repo)
         .join(format!("{number}.runs"))
@@ -496,8 +509,7 @@ fn next_number(state_dir: &Path, repo: &str) -> u64 {
         + 1
 }
 
-/// What the `/enlist` service tells the scheduler. `Output` frames never
-/// come this way: the service appends them to the transcript itself.
+/// What the `/enlist` service and the archive tell the scheduler.
 pub enum Msg {
     /// A runner connected and reports the runs it knows and the artifact
     /// sets it holds.
@@ -514,6 +526,19 @@ pub enum Msg {
     RunnerGone {
         name: String,
     },
+    /// The archive holds the end of the log of run `run`, or stopped
+    /// following it.
+    Archived {
+        run: String,
+    },
+}
+
+/// A run whose program ended while the archive did not hold the end of its
+/// log yet.
+struct Held {
+    end: RunEnd,
+    /// When it is finished without it.
+    until: Instant,
 }
 
 /// A selected job and where it runs.
@@ -552,6 +577,12 @@ struct Scheduler {
     /// The accessor of each assigned run's job token (run -> accessor),
     /// revoked once the runner started the run, failed to, or it ended.
     handoffs: HashMap<String, String>,
+    /// Where the archive is told which terminals to follow.
+    archive: Orders,
+    /// Runs that ended and wait for the archive, by run id.
+    held: HashMap<String, Held>,
+    /// Active runs whose archive holds the end of their log already.
+    archived: HashSet<String>,
 }
 
 /// A default branch that turned red, or stays red: for the editors'
@@ -589,6 +620,7 @@ pub fn start(
     runners: Arc<Runners>,
     docs_lock: Arc<Mutex<()>>,
     docs_tx: Sender<String>,
+    archive: Orders,
 ) -> Started {
     let current = config.get();
     eprintln!(
@@ -605,6 +637,7 @@ pub fn start(
         .spawn(move || {
             let mut scheduler = Scheduler::new(
                 state_dir, config, secrets, runners, docs_lock, docs_tx, rx, alerts, changes,
+                archive,
             );
             scheduler.recover();
             loop {
@@ -635,6 +668,7 @@ impl Scheduler {
         rx: Receiver<Msg>,
         alerts: Sender<Alert>,
         changes: Sender<CiChange>,
+        archive: Orders,
     ) -> Scheduler {
         Scheduler {
             statuses: forge::poster(state_dir.clone(), Arc::clone(&secrets)),
@@ -652,6 +686,9 @@ impl Scheduler {
             alerts,
             changes,
             handoffs: HashMap::new(),
+            archive,
+            held: HashMap::new(),
+            archived: HashSet::new(),
         }
     }
 
@@ -659,7 +696,8 @@ impl Scheduler {
 
     /// Picks up the pipelines a previous process left running. Their active
     /// jobs keep their status and runner: each runner reports its runs when it
-    /// connects, and that report settles the job.
+    /// connects, and that report settles the job. The archive follows their
+    /// terminals again.
     fn recover(&mut self) {
         backfill_subjects(&self.state_dir, &self.changes);
         close_abandoned_transfers(&self.state_dir, &self.changes);
@@ -672,6 +710,14 @@ impl Scheduler {
                 if let (true, Some(runner)) = (job.status.is_active(), &job.runner) {
                     let run = run_id(&pipeline.repo, pipeline.number, &job.def.name);
                     self.runners.assign(&run, runner);
+                    if let Some((host, user, terminal)) = job.terminal.clone() {
+                        let live = LiveRoute {
+                            host,
+                            user,
+                            terminal,
+                        };
+                        let _ = self.archive.send(Order::FollowJob { run, live });
+                    }
                 }
             }
             eprintln!(
@@ -703,6 +749,7 @@ impl Scheduler {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg);
         }
+        self.release_held();
         self.cancel_requests();
         self.advance();
         self.lost_runners();
@@ -922,6 +969,7 @@ impl Scheduler {
                 excerpt: None,
                 expected_secs: None,
                 shared_with: None,
+                terminal: None,
             })
             .collect();
         pipeline.save(&self.state_dir, &self.changes);
@@ -1481,6 +1529,7 @@ impl Scheduler {
         let name = job.def.name.clone();
         pipeline.save(&self.state_dir, &self.changes);
         self.drop_prefetch(pi, ji);
+        self.job_ended(pi, ji);
         let pipeline = self.running[pi].clone();
         let description = self.failure_description(&pipeline, &name, &note);
         self.post(&pipeline, &name, state, description);
@@ -1564,6 +1613,7 @@ impl Scheduler {
         let name = job.def.name.clone();
         pipeline.save(&self.state_dir, &self.changes);
         self.drop_prefetch(pi, ji);
+        self.job_ended(pi, ji);
         let pipeline = self.running[pi].clone();
         self.post(
             &pipeline,
@@ -1929,6 +1979,7 @@ impl Scheduler {
             } => self.runner_hello(&name, runs, artifacts),
             Msg::RunnerGone { name } => eprintln!("[ci] runner {name} disconnected"),
             Msg::FromRunner { name, message } => self.on_runner_message(&name, message),
+            Msg::Archived { run } => self.on_archived(run),
         }
     }
 
@@ -1971,7 +2022,7 @@ impl Scheduler {
                     self.on_runner_message(name, FromRunner::Started { run });
                 }
                 if let Some(end) = report.end {
-                    self.finish_job(pi, ji, end);
+                    self.end_run(pi, ji, end);
                 } else if self.running[pi].cancelled {
                     // Cancelled while this runner was away: its kill was lost.
                     self.runners.send(
@@ -2041,7 +2092,6 @@ impl Scheduler {
         match message {
             // The enlist service handles these before they get here.
             FromRunner::Hello { .. }
-            | FromRunner::Output { .. }
             | FromRunner::SessionOpened { .. }
             | FromRunner::SessionFailed { .. }
             | FromRunner::SessionEnded { .. } => {}
@@ -2086,9 +2136,10 @@ impl Scheduler {
                 self.runners.unassign(&run);
                 self.fail_job(pi, ji, message, State::Error);
             }
+            FromRunner::Terminal { run, terminal } => self.on_terminal(name, &run, terminal),
             FromRunner::Finished { run, end } => {
                 if let Some((pi, ji)) = self.active_on(name, &run) {
-                    self.finish_job(pi, ji, end);
+                    self.end_run(pi, ji, end);
                 } else if self.locate(&run).is_some_and(|(pi, ji)| {
                     self.running[pi].jobs[ji].runner.as_deref() == Some(name)
                 }) {
@@ -2151,8 +2202,98 @@ impl Scheduler {
         self.running[pi].save(&self.state_dir, &self.changes);
     }
 
-    /// A run ended. Its transcript is complete here: the runner streams the
-    /// log to its end before it says so.
+    /// The run's terminal on its runner's host: kept with the job, so that
+    /// editors find it while it runs, and followed into the archive.
+    fn on_terminal(&mut self, name: &str, run: &str, terminal: u64) {
+        let Some((pi, ji)) = self.active_on(name, run) else {
+            return;
+        };
+        let (Some((_, host)), Some(runner)) =
+            (self.config.host_of(name), self.config.runners.get(name))
+        else {
+            return;
+        };
+        let live = LiveRoute {
+            host: host.to_owned(),
+            user: runner.user.clone(),
+            terminal,
+        };
+        self.running[pi].jobs[ji].terminal =
+            Some((live.host.clone(), live.user.clone(), live.terminal));
+        self.running[pi].save(&self.state_dir, &self.changes);
+        let _ = self.archive.send(Order::FollowJob {
+            run: run.to_owned(),
+            live,
+        });
+    }
+
+    /// A run ended. It is finished once the archive holds the end of its
+    /// log, which the excerpt of a failed run is read from, or after
+    /// [`ARCHIVE_WAIT`]; at once when no terminal of it is followed.
+    fn end_run(&mut self, pi: usize, ji: usize, end: RunEnd) {
+        let run = self.run_of(pi, ji);
+        if self.running[pi].jobs[ji].terminal.is_none() || self.archived.contains(&run) {
+            self.finish_job(pi, ji, end);
+        } else {
+            self.held.entry(run).or_insert(Held {
+                end,
+                until: Instant::now() + ARCHIVE_WAIT,
+            });
+        }
+    }
+
+    /// The archive holds the end of `run`'s log, or stopped following it.
+    fn on_archived(&mut self, run: String) {
+        if self.held.contains_key(&run) {
+            self.release(&run);
+        } else if self
+            .locate(&run)
+            .is_some_and(|(pi, ji)| self.running[pi].jobs[ji].status.is_active())
+        {
+            self.archived.insert(run);
+        }
+    }
+
+    /// Finishes the held runs that waited [`ARCHIVE_WAIT`].
+    fn release_held(&mut self) {
+        let now = Instant::now();
+        let due: Vec<String> = self
+            .held
+            .iter()
+            .filter(|(_, held)| now >= held.until)
+            .map(|(run, _)| run.clone())
+            .collect();
+        for run in due {
+            eprintln!("[ci] {run}: finished without the end of its log in the archive");
+            self.release(&run);
+        }
+    }
+
+    fn release(&mut self, run: &str) {
+        let Some(held) = self.held.remove(run) else {
+            return;
+        };
+        if let Some((pi, ji)) = self
+            .locate(run)
+            .filter(|&(pi, ji)| self.running[pi].jobs[ji].status.is_active())
+        {
+            self.finish_job(pi, ji, held.end);
+        }
+    }
+
+    /// The job of `ji` ended: the archive stops following its terminal once
+    /// the log ended, or a while later, and an end held for it is dropped.
+    fn job_ended(&mut self, pi: usize, ji: usize) {
+        let run = self.run_of(pi, ji);
+        self.held.remove(&run);
+        self.archived.remove(&run);
+        if self.running[pi].jobs[ji].terminal.is_some() {
+            let _ = self.archive.send(Order::JobEnded { run });
+        }
+    }
+
+    /// A run ended, and the archive holds the end of its log or waited
+    /// [`ARCHIVE_WAIT`] for it.
     fn finish_job(&mut self, pi: usize, ji: usize, end: RunEnd) {
         let now = crate::now_secs();
         let pipeline = &self.running[pi];
@@ -2167,6 +2308,7 @@ impl Scheduler {
         let timeout_minutes = record.def.timeout_minutes;
         let record_runner = record.runner.clone();
         self.revoke_handoff(&run);
+        self.job_ended(pi, ji);
         let dir = transcript_dir(&self.state_dir, &repo, number, &job);
         let state_failed = end
             .state
@@ -2536,6 +2678,7 @@ impl Scheduler {
     fn requeue(&mut self, pi: usize, ji: usize) {
         let run = self.run_of(pi, ji);
         self.runners.unassign(&run);
+        self.job_ended(pi, ji);
         let job = &mut self.running[pi].jobs[ji];
         job.status = JobStatus::Pending;
         job.note.clear();
@@ -2543,6 +2686,7 @@ impl Scheduler {
         job.assigned = None;
         job.transfers.clear();
         job.shared_with = None;
+        job.terminal = None;
         self.running[pi].save(&self.state_dir, &self.changes);
     }
 }
@@ -3096,9 +3240,12 @@ mod tests {
     fn config() -> CiConfig {
         CiConfig::parse(&format!(
             "default_runner = \"tuco-pc\"\n\
-             [runners.tuco-pc]\nfingerprint = \"{FP_1}\"\nmachines = [\"win11\"]\n\
-             [runners.atik]\nfingerprint = \"{FP_2}\"\n\
-             [runners.wohnzimmer]\nfingerprint = \"{FP_3}\"\nos = \"windows\"\n\
+             [hosts.tuco-pc]\nfingerprint = \"{FP_1}\"\n\
+             [hosts.atik]\nfingerprint = \"{FP_2}\"\n\
+             [hosts.wohnzimmer]\nfingerprint = \"{FP_3}\"\n\
+             [runners.tuco-pc]\nhost = \"tuco-pc\"\nuser = \"zeughaus\"\nmachines = [\"win11\"]\n\
+             [runners.atik]\nhost = \"atik\"\nuser = \"zeughaus\"\n\
+             [runners.wohnzimmer]\nhost = \"wohnzimmer\"\nuser = \"zeughaus\"\nos = \"windows\"\n\
              [platforms]\nlinux-amd64 = \"tuco-pc\"\nlinux-arm64 = \"atik\"\n\
              windows-amd64 = \"win11\"\n\
              [repos.demo]\nurl = \"git@example.org:me/demo.git\"\n"
@@ -3400,7 +3547,6 @@ mod tests {
                 build: 0,
                 machines: std::collections::BTreeMap::new(),
                 since,
-                addresses: Vec::new(),
             },
         );
         rx
@@ -3428,6 +3574,7 @@ mod tests {
             excerpt: None,
             expected_secs: None,
             shared_with: None,
+            terminal: None,
         }
     }
 
@@ -3733,8 +3880,10 @@ mod tests {
             let config = Arc::new(
                 CiConfig::parse(&format!(
                     "default_runner = \"x\"\n\
-                     [runners.x]\nfingerprint = \"{FP_1}\"\n\
-                     [runners.y]\nfingerprint = \"{FP_2}\"\nwait_minutes = 1\n\
+                     [hosts.x]\nfingerprint = \"{FP_1}\"\n\
+                     [hosts.y]\nfingerprint = \"{FP_2}\"\n\
+                     [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
+                     [runners.y]\nhost = \"y\"\nuser = \"zeughaus\"\nwait_minutes = 1\n\
                      [repos.view]\nurl = \"file:///nowhere\"\n"
                 ))
                 .expect("a valid config"),
@@ -3756,6 +3905,7 @@ mod tests {
                 rx,
                 alerts,
                 changes,
+                tokio::sync::mpsc::unbounded_channel().0,
             )
         }
 
@@ -3970,7 +4120,8 @@ mod tests {
             let config = Arc::new(
                 CiConfig::parse(&format!(
                     "default_runner = \"x\"\n\
-                     [runners.x]\nfingerprint = \"{FP_1}\"\n\
+                     [hosts.x]\nfingerprint = \"{FP_1}\"\n\
+                     [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                      [repos.view]\nurl = '{}'\n",
                     origin.display()
                 ))
@@ -4052,7 +4203,8 @@ mod tests {
             let config = Arc::new(
                 CiConfig::parse(&format!(
                     "default_runner = \"x\"\n\
-                     [runners.x]\nfingerprint = \"{FP_1}\"\n\
+                     [hosts.x]\nfingerprint = \"{FP_1}\"\n\
+                     [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                      [repos.up]\nurl = '{}'\n\
                      [repos.down]\nurl = '{}'\n",
                     up.display(),
@@ -4202,7 +4354,8 @@ mod tests {
             let config = Arc::new(
                 CiConfig::parse(&format!(
                     "default_runner = \"x\"\n\
-                     [runners.x]\nfingerprint = \"{FP_1}\"\n\
+                     [hosts.x]\nfingerprint = \"{FP_1}\"\n\
+                     [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                      [repos.up]\nurl = '{}'\n\
                      [repos.down]\nurl = '{}'\n",
                     up.display(),
@@ -4358,7 +4511,8 @@ mod tests {
             let config = Arc::new(
                 CiConfig::parse(&format!(
                     "default_runner = \"x\"\n\
-                     [runners.x]\nfingerprint = \"{FP_1}\"\n\
+                     [hosts.x]\nfingerprint = \"{FP_1}\"\n\
+                     [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                      [repos.view]\nurl = '{}'\n",
                     origin.display()
                 ))
@@ -4948,7 +5102,8 @@ mod tests {
             let state = scratch("session-request");
             let config = CiConfig::parse(&format!(
                 "default_runner = \"x\"\n\
-                 [runners.x]\nfingerprint = \"{FP_1}\"\n\
+                 [hosts.x]\nfingerprint = \"{FP_1}\"\n\
+                 [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                  [repos.view]\nurl = \"file:///nowhere\"\nagent_sessions = true\n"
             ))
             .expect("a valid config");

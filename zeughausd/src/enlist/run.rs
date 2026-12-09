@@ -14,7 +14,6 @@
 //! the connection that is up: after a loss, the next welcome says it again.
 
 use std::collections::HashSet;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -25,9 +24,9 @@ use zeughaus_job::{
     JobSpec, ProcessHost, RunExit, RunHandle, RunKind, read_run_end, record_run_end,
 };
 use zeughaus_link::enlist::{
-    Assignment, FromRunner, Input, InputSource, MAX_OUTPUT_CHUNK, MAX_SESSION_REQUEST_BYTES,
-    MAX_STATES, Place, RunEnd, SESSION_REQUEST_FILE, SessionRequest, StateOutcome, StateResult,
-    StateSave, Upload, parse_run_id, run_id,
+    Assignment, FromRunner, Input, InputSource, MAX_SESSION_REQUEST_BYTES, MAX_STATES, Place,
+    RunEnd, SESSION_REQUEST_FILE, SessionRequest, StateOutcome, StateResult, StateSave, Upload,
+    parse_run_id, run_id,
 };
 use zeughaus_link::files::{read_json, write_atomic, write_json};
 use zeughaus_link::manual::{MAX_MANUAL_DIRS, valid_dir_name};
@@ -35,18 +34,13 @@ use zeughaus_link::names::valid_name;
 
 use super::cleanup;
 use super::launch::{self, Launch, Target};
-use super::mask::Masker;
 use super::stage;
 use super::{
     Executor, RunCtl, artifacts_dir, assigned_dir, git, lock, mirror_dir, now_secs, work_dir,
 };
 
-/// How often a run's log is looked at for new bytes.
-const LOG_POLL: Duration = Duration::from_millis(200);
-
-/// Passes without growth after a run ended before its end is sent: the
-/// last output can still be on its way into the log when the child is gone.
-const SETTLE_PASSES: u32 = 3;
+/// How often a run's end is looked for, to report it.
+const END_POLL: Duration = Duration::from_millis(200);
 
 /// How often a recovered run's exit record is looked for.
 const RECOVERY_POLL: Duration = Duration::from_secs(2);
@@ -486,7 +480,7 @@ impl Executor {
                     .containers
                     .as_ref()
                     .filter(|_| self.containers)
-                    .ok_or_else(|| format!("runner {} offers no containers", self.config.name))?;
+                    .ok_or_else(|| format!("runner {} offers no containers", self.runner_name()))?;
                 (
                     containers.cpus,
                     "/work".to_owned(),
@@ -660,7 +654,7 @@ impl Executor {
             eprintln!("[enlist] {}: {e}", a.run);
         }
         self.send(FromRunner::Started { run: a.run.clone() });
-        self.deliver_log(ctl, run_dir);
+        self.report_end(ctl);
         if ctl.abort.load(Ordering::SeqCst)
             && let Err(e) = self.host.kill_run(run_dir)
         {
@@ -686,7 +680,7 @@ impl Executor {
         self.machines
             .get(name)
             .cloned()
-            .ok_or_else(|| format!("runner {} offers no machine {name}", self.config.name))
+            .ok_or_else(|| format!("runner {} offers no machine {name}", self.runner_name()))
     }
 
     /// Puts each store the run keeps under `state/<name>`: the version the
@@ -1033,7 +1027,7 @@ impl Executor {
                 "[enlist] {run}: recovered ({})",
                 if ended { "ended" } else { "running" }
             );
-            self.deliver_log(&ctl, &run_dir);
+            self.report_end(&ctl);
             if ended {
                 continue;
             }
@@ -1069,214 +1063,39 @@ impl Executor {
         }
     }
 
-    /// Starts the thread that delivers `run`'s log and, once it is over,
-    /// its end.
-    ///
-    /// It follows the connection: each new one starts from the offset the
-    /// CI's welcome reports, so a loss costs a resend of what was in flight
-    /// and nothing else. It ends when the CI forgets the run.
-    fn deliver_log(self: &Arc<Self>, ctl: &Arc<RunCtl>, run_dir: &Path) {
+    /// Starts the thread that reports `run`'s end to the CI once it is over,
+    /// again on each new connection until the CI forgets the run. Its log
+    /// reaches the CI through the archive, which follows its terminal.
+    fn report_end(self: &Arc<Self>, ctl: &Arc<RunCtl>) {
         let exec = Arc::clone(self);
-        let run_name = ctl.assignment.run.clone();
         let ctl = Arc::clone(ctl);
-        let wal = run_dir.join("wal");
+        let run = ctl.assignment.run.clone();
         let spawned = std::thread::Builder::new()
-            .name("zeughaus-enlist-log".into())
+            .name("zeughaus-enlist-end".into())
             .spawn(move || {
-                let run = ctl.assignment.run.clone();
-                // A run with secrets is delivered through a masker, which
-                // reads the file from its start after every new connection.
-                let masks = ctl.masks.get().filter(|masks| !masks.is_empty()).cloned();
-                let mut masked = masks.as_deref().map(Masked::new);
-                let mut generation = 0u64;
-                let mut sent = 0u64;
-                let mut idle = 0u32;
-                let mut finished = false;
-                let mut was_ended = false;
+                let mut reported = None;
                 while !ctl.forgotten.load(Ordering::SeqCst) {
-                    std::thread::sleep(LOG_POLL);
-                    let Some((current, tx, offset)) = exec.link_of(&run) else {
+                    std::thread::sleep(END_POLL);
+                    let Some(generation) = exec.generation() else {
                         continue;
                     };
-                    if current != generation {
-                        generation = current;
-                        sent = offset;
-                        idle = 0;
-                        finished = false;
-                        if let Some(masks) = &masks {
-                            masked = Some(Masked::new(masks));
-                        }
-                    }
                     let end = lock(&ctl.end).clone();
-                    if end.is_some() && !was_ended {
-                        was_ended = true;
-                        idle = 0;
-                    }
-                    let pumped = match &mut masked {
-                        Some(masked) => pump_masked(&wal, &run, &tx, masked, &mut sent),
-                        None => pump(&wal, &run, &tx, &mut sent),
-                    };
-                    match pumped {
-                        Ok(0) => idle += 1,
-                        Ok(_) => idle = 0,
-                        // The connection went away under the send; the next
-                        // turn finds the new one, or none.
-                        Err(Pump::Closed) => {
-                            generation = 0;
-                            continue;
-                        }
-                        Err(Pump::Read(e)) => {
-                            eprintln!("[enlist] {run}: cannot read the log: {e}");
-                            continue;
-                        }
+                    if reported == Some(generation) {
+                        continue;
                     }
                     let Some(end) = end else {
                         continue;
                     };
-                    if idle < SETTLE_PASSES || finished {
-                        continue;
-                    }
-                    // What the masker still holds goes before the end.
-                    if let Some(masked) = &mut masked {
-                        let rest = masked.masker.flush();
-                        if send_released(&run, &tx, masked, rest, &mut sent).is_err() {
-                            generation = 0;
-                            continue;
-                        }
-                    }
-                    if tx
-                        .blocking_send(FromRunner::Finished {
-                            run: run.clone(),
-                            end,
-                        })
-                        .is_ok()
-                    {
-                        finished = true;
+                    let run = ctl.assignment.run.clone();
+                    if exec.send(FromRunner::Finished { run, end }) {
+                        reported = Some(generation);
                     }
                 }
             });
         if let Err(e) = spawned {
-            eprintln!("[enlist] {run_name}: cannot start the log thread: {e}");
+            eprintln!("[enlist] {run}: cannot start the end thread: {e}");
         }
     }
-}
-
-/// Why a delivery pass stopped.
-enum Pump {
-    /// The connection's queue is gone.
-    Closed,
-    Read(std::io::Error),
-}
-
-/// Sends the log from `*sent` to its end in chunks. Returns the bytes sent.
-/// A log that does not exist yet has nothing to send.
-fn pump(
-    wal: &Path,
-    run: &str,
-    tx: &tokio::sync::mpsc::Sender<FromRunner>,
-    sent: &mut u64,
-) -> Result<u64, Pump> {
-    let mut file = match std::fs::File::open(wal) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(Pump::Read(e)),
-    };
-    file.seek(SeekFrom::Start(*sent)).map_err(Pump::Read)?;
-    let mut total = 0;
-    let mut buf = vec![0u8; MAX_OUTPUT_CHUNK];
-    loop {
-        let n = file.read(&mut buf).map_err(Pump::Read)?;
-        if n == 0 {
-            return Ok(total);
-        }
-        let message = FromRunner::Output {
-            run: run.to_owned(),
-            offset: *sent,
-            bytes: buf[..n].to_vec(),
-        };
-        if tx.blocking_send(message).is_err() {
-            return Err(Pump::Closed);
-        }
-        *sent += n as u64;
-        total += n as u64;
-    }
-}
-
-/// A run's log as the CI gets it when the run has secrets: the file read
-/// from its start through a [`Masker`], which keeps every offset.
-struct Masked {
-    masker: Masker,
-    /// File bytes fed into the masker.
-    fed: u64,
-    /// Masked bytes released so far: the log offset of the next one.
-    released: u64,
-}
-
-impl Masked {
-    fn new(masks: &[Vec<u8>]) -> Masked {
-        Masked {
-            masker: Masker::new(masks.to_vec()),
-            fed: 0,
-            released: 0,
-        }
-    }
-}
-
-/// Feeds what the log grew by into the masker and sends what it releases,
-/// from `*sent` on. Returns the bytes the log grew by: a pass that only
-/// releases held bytes is not growth.
-fn pump_masked(
-    wal: &Path,
-    run: &str,
-    tx: &tokio::sync::mpsc::Sender<FromRunner>,
-    masked: &mut Masked,
-    sent: &mut u64,
-) -> Result<u64, Pump> {
-    let mut file = match std::fs::File::open(wal) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(Pump::Read(e)),
-    };
-    file.seek(SeekFrom::Start(masked.fed)).map_err(Pump::Read)?;
-    let mut total = 0;
-    let mut buf = vec![0u8; MAX_OUTPUT_CHUNK];
-    loop {
-        let n = file.read(&mut buf).map_err(Pump::Read)?;
-        if n == 0 {
-            return Ok(total);
-        }
-        masked.masker.feed(&buf[..n]);
-        masked.fed += n as u64;
-        total += n as u64;
-        let ready = masked.masker.take_ready();
-        send_released(run, tx, masked, ready, sent)?;
-    }
-}
-
-/// Sends the masked `bytes` the masker just released, skipping what the CI
-/// already holds (`*sent` is past them after a reconnect).
-fn send_released(
-    run: &str,
-    tx: &tokio::sync::mpsc::Sender<FromRunner>,
-    masked: &mut Masked,
-    bytes: Vec<u8>,
-    sent: &mut u64,
-) -> Result<(), Pump> {
-    let from = masked.released;
-    masked.released += bytes.len() as u64;
-    let skip = sent.saturating_sub(from).min(bytes.len() as u64) as usize;
-    for chunk in bytes[skip..].chunks(MAX_OUTPUT_CHUNK) {
-        let message = FromRunner::Output {
-            run: run.to_owned(),
-            offset: *sent,
-            bytes: chunk.to_vec(),
-        };
-        if tx.blocking_send(message).is_err() {
-            return Err(Pump::Closed);
-        }
-        *sent += chunk.len() as u64;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1521,46 +1340,6 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             dir
-        }
-
-        /// The log goes out from the offset it is asked to start at, in pieces
-        /// that join back to the file, and a second pass sends only what grew.
-        #[test]
-        fn the_log_is_sent_from_an_offset_and_only_what_grew() {
-            let dir = scratch("pump");
-            let wal = dir.join("wal");
-            std::fs::write(&wal, b"hello world").unwrap();
-            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-            let mut sent = 6;
-            assert_eq!(pump(&wal, "r", &tx, &mut sent).ok(), Some(5));
-            assert_eq!(pump(&wal, "r", &tx, &mut sent).ok(), Some(0));
-            {
-                use std::io::Write as _;
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&wal)
-                    .unwrap()
-                    .write_all(b"!!")
-                    .unwrap();
-            }
-            assert_eq!(pump(&wal, "r", &tx, &mut sent).ok(), Some(2));
-            let mut got = Vec::new();
-            while let Ok(FromRunner::Output { offset, bytes, .. }) = rx.try_recv() {
-                assert_eq!(offset, 6 + got.len() as u64);
-                got.extend(bytes);
-            }
-            let _ = std::fs::remove_dir_all(&dir);
-            assert_eq!(got, b"world!!");
-        }
-
-        #[test]
-        fn a_log_that_does_not_exist_yet_has_nothing_to_send() {
-            let (tx, _rx) = tokio::sync::mpsc::channel(1);
-            let mut sent = 0;
-            assert_eq!(
-                pump(Path::new("/nonexistent/wal"), "r", &tx, &mut sent).ok(),
-                Some(0)
-            );
         }
 
         #[test]

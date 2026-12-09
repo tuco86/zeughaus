@@ -531,8 +531,9 @@ mod tests {
             std::fs::write(
                 state.join(crate::config::CONFIG_FILE),
                 format!(
-                    "default_runner = \"r\"\n[runners.r]\n\
+                    "default_runner = \"r\"\n[hosts.r]\n\
                      fingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                     [runners.r]\nhost = \"r\"\nuser = \"zeughaus\"\n\
                      [secrets]\naddr = \"{url}\"\npath = \"zeughaus/ci\"\nrole_id = \"role\"\n\
                      [onboarding]\napi = \"{url}\"\nbot = \"zeughaus\"\nbot_token = \"FORGEJO_TOKEN\"\n\
                      admin_token = \"FORGEJO_ADMIN_TOKEN\"\nhook_url = \"https://ci.example.org/hook\"\n",

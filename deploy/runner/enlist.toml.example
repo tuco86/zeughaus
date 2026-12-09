@@ -1,12 +1,12 @@
-# <state-dir>/enlist.toml: enlists this runner into a zeughaus-ci service.
-# Without the file the runner serves its own graphs and terminals and dials
-# nobody. The CI must list this runner's fingerprint (the one in its endpoint
-# file) under [runners.<name>] in its ci.toml.
+# <state-dir>/enlist.toml of a user: enlists this user as a runner into a
+# zeughaus-ci service. Without the file the user's worker serves its own
+# graphs and dials nobody. The worker reaches the CI through the host's
+# daemon: its zeughausd.toml names the CI in a [[ci]] entry with this user in
+# `users`, and the CI's ci.toml lists the host under [hosts.<alias>] and this
+# user of it under [runners.<name>]. The CI tells the runner its name.
 
 # The CI's pinned URL: the line `zeughaus-ci serve` printed (its `endpoint` file).
 ci = "weida://sha256:<fp>@10.8.0.1:7444/"
-# The name this runner enlists under; [a-z0-9][a-z0-9-]*.
-name = "tuco-pc"
 # CI_CPUS of host jobs; the machine's parallelism by default.
 cpus = 16
 # Size limit of the host workspaces under <state-dir>/ci/work.
@@ -14,11 +14,6 @@ budget_gb = 50
 # Size limit of the blob cache under <state-dir>/ci/blobs: the files of the
 # artifact sets this runner fetched, kept so a file is fetched once.
 blob_cache_gb = 8
-# The ip:port pairs this runner's listener answers at, best first (at most
-# 8). The CI announces them under the runner's name, and editors dial the
-# runner there. By default the address of its endpoint URL, when that is an
-# IP another machine can reach.
-addresses = ["10.8.0.10:7444"]
 
 # Present: this runner runs `image = ...` jobs in rootless podman containers.
 # [containers] and [machines] need a unix host; a Windows runner refuses them.

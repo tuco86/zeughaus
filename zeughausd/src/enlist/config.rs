@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use zeughaus_link::enlist::MAX_ADDRESSES;
 use zeughaus_link::names::valid_name;
 
 pub const CONFIG_FILE: &str = "enlist.toml";
@@ -27,9 +26,6 @@ fn default_blob_cache_gb() -> u64 {
 pub struct EnlistConfig {
     /// The CI's pinned URL: `weida://sha256:<fp>@host:port/`.
     pub ci: String,
-    /// The name this runner enlists under; the CI refuses a name its config
-    /// does not pair with this runner's fingerprint.
-    pub name: String,
     /// `CI_CPUS` of host jobs; the machine's parallelism by default.
     pub cpus: Option<u32>,
     /// Size limit of the host workspaces under `ci/work`.
@@ -44,10 +40,6 @@ pub struct EnlistConfig {
     /// uses.
     #[serde(default)]
     pub machines: BTreeMap<String, MachineConfig>,
-    /// The `ip:port` pairs where this runner's listener answers, best
-    /// first; the CI announces them to editors under the runner's name.
-    #[serde(default)]
-    pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,12 +107,6 @@ impl EnlistConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if !valid_name(&self.name) {
-            return Err(format!(
-                "{CONFIG_FILE}: name `{}` must match [a-z0-9][a-z0-9-]*",
-                self.name
-            ));
-        }
         let addr = weida::EndpointAddr::parse(&self.ci)
             .map_err(|e| format!("{CONFIG_FILE}: ci `{}`: {e}", self.ci))?;
         if addr.peer.is_none() {
@@ -164,16 +150,6 @@ impl EnlistConfig {
                 ));
             }
         }
-        if self.addresses.len() > MAX_ADDRESSES {
-            return Err(format!("{CONFIG_FILE}: addresses: at most {MAX_ADDRESSES}"));
-        }
-        for entry in &self.addresses {
-            if entry.parse::<std::net::SocketAddr>().is_err() {
-                return Err(format!(
-                    "{CONFIG_FILE}: addresses: {entry} is not an ip:port"
-                ));
-            }
-        }
         Ok(())
     }
 
@@ -208,9 +184,7 @@ mod tests {
 
     #[test]
     fn a_minimal_file_enlists_without_offering_anything() {
-        let config =
-            EnlistConfig::parse(&format!("ci = \"{}\"\nname = \"sadala\"\n", url())).unwrap();
-        assert_eq!(config.name, "sadala");
+        let config = EnlistConfig::parse(&format!("ci = \"{}\"\n", url())).unwrap();
         assert_eq!(config.budget_gb, 50);
         assert_eq!(config.blob_cache_gb, 8);
         assert!(config.containers.is_none());
@@ -226,8 +200,7 @@ mod tests {
     #[cfg(unix)]
     fn a_full_file_reads_every_section() {
         let text = format!(
-            "ci = \"{}\"\nname = \"tuco-pc\"\ncpus = 16\n\
-             addresses = [\"10.8.0.10:7444\", \"[fd00::1]:7444\"]\n\
+            "ci = \"{}\"\ncpus = 16\n\
              [containers]\ncpus = 12\nmemory = \"24g\"\n\
              [machines.win11]\nkind = \"windows-vm\"\nscript = \"/s/vm.sh\"\n\
              dir = \"/d\"\nssh_host = \"win11-ci\"\ncpus = 8\n",
@@ -235,7 +208,6 @@ mod tests {
         );
         let config = EnlistConfig::parse(&text).unwrap();
         assert_eq!(config.cpus, Some(16));
-        assert_eq!(config.addresses, ["10.8.0.10:7444", "[fd00::1]:7444"]);
         assert_eq!(config.containers.unwrap().cpus, 12);
         let MachineConfig::WindowsVm(vm) = &config.machines["win11"];
         assert_eq!((vm.ssh_host.as_str(), vm.idle_minutes), ("win11-ci", 20));
@@ -243,7 +215,7 @@ mod tests {
 
     #[test]
     fn an_unpinned_ci_is_refused() {
-        let text = "ci = \"weida://10.8.0.1:7444/\"\nname = \"x\"\n";
+        let text = "ci = \"weida://10.8.0.1:7444/\"\n";
         assert!(
             EnlistConfig::parse(text)
                 .unwrap_err()
@@ -254,26 +226,16 @@ mod tests {
     #[test]
     fn unknown_keys_and_bad_names_are_refused() {
         let base = format!("ci = \"{}\"\n", url());
-        assert!(EnlistConfig::parse(&format!("{base}name = \"x\"\nbogus = 1\n")).is_err());
-        assert!(EnlistConfig::parse(&format!("{base}name = \"Tuco PC\"\n")).is_err());
+        assert!(EnlistConfig::parse(&format!("{base}bogus = 1\n")).is_err());
+        // The CI names the runner, and the host announces its addresses.
+        assert!(EnlistConfig::parse(&format!("{base}name = \"x\"\n")).is_err());
+        assert!(EnlistConfig::parse(&format!("{base}addresses = [\"10.0.0.1:1\"]\n")).is_err());
         assert!(
             EnlistConfig::parse(&format!(
-                "{base}name = \"x\"\n[machines.\"A b\"]\nkind = \"windows-vm\"\n\
+                "{base}[machines.\"A b\"]\nkind = \"windows-vm\"\n\
                  script = \"/s\"\ndir = \"/d\"\nssh_host = \"h\"\n"
             ))
             .is_err()
         );
-        let bad = EnlistConfig::parse(&format!(
-            "{base}name = \"x\"\naddresses = [\"tuco-pc:7444\"]\n"
-        ))
-        .unwrap_err();
-        assert!(bad.contains("tuco-pc:7444 is not an ip:port"), "{bad}");
-        let many = (0..9)
-            .map(|i| format!("\"10.0.0.{i}:1\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let bad = EnlistConfig::parse(&format!("{base}name = \"x\"\naddresses = [{many}]\n"))
-            .unwrap_err();
-        assert!(bad.contains("at most 8"), "{bad}");
     }
 }

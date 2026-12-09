@@ -121,15 +121,16 @@ fn tmp_dir(state_dir: &Path) -> PathBuf {
     ci_dir(state_dir).join("tmp")
 }
 
-/// The queue to the CI of the connection that is up, and what the CI said it
-/// already holds of each run's log.
+/// The queue to the CI of the connection that is up, and the name the CI
+/// welcomed this runner under.
 #[derive(Default)]
 struct Link {
     /// Counts connections, so a thread that remembers what it sent on one
     /// knows when a new one makes that stale.
     generation: u64,
     tx: Option<mpsc::Sender<FromRunner>>,
-    offsets: HashMap<String, u64>,
+    /// Empty before the first welcome.
+    name: String,
 }
 
 /// What this process knows of one assigned run.
@@ -356,16 +357,9 @@ impl Executor {
         tx.is_some_and(|tx| tx.blocking_send(message).is_ok())
     }
 
-    /// The connection that is up: its generation, its queue and how much of
-    /// `run`'s log the CI holds.
-    fn link_of(&self, run: &str) -> Option<(u64, mpsc::Sender<FromRunner>, u64)> {
-        let link = lock(&self.link);
-        let tx = link.tx.clone().filter(|tx| !tx.is_closed())?;
-        Some((
-            link.generation,
-            tx,
-            link.offsets.get(run).copied().unwrap_or(0),
-        ))
+    /// The name the CI welcomed this runner under; empty before it did.
+    fn runner_name(&self) -> String {
+        lock(&self.link).name.clone()
     }
 
     fn generation(&self) -> Option<u64> {

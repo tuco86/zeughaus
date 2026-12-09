@@ -2,6 +2,7 @@
 //! `.zeughaus-ci/` folder, run on the runners that enlist into this process.
 
 mod advice;
+mod archive;
 mod artifacts;
 mod asks;
 mod channels;
@@ -25,6 +26,7 @@ mod onboard;
 mod pipeline;
 mod reevaluate;
 mod repair;
+mod route;
 mod runners;
 mod scheduler;
 mod secrets;
@@ -33,7 +35,6 @@ mod service;
 mod sessions;
 mod state;
 mod streak;
-mod transcripts;
 mod transport;
 
 use std::path::{Path, PathBuf};
@@ -46,6 +47,13 @@ pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Microseconds since the unix epoch.
+pub fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 /// The `ci/` directory under the state directory.

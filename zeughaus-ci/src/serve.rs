@@ -4,8 +4,9 @@
 //! Channels and pipelines are read from the records on disk, which the
 //! scheduler writes before it acts on a change: a request never waits for
 //! the scheduler, and a restarted scheduler changes nothing here. The
-//! runners come from the registry the `/enlist` service keeps. A job's
-//! transcript is a read-only screen in [`Transcripts`], served on `/mux`.
+//! runners come from the registry the `/enlist` service keeps, the hosts
+//! from the router. A job's transcript is its log in the [`Archive`],
+//! served on `/kraxn/view`.
 //!
 //! A `Repo` request also reads the jobs of a repository's `.zeughaus-ci/`
 //! from the mirror the scheduler fetches into, with git, as reads only.
@@ -16,24 +17,24 @@ use std::sync::Arc;
 
 use weida::{Replier, TransferMeta};
 use zeughaus_link::ci::{
-    LineSpan, MAX_LOG_CONTEXT, MAX_LOG_PATTERN_BYTES, MAX_ORIGIN_BYTES, MAX_PIPELINES_PER_REQUEST,
-    MAX_TIMING_LINES, TIMING_READ_BYTES,
+    LineSpan, LiveRoute, MAX_LOG_CONTEXT, MAX_LOG_PATTERN_BYTES, MAX_ORIGIN_BYTES,
+    MAX_PIPELINES_PER_REQUEST, MAX_TIMING_LINES, MAX_TIMING_ROWS,
 };
-use zeughaus_link::enlist::Place;
+use zeughaus_link::enlist::{Place, run_id};
 use zeughaus_link::{
     ChannelView, CiOverview, CiReply, CiRequest, ClaimView, DocState, JobDefView, JobTiming,
     JobView, MAX_CI_REPLY_BYTES, MAX_CI_REQUEST_BYTES, MachineJob, MachineView, PipelineView,
     QueuedView, RepoView, TimedLine, TransferView,
 };
-use zeughaus_mux::TerminalId;
-use zeughaus_terminal::wal;
 
 use crate::CI_DIR;
+use crate::archive::Archive;
 use crate::config::{CiConfig, Forge, RepoConfig, Shared, valid_name};
 use crate::docs;
 use crate::event::{self, EventKind};
 use crate::excerpt;
 use crate::header::JobDef;
+use crate::route::{self, Hosts};
 use crate::runners::Runners;
 use crate::scheduler::{
     self, JobRecord, Pipeline, PipelineStatus, load_pipeline, load_pipelines, load_repo_pipelines,
@@ -41,7 +42,6 @@ use crate::scheduler::{
 };
 use crate::secrets::Secrets;
 use crate::sessions::Sessions;
-use crate::transcripts::Transcripts;
 use crate::transport::editor_principal;
 
 /// The most lines of a job's output one `Log` reply carries.
@@ -66,7 +66,10 @@ pub struct CiServer {
     /// For the setup check of `Repo`: which secrets the document holds.
     secrets: Arc<Secrets>,
     runners: Arc<Runners>,
-    transcripts: Arc<Transcripts>,
+    /// The logs of the jobs, followed and stored.
+    archive: Arc<Archive>,
+    /// The exchanges the hosts parked, with what each announced.
+    hosts: Hosts,
     /// Held by every change of a document: requests run on the blocking
     /// pool, the session dispatcher on a thread of its own, and numbering
     /// must not race.
@@ -86,7 +89,8 @@ impl CiServer {
         config: Arc<Shared>,
         secrets: Arc<Secrets>,
         runners: Arc<Runners>,
-        transcripts: Arc<Transcripts>,
+        archive: Arc<Archive>,
+        hosts: Hosts,
         docs: Arc<std::sync::Mutex<()>>,
         docs_changed: std::sync::mpsc::Sender<String>,
         sessions: Arc<Sessions>,
@@ -96,7 +100,8 @@ impl CiServer {
             config,
             secrets,
             runners,
-            transcripts,
+            archive,
+            hosts,
             docs,
             docs_changed,
             sessions,
@@ -134,8 +139,8 @@ impl CiServer {
             CiRequest::OpenTranscript { repo, number, job } => {
                 self.open_transcript(&repo, number, &job)
             }
-            CiRequest::CloseTranscript { terminal } => {
-                self.transcripts.close(TerminalId(terminal));
+            CiRequest::CloseTranscript { session } => {
+                self.archive.unpublish(&session);
                 CiReply::Closed
             }
             CiRequest::Find { repo, sha } => self.find(&repo, &sha),
@@ -532,7 +537,8 @@ impl CiServer {
             .collect::<Vec<_>>();
         CiOverview {
             channels: channel_views(&pipelines),
-            machines: self.machine_views(&pipelines),
+            machines: self.machine_views(&pipelines, &config),
+            hosts: route::host_views(&config, &self.hosts),
             queued: queued_views(&pipelines, &queued, &config),
             platforms: self.platforms(),
             repos: docs::summary(&self.state_dir, &config),
@@ -555,14 +561,15 @@ impl CiServer {
             .collect()
     }
 
-    /// Every configured runner by name (offline ones too), then the
-    /// machines the connected ones report, each with the jobs running on it.
-    fn machine_views(&self, pipelines: &[Pipeline]) -> Vec<MachineView> {
+    /// Every configured runner by name (offline ones too), with its host,
+    /// then the machines the connected ones report, each with the jobs
+    /// running on it.
+    fn machine_views(&self, pipelines: &[Pipeline], config: &CiConfig) -> Vec<MachineView> {
         let active = active_jobs(pipelines);
         let connected = self.runners.views();
+        let hosts = route::host_views(config, &self.hosts);
         let mut runners = Vec::new();
         let mut machines = Vec::new();
-        let config = self.config.get();
         for name in config.runners.keys() {
             let jobs = active
                 .iter()
@@ -577,16 +584,19 @@ impl CiServer {
             .to_owned();
             let view = connected.get(name);
             let configured = &config.runners[name];
+            let host = hosts.iter().find(|host| host.alias == configured.host);
             runners.push(MachineView {
                 name: name.clone(),
                 kind: "runner".to_owned(),
                 status,
                 jobs,
                 build: view.map_or(0, |view| view.build),
-                fingerprint: configured.fingerprint.clone(),
+                fingerprint: host.map(|h| h.fingerprint.clone()).unwrap_or_default(),
                 labels: config.labels_of(name, view.map(|v| &v.offer)),
-                addresses: view.map(|v| v.addresses.clone()).unwrap_or_default(),
+                addresses: host.map(|h| h.addresses.clone()).unwrap_or_default(),
                 sessions: configured.sessions,
+                host: configured.host.clone(),
+                user: configured.user.clone(),
             });
             for (machine, status) in connected.get(name).iter().flat_map(|v| &v.machines) {
                 machines.push(MachineView {
@@ -610,8 +620,10 @@ impl CiServer {
         runners
     }
 
-    /// A job's transcript screen. One with no output stored yet is still
-    /// opened while the job is active: the screen fills as output arrives.
+    /// A job's transcript: the name of its log's session on the CI's
+    /// `/kraxn/view`, and while the job runs the route to its terminal. A
+    /// stored log is published for the asking editor. A job that runs and
+    /// whose log the archive holds nothing of yet is answered all the same.
     fn open_transcript(&self, repo: &str, number: u64, job: &str) -> CiReply {
         let Some(pipeline) = self.record(repo, number) else {
             return error("no such job");
@@ -619,13 +631,24 @@ impl CiServer {
         let Some(record) = pipeline.jobs.iter().find(|j| j.def.name == job) else {
             return error("no such job");
         };
-        let stored = transcript_dir(&self.state_dir, repo, number, job).join("wal");
-        if !stored.exists() && !record.status.is_active() {
-            return error(&format!("{job} has no transcript"));
+        let session = run_id(repo, number, job);
+        let active = record.status.is_active();
+        let dir = transcript_dir(&self.state_dir, repo, number, job).join("log");
+        match self.archive.publish(&session, &dir) {
+            Ok(()) => {}
+            Err(_) if active => {}
+            Err(e) => return error(&format!("{job} has no transcript: {e}")),
         }
-        CiReply::Transcript {
-            terminal: self.transcripts.open(repo, number, job).0,
-        }
+        let live = record
+            .terminal
+            .clone()
+            .filter(|_| active)
+            .map(|(host, user, terminal)| LiveRoute {
+                host,
+                user,
+                terminal,
+            });
+        CiReply::Transcript { session, live }
     }
 
     /// Queues the event of pipeline `number` again, pinned to the sha it
@@ -828,7 +851,7 @@ impl CiServer {
                 jobs_sha: read.sha,
                 jobs: read.jobs,
                 jobs_note: read.note,
-                machines: self.machine_views(&pipelines),
+                machines: self.machine_views(&pipelines, &config),
                 platforms: self.platforms(),
                 docs: docs::list(&self.state_dir, &config, name)
                     .into_iter()
@@ -985,10 +1008,12 @@ impl CiServer {
 
     /// A job's stored output as numbered plain text: the last `tail` lines,
     /// or the `lines` asked for, never more than a reply may carry. The
-    /// transcript is read from its end, so a job that wrote for hours costs
-    /// what its last [`TIMING_READ_BYTES`] do. With `timestamps` every line
-    /// also says when it began. With `pattern` only the lines that match
-    /// it, among `lines` when given, with `context` lines around each.
+    /// archived log is read from its end, so a job that wrote for hours
+    /// costs what its last [`MAX_TIMING_ROWS`] rows do. A running job's
+    /// lines still on its screen are not among them yet. With `timestamps`
+    /// every line also says when it began. With `pattern` only the lines
+    /// that match it, among `lines` when given, with `context` lines around
+    /// each.
     #[allow(clippy::too_many_arguments)]
     fn log(
         &self,
@@ -1009,12 +1034,12 @@ impl CiServer {
             Err(e) => return error(&e),
         };
         let dir = transcript_dir(&self.state_dir, repo, number, job);
-        if !dir.join("wal").exists() {
+        if !dir.join("log").exists() {
             return error(&format!("no output for {job} of #{number}"));
         }
         // Read the same way in both modes, so a line keeps its number
         // whether or not timestamps were asked for.
-        let output = match timed_tail(&dir, TIMING_READ_BYTES) {
+        let output = match timed_tail(&dir, MAX_TIMING_ROWS) {
             Ok(output) => output,
             Err(e) => return error(&e),
         };
@@ -1047,8 +1072,8 @@ impl CiServer {
         }
     }
 
-    /// Where a job's time went, from the times its output arrived on the
-    /// runner: the lines that the longest pauses follow.
+    /// Where a job's time went, from the times its lines appeared in its
+    /// terminal: the lines that the longest pauses follow.
     fn timing(&self, repo: &str, number: u64, job: &str, top: u32) -> CiReply {
         if !valid_name(repo) || !valid_name(job) {
             return error("no such job");
@@ -1060,17 +1085,17 @@ impl CiServer {
             return error("no such job");
         };
         let dir = transcript_dir(&self.state_dir, repo, number, job);
-        if !dir.join("wal").exists() {
+        if !dir.join("log").exists() {
             return error(&format!("no output for {job} of #{number}"));
         }
-        let tail = match timed_tail(&dir, TIMING_READ_BYTES) {
+        let tail = match timed_tail(&dir, MAX_TIMING_ROWS) {
             Ok(tail) => tail,
             Err(e) => return error(&e),
         };
         // The record knows when the job ended; one that still runs ends now.
         let end = record
             .finished
-            .map_or_else(wal::now_micros, |secs| secs.saturating_mul(1_000_000));
+            .map_or_else(crate::now_micros, |secs| secs.saturating_mul(1_000_000));
         CiReply::Timing {
             timing: job_timing(&tail, end, dir.join("exit").exists(), top),
         }
@@ -1179,30 +1204,27 @@ fn place_at(place: &Place) -> String {
     }
 }
 
-/// The lines of a transcript's last bytes, with the times they began.
+/// The lines of the end of a job's log, with the times they began.
 struct TimedTail {
     /// Microseconds since the UNIX epoch and the text of each line that has
     /// text, oldest first.
     lines: Vec<(u64, String)>,
-    /// When the transcript's first output arrived; `None` while it has none.
+    /// When the log's first line appeared; `None` while it has none.
     origin: Option<u64>,
     /// The output before these lines was not read.
     truncated: bool,
 }
 
-/// The lines of the transcript in `dir` that its last `max` bytes hold. A
-/// window that opens inside the output starts with the rest of a line whose
-/// beginning was left out, which is dropped.
-fn timed_tail(dir: &Path, max: usize) -> Result<TimedTail, String> {
-    let path = dir.join("wal");
-    let unreadable =
-        |e: std::io::Error| format!("cannot read the output of {}: {e}", dir.display());
-    let (records, truncated) = wal::tail_records(&path, max).map_err(unreadable)?;
-    let origin = wal::first_at(&path).map_err(unreadable)?;
-    let mut lines = excerpt::timed_lines(&records);
-    if truncated && !lines.is_empty() {
-        lines.remove(0);
-    }
+/// The lines of the log of the transcript in `dir` that its last `max`
+/// rows hold, from the first line that starts among them.
+fn timed_tail(dir: &Path, max: u64) -> Result<TimedTail, String> {
+    let (rows, truncated) = excerpt::tail_rows(dir, max)?;
+    let lines = excerpt::timed_lines(&rows);
+    let origin = if truncated {
+        excerpt::first_line_at(dir)?
+    } else {
+        lines.first().map(|&(at, _)| at)
+    };
     Ok(TimedTail {
         lines,
         origin,
@@ -1288,8 +1310,7 @@ fn numbered(
     let mut text = String::new();
     if tail.truncated {
         text.push_str(&format!(
-            "(only the last {} MiB of output were read; line numbers count from there)\n",
-            TIMING_READ_BYTES >> 20
+            "(only the last {MAX_TIMING_ROWS} rows of output were read; line numbers count from there)\n"
         ));
     }
     let Some(&widest) = picked.last() else {
@@ -1678,8 +1699,10 @@ mod tests {
         Arc::new(
             CiConfig::parse(&format!(
                 "default_runner = \"alpha\"\n\
-                 [runners.alpha]\nfingerprint = \"{FINGERPRINT}\"\nmachines = [\"win11\"]\n\
-                 [runners.beta]\nfingerprint = \"{other}\"\n\
+                 [hosts.tuco-pc]\nfingerprint = \"{FINGERPRINT}\"\n\
+                 [hosts.atik]\nfingerprint = \"{other}\"\n\
+                 [runners.alpha]\nhost = \"tuco-pc\"\nuser = \"zeughaus\"\nmachines = [\"win11\"]\n\
+                 [runners.beta]\nhost = \"atik\"\nuser = \"zeughaus\"\n\
                  [platforms]\nlinux-amd64 = \"alpha\"\nwindows-amd64 = \"win11\"\n{tables}"
             ))
             .expect("a valid ci.toml"),
@@ -1718,6 +1741,7 @@ mod tests {
             excerpt: None,
             expected_secs: None,
             shared_with: None,
+            terminal: None,
         }
     }
 
@@ -1774,6 +1798,7 @@ mod tests {
         let runners = Arc::new(Runners::new());
         let lock = Arc::new(std::sync::Mutex::new(()));
         let config = Shared::new(CiConfig::clone(&config));
+        let hosts = Hosts::new();
         let sessions = Arc::new(Sessions::new(
             state.to_path_buf(),
             Arc::clone(&config),
@@ -1782,13 +1807,17 @@ mod tests {
             docs.clone(),
             std::sync::mpsc::channel().0,
             std::sync::mpsc::channel().0,
+            hosts.clone(),
+            tokio::sync::mpsc::unbounded_channel().0,
         ));
+        let archive = Archive::standalone(state.to_path_buf(), Arc::clone(&config), hosts.clone());
         CiServer::new(
             state.to_path_buf(),
             config,
             crate::secrets::Secrets::new(None, state),
             runners,
-            Arc::new(Transcripts::new(state.to_path_buf())),
+            archive,
+            hosts,
             lock,
             docs,
             sessions,
@@ -2099,7 +2128,7 @@ mod tests {
         let cut = output(2, |_| "x".to_owned(), true);
         assert_eq!(
             numbered(&cut, &[0, 1], false, true, false),
-            "(only the last 64 MiB of output were read; line numbers count from there)\n\
+            "(only the last 200000 rows of output were read; line numbers count from there)\n\
              1| x\n2| x\n"
         );
     }
@@ -2196,6 +2225,29 @@ mod tests {
             crate::files::write_json(&path, pipeline).expect("write the record");
         }
 
+        /// Records `chunks` (when in microseconds, and the bytes) into the
+        /// log of the transcript in `dir`, on a screen of `cols` columns, and
+        /// ends the log, as the archive holds it once a run ended.
+        fn record_log(dir: &Path, cols: u16, chunks: &[(u64, &[u8])]) {
+            let store = kraxn_fs::DirStore::new(dir.join("log"));
+            let dims = kraxn::Dimensions { cols, rows: 4 };
+            let mut recorder = kraxn::Recorder::create(
+                store,
+                kraxn::LogId([9; 16]),
+                dims,
+                0,
+                kraxn::Options::default(),
+            )
+            .expect("create the log");
+            let mut out = kraxn::Output::default();
+            let mut last = 0;
+            for &(at, bytes) in chunks {
+                last = at;
+                recorder.output(at, bytes, &mut out).expect("record");
+            }
+            recorder.finish(last).expect("end the log");
+        }
+
         fn connect(server: &CiServer, name: &str) {
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             server.runners.insert(
@@ -2212,7 +2264,6 @@ mod tests {
                     build: 0,
                     machines: BTreeMap::new(),
                     since: 1,
-                    addresses: vec!["10.8.0.10:7444".to_owned()],
                 },
             );
         }
@@ -2333,6 +2384,22 @@ mod tests {
                     ("beta", "runner", "offline", vec![running("mac")]),
                     ("win11", "windows-vm", "running", vec![running("windows")]),
                 ]
+            );
+            // A runner is a user of its host; the hosts are listed, and one
+            // that never parked is offline and announced nothing.
+            let alpha = &seen.machines[0];
+            assert_eq!(
+                (alpha.host.as_str(), alpha.user.as_str()),
+                ("tuco-pc", "zeughaus")
+            );
+            assert_eq!(alpha.fingerprint, FINGERPRINT);
+            assert!(alpha.addresses.is_empty());
+            assert_eq!(
+                seen.hosts
+                    .iter()
+                    .map(|h| (h.alias.as_str(), h.online))
+                    .collect::<Vec<_>>(),
+                [("atik", false), ("tuco-pc", false)]
             );
             let _ = std::fs::remove_dir_all(&state);
         }
@@ -2975,57 +3042,61 @@ mod tests {
         #[test]
         fn a_transcript_opens_for_a_job_that_has_output_or_is_running() {
             let state = scratch("open");
-            store(
-                &state,
-                &pipeline(
-                    "view",
-                    1,
-                    "dev",
-                    PipelineStatus::Running,
-                    vec![
-                        job("done", JobStatus::Succeeded, Some("alpha"), None),
-                        job("live", JobStatus::Running, Some("alpha"), None),
-                        job("waiting", JobStatus::Pending, None, None),
-                        job("empty", JobStatus::Failed, Some("alpha"), None),
-                    ],
-                ),
-            );
             let kept = transcript_dir(&state, "view", 1, "done");
-            std::fs::create_dir_all(&kept).expect("create the store");
-            std::fs::write(kept.join("wal"), "").expect("write the kept WAL");
+            record_log(&kept, 80, &[(1, b"done\r\n")]);
+            let mut live = job("live", JobStatus::Running, Some("alpha"), None);
+            live.terminal = Some((FINGERPRINT.to_owned(), "zeughaus".to_owned(), 4));
+            let mut record = pipeline("view", 1, "dev", PipelineStatus::Running, Vec::new());
+            record.jobs = vec![
+                job("done", JobStatus::Succeeded, Some("alpha"), None),
+                live,
+                job("waiting", JobStatus::Pending, None, None),
+                job("empty", JobStatus::Failed, Some("alpha"), None),
+            ];
+            store(&state, &record);
             let server = server(&state);
 
-            let CiReply::Transcript { terminal } = open(&server, "view", 1, "done") else {
-                panic!("a job with a stored WAL opens");
+            // A stored log is published under its run's id, without a route.
+            let done = CiReply::Transcript {
+                session: "view.1.done".to_owned(),
+                live: None,
             };
-            // The same job is the same terminal.
+            assert_eq!(open(&server, "view", 1, "done"), done);
+            assert_eq!(open(&server, "view", 1, "done"), done);
+            // A running job comes with the route to its terminal, whether or
+            // not the archive holds anything of it yet.
             assert_eq!(
-                open(&server, "view", 1, "done"),
-                CiReply::Transcript { terminal }
-            );
-            assert!(matches!(
                 open(&server, "view", 1, "live"),
-                CiReply::Transcript { .. }
-            ));
-            assert_eq!(
-                open(&server, "view", 1, "waiting"),
-                error("waiting has no transcript")
+                CiReply::Transcript {
+                    session: "view.1.live".to_owned(),
+                    live: Some(LiveRoute {
+                        host: FINGERPRINT.to_owned(),
+                        user: "zeughaus".to_owned(),
+                        terminal: 4,
+                    }),
+                }
             );
-            assert_eq!(
-                open(&server, "view", 1, "empty"),
-                error("empty has no transcript")
-            );
+            for job in ["waiting", "empty"] {
+                let CiReply::Error { message } = open(&server, "view", 1, job) else {
+                    panic!("{job} has no log");
+                };
+                assert!(
+                    message.starts_with(&format!("{job} has no transcript")),
+                    "{message}"
+                );
+            }
             assert_eq!(open(&server, "view", 1, "nope"), error("no such job"));
             assert_eq!(open(&server, "view", 9, "done"), error("no such job"));
 
             // Closing is the editor's, and idempotent.
             for _ in 0..2 {
                 assert_eq!(
-                    server.answer(CiRequest::CloseTranscript { terminal }),
+                    server.answer(CiRequest::CloseTranscript {
+                        session: "view.1.done".to_owned()
+                    }),
                     CiReply::Closed
                 );
             }
-            assert!(!server.transcripts.exists(TerminalId(terminal)));
             let _ = std::fs::remove_dir_all(&state);
         }
 
@@ -3182,14 +3253,17 @@ mod tests {
                 ask("view", "build", 10, Vec::new()),
                 error("no output for build of #3")
             );
-            let mut wal = zeughaus_terminal::wal::WalWriter::open(&dir.join("wal"), None)
-                .expect("open the WAL");
-            wal.append(1, b"\x1b[32mone\x1b[0m\r\ntwo\r\n")
-                .expect("append");
-            wal.append(2, b"three\r\nfour\r\n").expect("append");
+            record_log(
+                &dir,
+                80,
+                &[
+                    (1, b"\x1b[32mone\x1b[0m\r\ntwo\r\n"),
+                    (2, b"three\r\nfour\r\n"),
+                ],
+            );
 
-            // The escape sequences are gone, only the end is asked for, every
-            // line has its number, and the job still runs.
+            // The colours are gone, only the end is asked for, every line has
+            // its number, and the job still runs.
             assert_eq!(
                 log(2, Vec::new()),
                 ("3| three\n4| four\n".to_owned(), false)
@@ -3267,17 +3341,18 @@ mod tests {
                 CiReply::Log { text, finished } => (text, finished),
                 other => panic!("unexpected reply {other:?}"),
             };
-            let mut writer = wal::WalWriter::open(&dir.join("wal"), None).expect("open the WAL");
-            // The first output is the origin. "slow" begins in the first chunk
-            // and ends in the second, a blank line has no text to stamp, and
-            // the last line has no line feed yet.
-            writer
-                .append(10_000_000, b"\x1b[32mone\x1b[0m\r\nsl")
-                .expect("append");
-            writer
-                .append(11_500_000, b"ow\r\n\r\ntwo\r\n")
-                .expect("append");
-            writer.append(75_800_000, b"three").expect("append");
+            // The first line's time is the origin. "slow" begins in the first
+            // chunk and ends in the second, and a blank line has no text to
+            // stamp.
+            record_log(
+                &dir,
+                80,
+                &[
+                    (10_000_000, b"\x1b[32mone\x1b[0m\r\nsl"),
+                    (11_500_000, b"ow\r\n\r\ntwo\r\n"),
+                    (75_800_000, b"three"),
+                ],
+            );
 
             assert_eq!(
                 log(100),
@@ -3337,18 +3412,19 @@ mod tests {
                 ask("view", 3, "build", 5),
                 error("no output for build of #3")
             );
-            let mut writer = wal::WalWriter::open(&dir.join("wal"), None).expect("open the WAL");
-            writer.append(100_000_000, b"start\r\n").expect("append");
-            writer
-                .append(100_200_000, b"compiling a\r\n")
-                .expect("append");
-            writer
-                .append(130_200_000, b"compiling b\r\n")
-                .expect("append");
-            writer.append(131_000_000, b"link\r\n").expect("append");
+            record_log(
+                &dir,
+                80,
+                &[
+                    (100_000_000, b"start\r\n"),
+                    (100_200_000, b"compiling a\r\n"),
+                    (130_200_000, b"compiling b\r\n"),
+                    (131_000_000, b"link\r\n"),
+                ],
+            );
 
             // The pause after "compiling a" is 30 s and the one after "link"
-            // runs to the end of the job, 9 s; times are from the first output.
+            // runs to the end of the job, 9 s; times are from the first line.
             let two = timing(2);
             assert_eq!((two.lines, two.span_ms), (4, 40_000));
             assert_eq!(
@@ -3424,14 +3500,19 @@ mod tests {
         fn a_window_that_opens_inside_a_line_drops_the_rest_of_it() {
             let state = scratch("window");
             let dir = transcript_dir(&state, "view", 3, "build");
-            std::fs::create_dir_all(&dir).expect("create the transcript directory");
-            let mut writer = wal::WalWriter::open(&dir.join("wal"), None).expect("open the WAL");
-            writer.append(1_000_000, b"alpha\nbe").expect("append");
-            writer.append(2_000_000, b"ta\ngamma\n").expect("append");
-            writer.append(3_000_000, b"delta\n").expect("append");
+            // Four columns: alpha, gamma and delta wrap.
+            record_log(
+                &dir,
+                4,
+                &[
+                    (1_000_000, b"alpha\r\nbe"),
+                    (2_000_000, b"ta\r\ngamma\r\n"),
+                    (3_000_000, b"delta\r\n"),
+                ],
+            );
             let line = |at, text: &str| (at, text.to_owned());
 
-            let all = timed_tail(&dir, 1 << 20).expect("the whole log");
+            let all = timed_tail(&dir, MAX_TIMING_ROWS).expect("the whole log");
             assert!(!all.truncated);
             assert_eq!(all.origin, Some(1_000_000));
             assert_eq!(
@@ -3444,16 +3525,19 @@ mod tests {
                 ]
             );
 
-            // Seven bytes need the second record whole, and its first line is
-            // the end of "beta", which began in the record left out. The origin
-            // is still the log's first output.
-            let tail = timed_tail(&dir, 7).expect("the last records");
+            // Rows: alph a beta gamm a delt a, and the cursor's blank line.
+            // Five rows start at gamma; four open inside it, whose rest is
+            // left out. The origin is still the log's first line.
+            let tail = timed_tail(&dir, 5).expect("the last rows");
             assert!(tail.truncated);
-            assert_eq!(tail.origin, Some(1_000_000));
             assert_eq!(
                 tail.lines,
                 [line(2_000_000, "gamma"), line(3_000_000, "delta")]
             );
+            let tail = timed_tail(&dir, 4).expect("the last rows");
+            assert!(tail.truncated);
+            assert_eq!(tail.origin, Some(1_000_000));
+            assert_eq!(tail.lines, [line(3_000_000, "delta")]);
             let _ = std::fs::remove_dir_all(&state);
         }
 

@@ -18,37 +18,58 @@ artifact_store_gb = 100
 [nightly]
 at = "03:00"
 
-# Runners that may enlist: pinned by the fingerprint printed in their
-# `<state-dir>/endpoint` (weida://sha256:<fp>@host:port/). A runner that is not
-# listed here is refused.
-[runners.tuco-pc]
+# Hosts whose daemon (`zeughausd serve`) parks at this CI: pinned by the
+# fingerprint of its host key (`fingerprint` in the daemon's `local.json`).
+# The CI routes editors to them and follows the logs of the jobs and agent
+# sessions it starts there. A host that is not listed here is refused.
+[hosts.tuco-pc]
 fingerprint = "<fingerprint>"
+
+[hosts.atik]
+fingerprint = "<fingerprint>"
+
+[hosts.sadala]
+fingerprint = "<fingerprint>"
+
+[hosts.wohnzimmer]
+fingerprint = "<fingerprint>"
+
+# Runners: one user of a host each, which that host's daemon names in the
+# `users` of its `[[ci]]` entry for this CI. Its worker enlists through the
+# daemon, and the CI tells it this name.
+[runners.tuco-pc]
+host = "tuco-pc"
+user = "zeughaus"
 machines = ["win11"]               # Windows VMs this runner boots: `machine = "win11"`
 wait_minutes = 15                  # a job waits this long for the runner, then is skipped
 
 # `labels` are free `key` or `key=value` labels a plan's `Runs on` selects
 # runners by; the CI adds `runner=<name>`, `os=` and `arch=` itself.
 # `sessions = true`: the runner hosts agent sessions (plan sessions and the
-# masters the CI dispatches approved plans to; it needs omp and a terminal mux).
+# masters the CI dispatches approved plans to; it needs omp).
 # `ssh`: the destination a session on another runner reaches this one by,
 # which makes it a machine a plan's further `Runs on` selectors can name.
 [runners.tuco-pc-hannes]
-fingerprint = "<fingerprint>"
+host = "tuco-pc"
+user = "hannes"
 sessions = true
 # labels = ["gpu"]
 
 # A job with `machine = "atik"` runs on this runner itself.
 [runners.atik]
-fingerprint = "<fingerprint>"
+host = "atik"
+user = "zeughaus"
 sessions = true
 
 [runners.sadala]
-fingerprint = "<fingerprint>"
+host = "sadala"
+user = "zeughaus"
 
 # A Windows host (deploy/setup-windows.sh): it runs `.ps1` jobs on its own
 # host and offers no containers and no machines. Default: os = "unix".
 [runners.wohnzimmer]
-fingerprint = "<fingerprint>"
+host = "wohnzimmer"
+user = "zeughaus"
 os = "windows"
 ssh = "zeughaus@10.8.0.12"
 sessions = true

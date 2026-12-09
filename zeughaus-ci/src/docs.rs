@@ -2040,7 +2040,8 @@ mod tests {
         fn config() -> CiConfig {
             CiConfig::parse(
                 "default_runner = \"x\"\n\
-                 [runners.x]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                 [hosts.x]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                 [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                  [repos.demo]\nurl = \"https://git.example.org/o/demo.git\"\n\
                  [repos.weida]\nurl = \"https://git.example.org/o/weida.git\"\n",
             )
@@ -2702,7 +2703,8 @@ mod tests {
         fn onboarding_config() -> CiConfig {
             CiConfig::parse(
                 "default_runner = \"x\"\n\
-                 [runners.x]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                 [hosts.x]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                 [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                  [repos.demo]\nurl = \"https://git.example.org/o/demo.git\"\n\
                  [secrets]\naddr = \"http://127.0.0.1:1\"\npath = \"zeughaus/ci\"\nrole_id = \"r\"\n\
                  [onboarding]\napi = \"https://git.example.org\"\nbot = \"ci\"\n\
@@ -2894,7 +2896,8 @@ mod tests {
             let state = scratch("job-request");
             let config = CiConfig::parse(
                 "default_runner = \"x\"\n\
-                 [runners.x]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                 [hosts.x]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                 [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                  [repos.demo]\nurl = \"https://git.example.org/o/demo.git\"\nagent_sessions = true\n",
             )
             .expect("a valid ci.toml");

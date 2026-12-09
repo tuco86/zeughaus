@@ -9,18 +9,20 @@ homepage.workspace = true
 description = "The zeughaus CI: schedules pipelines onto enlisted runners and shows them to editors"
 
 [dependencies]
-# Runners enlist and editors attach over weida, with the identities and the
-# wire types both ends share.
+# Hosts park and runners enlist and editors attach over weida, with the
+# identities and the wire types every end shares.
 weida.workspace = true
 zeughaus-link = { workspace = true, features = ["tokio"] }
+# The router of the CI: the exchanges hosts park, and the front that hands
+# them to editors and to the archive.
+zeughaus-route.workspace = true
 # Artifact sets by content: the CI's compressed blob store and its sweep.
 zeughaus-blobs.workspace = true
-# Job transcripts are read-only terminals: the mux wire model, and fed
-# sessions that render the stored output.
-zeughaus-mux.workspace = true
-zeughaus-terminal.workspace = true
-# The parser of a run's `exit` record, which the CI's transcripts share.
-zeughaus-job.workspace = true
+# The archive: replicas of the logs of the jobs and sessions the CI starts,
+# kept in directories and served to editors, and read back as plain text.
+kraxn.workspace = true
+kraxn-fs.workspace = true
+kraxn-weida.workspace = true
 tokio = { version = "1", features = [
     "rt",
     "rt-multi-thread",

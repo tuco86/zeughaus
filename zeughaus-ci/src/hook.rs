@@ -376,8 +376,11 @@ mod tests {
     fn repos() -> BTreeMap<String, RepoConfig> {
         let toml = r#"
 default_runner = "r"
-[runners.r]
+[hosts.r]
 fingerprint = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+[runners.r]
+host = "r"
+user = "zeughaus"
 [secrets]
 addr = "http://127.0.0.1:1"
 path = "zeughaus/ci"

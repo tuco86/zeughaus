@@ -794,6 +794,7 @@ mod tests {
                             claims: Vec::new(),
                             claude: None,
                             asks: Vec::new(),
+                            hosts: Vec::new(),
                         },
                     },
                     _ => CiReply::Error {

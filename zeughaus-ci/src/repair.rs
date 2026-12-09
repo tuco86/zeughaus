@@ -559,6 +559,7 @@ mod tests {
             excerpt: None,
             expected_secs: None,
             shared_with: None,
+            terminal: None,
         }
     }
 
@@ -846,7 +847,8 @@ mod tests {
             std::fs::create_dir_all(&state).expect("create the scratch directory");
             let config = CiConfig::parse(
                 "default_runner = \"x\"\n\
-                 [runners.x]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                 [hosts.x]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000001\"\n\
+                 [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
                  [repos.demo]\nurl = \"https://git.example.org/o/demo.git\"\nnightly_repair = true\n",
             )
             .expect("a valid ci.toml");

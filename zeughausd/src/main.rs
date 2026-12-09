@@ -331,9 +331,6 @@ fn main() -> ExitCode {
                     terminal_host(exe.as_ref().ok(), &state_dir),
                     Arc::clone(&runs),
                 );
-                if let Some(config) = enlist_config.as_ref() {
-                    service.set_runner_name(config.name.clone());
-                }
                 service.merge_secrets();
                 rt.spawn(service.clone().accept(replier));
                 // A run is a terminal this process owns, so the job host is

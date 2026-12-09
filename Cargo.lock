@@ -2802,6 +2802,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kraxn-fs"
+version = "0.1.0"
+dependencies = [
+ "kraxn",
+]
+
+[[package]]
 name = "kraxn-weida"
 version = "0.1.0"
 dependencies = [
@@ -7382,6 +7389,9 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hmac",
+ "kraxn",
+ "kraxn-fs",
+ "kraxn-weida",
  "regex",
  "serde",
  "serde_json",
@@ -7391,10 +7401,8 @@ dependencies = [
  "toml",
  "weida",
  "zeughaus-blobs",
- "zeughaus-job",
  "zeughaus-link",
- "zeughaus-mux",
- "zeughaus-terminal",
+ "zeughaus-route",
  "zeughaus-update",
 ]
 

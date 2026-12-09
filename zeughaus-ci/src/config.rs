@@ -38,7 +38,11 @@ pub struct CiConfig {
     /// header), as the sum of its file sizes, in MiB.
     #[serde(default = "default_state_max_mb")]
     pub state_max_mb: u64,
-    /// Runners that may enlist, by name.
+    /// Hosts whose daemons may park, by alias: the CI routes editors to
+    /// them, and their users are the runners.
+    #[serde(default)]
+    pub hosts: BTreeMap<String, HostConfig>,
+    /// Runners that may enlist, by name: each one user of a host.
     #[serde(default)]
     pub runners: BTreeMap<String, RunnerConfig>,
     /// Platform name -> the runner or machine that builds it.
@@ -209,11 +213,22 @@ fn default_wait_minutes() -> u32 {
     15
 }
 
-/// A runner that may enlist, pinned by the fingerprint of its certificate.
+/// A host whose daemon may park, pinned by the fingerprint of its host key.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostConfig {
+    pub fingerprint: String,
+}
+
+/// A runner that may enlist: one user of a host, whose worker reaches the
+/// CI through the host's daemon.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
-    pub fingerprint: String,
+    /// The host, a key of `[hosts]`.
+    pub host: String,
+    /// The user of that host the runner's jobs and sessions run as.
+    pub user: String,
     /// What the runner's host is, which decides the jobs it runs there.
     #[serde(default)]
     pub os: RunnerOs,
@@ -327,17 +342,34 @@ pub fn arch_label(arch: &str) -> &str {
 }
 
 impl CiConfig {
-    /// The runner whose pinned fingerprint is `fingerprint`.
-    pub fn runner_of_fingerprint(&self, fingerprint: &str) -> Option<&str> {
+    /// The alias of the host whose pinned fingerprint is `fingerprint`.
+    pub fn host_of_fingerprint(&self, fingerprint: &str) -> Option<&str> {
         let wanted = fingerprint.parse::<weida::Fingerprint>().ok()?.to_string();
+        self.hosts
+            .iter()
+            .find(|(_, host)| host.fingerprint == wanted)
+            .map(|(alias, _)| alias.as_str())
+    }
+
+    pub fn is_host_fingerprint(&self, fingerprint: &str) -> bool {
+        self.host_of_fingerprint(fingerprint).is_some()
+    }
+
+    /// The runner that is user `user` of the host whose pinned fingerprint
+    /// is `host`.
+    pub fn runner_of(&self, host: &str, user: &str) -> Option<&str> {
+        let alias = self.host_of_fingerprint(host)?;
         self.runners
             .iter()
-            .find(|(_, runner)| runner.fingerprint == wanted)
+            .find(|(_, runner)| runner.host == alias && runner.user == user)
             .map(|(name, _)| name.as_str())
     }
 
-    pub fn is_runner_fingerprint(&self, fingerprint: &str) -> bool {
-        self.runner_of_fingerprint(fingerprint).is_some()
+    /// Runner `runner`'s host: its alias and its pinned fingerprint.
+    pub fn host_of(&self, runner: &str) -> Option<(&str, &str)> {
+        let alias = &self.runners.get(runner)?.host;
+        let host = self.hosts.get(alias)?;
+        Some((alias.as_str(), host.fingerprint.as_str()))
     }
 
     /// The host of runner `runner`; one that is not configured counts as unix.
@@ -460,20 +492,52 @@ impl CiConfig {
                 self.default_runner
             ));
         }
+        let mut fingerprints: BTreeMap<String, &str> = BTreeMap::new();
+        for (alias, host) in &mut self.hosts {
+            if !valid_name(alias) {
+                return Err(format!(
+                    "host alias `{alias}` must match [a-z0-9][a-z0-9-]*"
+                ));
+            }
+            let fingerprint = host
+                .fingerprint
+                .parse::<weida::Fingerprint>()
+                .map_err(|e| format!("host `{alias}`: bad fingerprint: {e}"))?;
+            // The principal of a connection is `Fingerprint::to_string`, so the
+            // stored form must be that spelling.
+            host.fingerprint = fingerprint.to_string();
+            if let Some(other) = fingerprints.insert(host.fingerprint.clone(), alias) {
+                return Err(format!(
+                    "hosts `{other}` and `{alias}` pin the same fingerprint"
+                ));
+            }
+        }
         let mut machines: BTreeMap<&str, &str> = BTreeMap::new();
-        for (name, runner) in &mut self.runners {
+        let mut users: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+        for (name, runner) in &self.runners {
             if !valid_name(name) {
                 return Err(format!(
                     "runner name `{name}` must match [a-z0-9][a-z0-9-]*"
                 ));
             }
-            let fingerprint = runner
-                .fingerprint
-                .parse::<weida::Fingerprint>()
-                .map_err(|e| format!("runner `{name}`: bad fingerprint: {e}"))?;
-            // The principal of a connection is `Fingerprint::to_string`, so the
-            // stored form must be that spelling.
-            runner.fingerprint = fingerprint.to_string();
+            if !self.hosts.contains_key(&runner.host) {
+                return Err(format!(
+                    "runner `{name}`: host `{}` is not a key of [hosts]",
+                    runner.host
+                ));
+            }
+            if !valid_user(&runner.user) {
+                return Err(format!(
+                    "runner `{name}`: `{}` is no POSIX user name",
+                    runner.user
+                ));
+            }
+            if let Some(other) = users.insert((runner.host.as_str(), runner.user.as_str()), name) {
+                return Err(format!(
+                    "runners `{other}` and `{name}` are both user `{}` of host `{}`",
+                    runner.user, runner.host
+                ));
+            }
             if runner.wait_minutes == 0 {
                 return Err(format!(
                     "runner `{name}`: `wait_minutes` must be at least 1"
@@ -732,6 +796,17 @@ pub fn valid_name(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// A portable POSIX user name: `[a-z_][a-z0-9_-]*`, optionally ending in
+/// `$`, at most 32 bytes.
+pub fn valid_user(s: &str) -> bool {
+    let mut chars = s.strip_suffix('$').unwrap_or(s).chars();
+    s.len() <= 32
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
 /// `[A-Z_][A-Z0-9_]*`
 pub fn valid_env_name(s: &str) -> bool {
     let mut chars = s.chars();
@@ -750,11 +825,17 @@ mod tests {
 
     const EXAMPLE: &str = r#"
 default_runner = "tuco-pc"
-[runners.tuco-pc]
+[hosts.tuco-pc]
 fingerprint = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+[hosts.atik]
+fingerprint = "sha256:0000000000000000000000000000000000000000000000000000000000000002"
+[runners.tuco-pc]
+host = "tuco-pc"
+user = "zeughaus"
 machines = ["win11"]
 [runners.atik]
-fingerprint = "sha256:0000000000000000000000000000000000000000000000000000000000000002"
+host = "atik"
+user = "zeughaus"
 wait_minutes = 30
 [repos.griasdi]
 url = "https://github.com/Griasdi/Griasdi.git"
@@ -778,7 +859,10 @@ forge = "none"
 "#;
 
     fn with_runners(extra: &str) -> String {
-        format!("default_runner = \"a\"\n[runners.a]\nfingerprint = \"{FP_A}\"\n{extra}")
+        format!(
+            "default_runner = \"a\"\n[hosts.h]\nfingerprint = \"{FP_A}\"\n\
+             [runners.a]\nhost = \"h\"\nuser = \"a\"\n{extra}"
+        )
     }
 
     fn event(kind: EventKind, git_ref: &str) -> CiEvent {
@@ -803,9 +887,13 @@ forge = "none"
         assert_eq!(config.runners["tuco-pc"].machines, ["win11"]);
         assert_eq!(config.runners["tuco-pc"].wait_minutes, 15);
         assert_eq!(config.runners["atik"].wait_minutes, 30);
-        assert_eq!(config.runner_of_fingerprint(FP_B), Some("atik"));
-        assert!(config.is_runner_fingerprint(FP_A));
-        assert!(!config.is_runner_fingerprint("sha256:nope"));
+        assert_eq!(config.runner_of(FP_B, "zeughaus"), Some("atik"));
+        assert_eq!(config.runner_of(FP_A, "zeughaus"), Some("tuco-pc"));
+        assert_eq!(config.runner_of(FP_A, "hannes"), None);
+        assert_eq!(config.host_of("atik"), Some(("atik", FP_B)));
+        assert_eq!(config.host_of_fingerprint(FP_A), Some("tuco-pc"));
+        assert!(config.is_host_fingerprint(FP_A));
+        assert!(!config.is_host_fingerprint("sha256:nope"));
         assert_eq!(config.runner_of_machine("win11"), Some("tuco-pc"));
         let griasdi = &config.repos["griasdi"];
         assert_eq!(griasdi.forge, Forge::Github);
@@ -819,9 +907,14 @@ forge = "none"
 
     #[test]
     fn deploy_example_parses() {
-        let text = include_str!("../../deploy/ci/ci.toml.example");
-        // The fingerprints in the example are placeholders; swap them for valid ones.
-        let text = text.replace("<fingerprint>", FP_A);
+        let mut text = include_str!("../../deploy/ci/ci.toml.example").to_owned();
+        // The fingerprints in the example are placeholders; swap them for
+        // valid ones, one per host.
+        let mut n = 0;
+        while let Some(at) = text.find("<fingerprint>") {
+            n += 1;
+            text.replace_range(at..at + "<fingerprint>".len(), &format!("sha256:{n:064x}"));
+        }
         CiConfig::parse(&text).unwrap();
     }
 
@@ -829,7 +922,8 @@ forge = "none"
     fn default_runner_is_required_and_must_exist() {
         assert!(CiConfig::parse("").is_err());
         let err = CiConfig::parse(&format!(
-            "default_runner = \"b\"\n[runners.a]\nfingerprint = \"{FP_A}\""
+            "default_runner = \"b\"\n[hosts.h]\nfingerprint = \"{FP_A}\"\n\
+             [runners.a]\nhost = \"h\"\nuser = \"a\""
         ))
         .unwrap_err();
         assert!(err.contains("default_runner"), "{err}");
@@ -868,14 +962,14 @@ forge = "none"
 
     #[test]
     fn machine_names_are_unique_and_not_runner_names() {
-        let err = CiConfig::parse(&with_runners(&format!(
-            "machines = [\"a\"]\n[runners.b]\nfingerprint = \"{FP_B}\"\n"
-        )))
+        let err = CiConfig::parse(&with_runners(
+            "machines = [\"a\"]\n[runners.b]\nhost = \"h\"\nuser = \"b\"\n",
+        ))
         .unwrap_err();
         assert!(err.contains("machine `a`"), "{err}");
-        let err = CiConfig::parse(&with_runners(&format!(
-            "machines = [\"m\"]\n[runners.b]\nfingerprint = \"{FP_B}\"\nmachines = [\"m\"]\n"
-        )))
+        let err = CiConfig::parse(&with_runners(
+            "machines = [\"m\"]\n[runners.b]\nhost = \"h\"\nuser = \"b\"\nmachines = [\"m\"]\n",
+        ))
         .unwrap_err();
         assert!(err.contains("machine `m`"), "{err}");
     }
@@ -901,11 +995,46 @@ forge = "none"
 
     #[test]
     fn runner_validation() {
-        let bad_fp = "default_runner = \"a\"\n[runners.a]\nfingerprint = \"nope\"";
+        let bad_fp = "default_runner = \"a\"\n[hosts.h]\nfingerprint = \"nope\"\n\
+                      [runners.a]\nhost = \"h\"\nuser = \"a\"";
         assert!(CiConfig::parse(bad_fp).is_err());
-        let bad_name = format!("default_runner = \"A\"\n[runners.A]\nfingerprint = \"{FP_A}\"");
+        let bad_name = format!(
+            "default_runner = \"A\"\n[hosts.h]\nfingerprint = \"{FP_A}\"\n\
+             [runners.A]\nhost = \"h\"\nuser = \"a\""
+        );
         assert!(CiConfig::parse(&bad_name).is_err());
         assert!(CiConfig::parse(&with_runners("machines = [\"W\"]")).is_err());
+    }
+
+    #[test]
+    fn a_runner_is_one_user_of_a_configured_host() {
+        let err = CiConfig::parse(&with_runners("[runners.b]\nhost = \"x\"\nuser = \"b\"\n"))
+            .unwrap_err();
+        assert_eq!(err, "runner `b`: host `x` is not a key of [hosts]");
+        let err = CiConfig::parse(&with_runners("[runners.b]\nhost = \"h\"\nuser = \"a\"\n"))
+            .unwrap_err();
+        assert_eq!(err, "runners `a` and `b` are both user `a` of host `h`");
+        let long = "a".repeat(33);
+        for bad in ["Hannes", "1a", "a b", "", long.as_str()] {
+            let text = with_runners(&format!("[runners.b]\nhost = \"h\"\nuser = \"{bad}\"\n"));
+            let err = CiConfig::parse(&text).unwrap_err();
+            assert_eq!(err, format!("runner `b`: `{bad}` is no POSIX user name"));
+        }
+        let config = CiConfig::parse(&with_runners(
+            "[hosts.g]\nfingerprint = \"sha256:0000000000000000000000000000000000000000000000000000000000000003\"\n\
+             [runners.b]\nhost = \"h\"\nuser = \"_ci-1$\"\n[runners.c]\nhost = \"g\"\nuser = \"a\"\n",
+        ))
+        .unwrap();
+        assert_eq!(config.runner_of(FP_A, "_ci-1$"), Some("b"));
+        assert_eq!(config.host_of("c").map(|(alias, _)| alias), Some("g"));
+        let twice = format!("[hosts.g]\nfingerprint = \"{FP_A}\"\n");
+        let err = CiConfig::parse(&with_runners(&twice)).unwrap_err();
+        assert_eq!(err, "hosts `g` and `h` pin the same fingerprint");
+        let err = CiConfig::parse(&with_runners(&format!(
+            "[hosts.G]\nfingerprint = \"{FP_B}\"\n"
+        )))
+        .unwrap_err();
+        assert_eq!(err, "host alias `G` must match [a-z0-9][a-z0-9-]*");
     }
 
     #[test]

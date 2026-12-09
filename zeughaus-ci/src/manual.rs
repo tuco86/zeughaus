@@ -457,7 +457,8 @@ mod tests {
     fn config() -> CiConfig {
         CiConfig::parse(&format!(
             "default_runner = \"x\"\n\
-             [runners.x]\nfingerprint = \"{FP}\"\n\
+             [hosts.x]\nfingerprint = \"{FP}\"\n\
+             [runners.x]\nhost = \"x\"\nuser = \"zeughaus\"\n\
              [repos.griasdi]\nurl = \"https://github.com/Griasdi/Griasdi.git\"\n\
              default_branch = \"trunk\"\n"
         ))

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use zeughaus_link::ci::{
-    LineSpan, MAX_LOG_CONTEXT, MAX_PIPELINES_PER_REQUEST, MAX_TIMING_LINES, TIMING_READ_BYTES,
+    LineSpan, MAX_LOG_CONTEXT, MAX_PIPELINES_PER_REQUEST, MAX_TIMING_LINES, MAX_TIMING_ROWS,
 };
 use zeughaus_link::manual::{MAX_MANUAL_JOBS, RunReply};
 use zeughaus_link::names::valid_name;
@@ -1823,8 +1823,7 @@ fn job_timing_text(repo: &str, number: u64, job: &str, timing: &JobTiming) -> St
     text.push('\n');
     if timing.truncated {
         text.push_str(&format!(
-            "(only the last {} MiB of output were read)\n",
-            TIMING_READ_BYTES >> 20
+            "(only the last {MAX_TIMING_ROWS} rows of output were read)\n"
         ));
     }
     if !timing.slowest.is_empty() {
@@ -2727,6 +2726,7 @@ mod tests {
             claims: Vec::new(),
             claude: None,
             asks: Vec::new(),
+            hosts: Vec::new(),
         };
         assert_eq!(
             status_text(&overview, 1_000),
@@ -2748,6 +2748,7 @@ mod tests {
             claims: Vec::new(),
             claude: None,
             asks: Vec::new(),
+            hosts: Vec::new(),
         };
         assert_eq!(
             status_text(&empty, 0),
@@ -2927,7 +2928,7 @@ mod tests {
         assert!(
             text.starts_with(
                 "demo #7 build: 14 lines over 40.0 s of output\n\
-                 (only the last 64 MiB of output were read)\n\
+                 (only the last 200000 rows of output were read)\n\
                  the 2 lines followed"
             ),
             "{text}"
@@ -3780,7 +3781,7 @@ mod tests {
         assert_eq!(
             text,
             "demo #1 build: 3 lines over 31.2 s of output, still running\n\
-             (only the last 64 MiB of output were read)\n\
+             (only the last 200000 rows of output were read)\n\
              the 1 lines followed by the longest pauses, in output order:\n\
              \x20 7| +0.0 s  30.0 s  build: asked for 15\n"
         );

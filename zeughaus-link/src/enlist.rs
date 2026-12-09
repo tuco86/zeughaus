@@ -1,9 +1,17 @@
-//! The enlist protocol: a runner dials the CI, introduces itself and then takes
-//! assignments on one long exchange while it streams each run's output back.
+//! The enlist protocol: a runner takes assignments from the CI on one long
+//! exchange and reports what became of them.
 //!
-//! Frames on [`crate::ENLIST_PATH`] and [`crate::ARTIFACTS_PATH`] are a 4-byte
-//! little-endian length followed by a postcard body of at most
-//! [`MAX_ENLIST_FRAME_BYTES`].
+//! A runner is one user of a host. Its worker reaches the CI through the
+//! host's daemon, which opens [`crate::ENLIST_PATH`] and
+//! [`crate::ARTIFACTS_PATH`] at the CI with the host key and writes a
+//! [`crate::route::Via`] naming the user before the runner's own frames: the
+//! CI takes the exchange as the runner `ci.toml` names for that host and
+//! user, and tells it its name in [`ToRunner::Welcome`]. A run's output does
+//! not travel here: the CI follows the run's terminal into its archive
+//! ([`FromRunner::Terminal`] says which terminal that is).
+//!
+//! Frames are a 4-byte little-endian length followed by a postcard body of
+//! at most [`MAX_ENLIST_FRAME_BYTES`].
 //!
 //! An artifact set is a [`SetManifest`]: every file of the set by path, size
 //! and BLAKE3 root. Its files move as blobs, each once per hop and only when
@@ -21,17 +29,10 @@
 use serde::{Deserialize, Serialize};
 
 /// The protocol major a runner and the CI must share.
-pub const ENLIST_MAJOR: u32 = 14;
-
-/// The most addresses a runner's `Hello` announces.
-pub const MAX_ADDRESSES: usize = 8;
+pub const ENLIST_MAJOR: u32 = 15;
 
 /// The most one frame body may carry.
 pub const MAX_ENLIST_FRAME_BYTES: usize = 1 << 20;
-
-/// The most bytes of run output one [`FromRunner::Output`] carries. Below
-/// [`MAX_ENLIST_FRAME_BYTES`] so the frame around it still fits.
-pub const MAX_OUTPUT_CHUNK: usize = 256 << 10;
 
 /// The largest artifact set, counted as the sum of its file sizes, and the
 /// most bytes one artifact exchange carries.
@@ -43,11 +44,10 @@ pub const ARTIFACT_CHUNK: usize = 1 << 20;
 /// What a runner says to the CI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FromRunner {
-    /// First frame: who the runner is, which runs it still knows and which
-    /// artifact sets it holds.
+    /// First frame after the daemon's `Via`: what the runner offers, which
+    /// runs it still knows and which artifact sets it holds.
     Hello {
         major: u32,
-        name: String,
         offer: Offer,
         /// The CI build (pipeline number) this runner runs; 0 for one built
         /// elsewhere.
@@ -55,12 +55,6 @@ pub enum FromRunner {
         runs: Vec<RunReport>,
         /// Run ids of the artifact sets under the runner's `ci/artifacts/`.
         artifacts: Vec<String>,
-        /// The runner's own pinned URL (its `<state-dir>/endpoint`); empty
-        /// when it could not be read.
-        endpoint: String,
-        /// The `ip:port` pairs where the runner's listener answers, best
-        /// first; editors dial it there under its name.
-        addresses: Vec<String>,
         /// The agent sessions this runner holds or held since its last
         /// exchange, so a reconnecting runner's sessions are not lost.
         sessions: Vec<SessionReport>,
@@ -71,14 +65,11 @@ pub enum FromRunner {
     Started { run: String },
     /// The assignment could not be started.
     StartFailed { run: String, message: String },
-    /// A piece of the run's log starting at byte `offset`;
-    /// `bytes.len() <= MAX_OUTPUT_CHUNK`.
-    Output {
-        run: String,
-        offset: u64,
-        bytes: Vec<u8>,
-    },
-    /// The run ended; its log has been sent up to its end.
+    /// The run's program runs in terminal `terminal` of the runner's user on
+    /// its host, whose log the CI follows into its archive. Sent right after
+    /// the host's daemon started the terminal.
+    Terminal { run: String, terminal: u64 },
+    /// The run ended.
     Finished { run: String, end: RunEnd },
     /// An input of the run `run`, the consuming job's, moves to this runner:
     /// the artifact set of its need `need`.
@@ -207,11 +198,11 @@ pub enum SessionRequest {
 /// What the CI says to a runner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToRunner {
-    /// Answer to `Hello`: for each reported run, how many bytes of its log
-    /// the CI already holds.
+    /// Answer to `Hello`: the runner's name, as `ci.toml` names the host and
+    /// user the exchange came from.
     Welcome {
         major: u32,
-        offsets: Vec<(String, u64)>,
+        name: String,
     },
     /// The runner may not enlist.
     Refused {
@@ -837,10 +828,9 @@ mod tests {
 
     #[tokio::test]
     async fn frames_round_trip_and_end_cleanly() {
-        let msg = FromRunner::Output {
+        let msg = FromRunner::Terminal {
             run: "r.1.j".into(),
-            offset: 7,
-            bytes: vec![1, 2, 3],
+            terminal: 7,
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &msg).await.unwrap();
