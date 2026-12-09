@@ -4,8 +4,8 @@ A visual dataflow workbench built on [iced](https://github.com/iced-rs/iced)
 and `iced_nodegraph`. Heterogeneous tools -- math and string transforms,
 screen capture, SQLite schemas, LLM conversations, Keras model design,
 recordings -- are composed as one node graph, edited collaboratively, and
-executed by a headless process that also multiplexes terminals for its
-editors.
+executed on the user's hosts, whose daemon also keeps the terminals its
+editors share.
 
 This document describes the system as it is. Every section names the crate
 that implements it. Ideas that are not implemented are collected at the end
@@ -14,101 +14,213 @@ under "Not built", so that nothing above that heading is aspirational.
 ## 1. Processes and where they meet
 
 ```
- editor (zeughaus)          editor (zeughaus, another machine / browser)
-   edits, draws               edits, draws
-        |   ^                        |   ^
-  edits |   | graph changes, events, |   |
-        v   | frames, terminals      v   |
-          weida (QUIC, mTLS), one link per runner
-        |                              |
-        v                              v
- +------------------+          +------------------+
- |  zeughausd       |          |  zeughausd       |
- |  holds its graph |   ...    |  (another host)  |
- |  executes it,    |          |                  |
- |  owns terminals  |          |                  |
- +------------------+          +------------------+
+ editor (zeughaus)     editor, zeughaus-cli (another machine)
+        |                       |
+        | own socket, or        | through a CI the host
+        | a direct dial         | is parked at
+        v                       v
+ +-------------------+  parks   +-------------------+
+ | zeughausd serve   | -------> | zeughaus-ci       |
+ | one per host:     | <------- | pipelines, router,|
+ | key, router,      | forwards | archive of logs   |
+ | workspaces        |          +-------------------+
+ +-------------------+
+     ^             ^
+     |  parked at the local socket
+     |             |
+  worker          shim
+  one per user    one per terminal: PTY, kraxn recorder
 ```
 
-Two processes do the work, and the split is not optional. `zeughaus` is an editor that
-never executes a node; `zeughausd` is a headless process that does
-nothing else. That is what makes every editor -- the one on the same machine,
-one on another continent, one in a browser -- the same thing, a remote view,
-and what keeps a side effect from happening twice: a screen capture fires once
-per runner, not once per open window. A third, `zeughaus-ci` (section 14),
-schedules CI pipelines onto the runners that enlist into it and is dialled by
-editors for what it shows.
+Five processes do the work. `zeughaus` is an editor that never executes a
+node. `zeughausd serve` (`zeughausd/src/daemon/`) is a host's daemon, one
+per host: it holds the host key, routes every exchange that reaches the
+host, keeps each user's workspace and activity, and starts that user's
+processes as the user. `zeughausd worker` (`zeughausd/src/worker.rs`) is one
+per user of a host: it holds the user's graph document and executes it, and
+runs jobs, maintenance, the CI's assignments and agent sessions.
+`zeughausd shim` (`zeughausd/src/shim/`) is one per terminal: the PTY, its
+child and the kraxn recording of its output (section 9). `zeughaus-ci`
+(section 14) schedules CI pipelines onto the runners that enlist into it (a
+runner is one user of a host), routes editors to hosts that cannot be
+dialled, archives the logs of what it starts and is dialled by editors for
+what it shows. `zeughaus-cli` is the command line beside them. The split
+between editor and worker is not optional: it is what makes every editor --
+the one on the same machine, one on another continent, one in a browser --
+the same thing, a remote view, and what keeps a side effect from happening
+twice: a screen capture fires once per worker, not once per open window.
 
-There is no central store. Everything travels over one weida link per runner
-(`zeughaus-link`), on separate paths:
+**The daemon** runs as root for every user it maps (Linux, the `system`
+profile: state `/var/lib/zeughausd`, socket `/run/zeughausd/sock` with mode
+`0666` in a directory of mode `0755`), or as one user for that user alone
+(the `desktop`, `macos` and `windows` profiles: state `<state-dir>/zeughausd`
+of the user's state directory, socket `<state>/sock`, the named pipe
+`zeughausd-<user>` on Windows). `zeughausd.toml` in its state directory
+(`daemon/config.rs`, unknown keys refused; a missing file serves the local
+user alone) names the host's `alias` (the hostname by default), `listen`
+(QUIC addresses for direct dials), `announce` (the addresses a CI tells
+editors), `[[ci]]` entries (a CI's pinned `url` and the `users` it may run
+jobs and sessions as and copy the logs of) and `[[allow]]` entries (a client
+key's fingerprint, the `user` it reaches and `access`, `control` or
+`view`). Every user named must exist, and a daemon of one user names no
+other. At start the daemon takes `<state>/zeughausd.lock`, creates
+`host.pem` on first use, binds the socket and its listeners, and writes
+`local.json` (`fingerprint`, `alias`, `socket`) atomically, readable by
+every user: that file is how the clients on the machine find it.
+
+**Starting a user's processes** (`daemon/spawn.rs`). A root daemon on a host
+with systemd starts each worker and shim as a transient unit of the user's
+own manager (`systemd-run --machine=<user>@.host --user`, through `runuser`
+with the user's bus when that fails; units `zeughaus-worker` and
+`zeughaus-shim-<n>`, `KillMode=process`), which runs while the user lingers;
+a cgroup per unit lets systemd-oomd take one terminal instead of the daemon
+and every shell. Without systemd, or when the user's manager does not answer
+(`[spawn] systemd user manager of <user> unavailable: ...; starting
+directly`, once per user), it forks twice into a session of its own with the
+user's groups, gid, uid and home and a clean environment. A daemon of one
+user forks the same way without changing user and with its own environment;
+on Windows it starts the process detached, out of its own job where Windows
+allows. The daemon starts each user's worker at its start (not after an
+`exec` of its own: its workers still run) and again once the worker's parks
+have been missing for 30 s.
+
+**Routing** (`zeughaus-route`, wire in `zeughaus-link/src/route.rs`). Every
+exchange with a process of a host is routed: one weida request/reply stream
+per hop, the stream itself the correlation, so no frame carries an id and a
+cancel or backpressure carries through. A process that serves parks
+exchanges at its router on `/route/park`: it writes `Park { major, backend }`
+and waits; the router's first frame on the reply is
+`Parked::Forward(Forward { caller, to, access, path })` once a caller uses
+the exchange (or `Parked::Refused`), the backend answers on its request half
+with `Answer::Accepted` or `Answer::Refused { reason, message }`, and both
+halves then carry the caller's bytes. A caller opens an exchange at a node's
+front, `/route/open`, with `Open { major, node, to: Address { user, service
+}, path }` and gets `Answer::Accepted` or a refusal (`Unreachable`,
+`Denied`, `UnknownPath`, `Busy`, `Unsupported`); the node then splices the
+two streams. A router's `Pool` holds at most 16 parked exchanges per key
+(one more is refused `Busy`), hands a caller the oldest, drops one that
+fails for the next, and waits up to 5 s for a park when none is left; a hop
+waits at most 10 s for the other end's first frame. Frames are a 4-byte
+length and a postcard body of at most 64 KiB; enums travel by variant index
+and only grow at the end (`ROUTE_MAJOR` 1). The daemon routes to its users'
+workers (`Service::Worker`) and shims (`Service::Session(n)`), which keep 4
+exchanges each parked at its local socket, and serves `Service::Daemon`
+itself (`daemon/router.rs`); a CI routes to the hosts that keep 4 exchanges
+each parked at it as `Backend::Host` (`zeughaus-ci/src/route.rs`). An `Open`
+whose `node` names another fingerprint goes on: at a CI to that host, at a
+daemon to one of its CIs. The latter is the upward relay a worker's
+`/enlist` and `/artifacts` take: the daemon opens the path at the CI with
+the host key and writes `Via { major, user }` first.
+
+**Who may** (`daemon/authorize.rs`, one pure function). On the local socket
+the kernel proves the caller's uid: a process of the host controls its own
+user's services, reaches no other user's, and alone reaches the local API
+under `/daemon/` (section 9). A client key on the QUIC listener gets what
+its `allow` entry for that user says. A CI that forwards a client key is
+believed only when it is a configured CI, and the key then gets what its
+`allow` entry says; the CI itself may copy and list the terminals' logs
+(`/kraxn/replicate`, `/kraxn/catalog` of a `Service::Session`) of the users
+its `[[ci]]` entry names, with view access, and nothing else. An `Open` that
+names no user goes to the caller's own: the uid's user on the socket, else
+the one user its key's `allow` entries reach. A park is taken only on the
+local socket and only as what its uid may be: a served user's worker, or the
+shim of a terminal of that user the daemon knows. The QUIC listener admits
+only pinned keys, every `allow` key and every configured CI, and refuses to
+bind a reachable address with nobody pinned.
+
+**Route choice** (`zeughaus_route::client::Routes`, the editor's and
+`zeughaus-cli`'s). A host's own socket when it is this machine (its
+`local.json`: `/var/lib/zeughausd/local.json`, else
+`<state-dir>/zeughausd/local.json`), else a direct dial of the `remotes`
+URLs that name its key and of the addresses it announced (the first that
+connects within 1 s wins), else the first CI it is online at. While a host
+is reached through a CI, the direct candidates are probed again every 60 s,
+and new exchanges take the direct route once one connects. A daemon that
+`exec`s itself binds the same socket path at once, which weida's local
+transport does not notice (#weida-106): a link that fails under an exchange
+is dialled anew (`Relink`), and a worker holds `/daemon/watch` open to
+notice a new daemon at once.
+
+**The worker's paths**, each served from an exchange the worker parks at its
+daemon (`zeughausd/src/parked.rs`); a path that changes something refuses a
+caller without control access:
 
 - **The graph (`/graph`, `zeughaus-link/src/graph.rs`)** is the document: nodes
   (id, type_id, display_name, x, y, params as JSON, parent) and edges (id,
   from_node, from_pin, to_node, to_pin), and nothing a pass produces. The
-  runner holds it (`zeughausd/src/graphs.rs`). An editor sends
+  worker holds it (`zeughausd/src/graphs.rs`). An editor sends
   `Attach { major }` (protocol major `GRAPH_MAJOR`, currently 1) as the first
   frame and gets `Attached { revision, document }`, then a stream of
   `Changed { revision, change }` (`NodeUpsert`, `NodeRemove`, `EdgeInsert`,
   `EdgeRemove`); a revision that skips one ends the exchange and the next
   attach resyncs. Edits go the other way as `Edit { request, edit }`
   (`CreateNode`, `MoveNode`, `SetParams`, `RenameNode`, `DeleteNode`,
-  `ConnectEdge`, `DisconnectEdge`); the runner applies them in arrival order
+  `ConnectEdge`, `DisconnectEdge`); the worker applies them in arrival order
   (last writer wins per node) and answers a refusal with `Refused { request,
-  message }` to the sender only. An editor applies the change that comes back,
-  not its own edit, so the runner's document is the only truth. Frames are
+  message }` to the sender only; a caller with view access follows the
+  document and edits nothing. An editor applies the change that comes back,
+  not its own edit, so the worker's document is the only truth. Frames are
   length-prefixed JSON, bounded to `MAX_GRAPH_FRAME_BYTES`. Ids are made
   process-unique at startup (`NodeId::seed_unique`) so two editors never
   collide.
 - **Runtime traffic** carries everything a pass produces, straight from the
-  runner to each editor: scalar outputs, node errors and edge traffic on
-  `/events` (pub/sub), a `/snapshot` for a late joiner (req/rep), trigger
-  presses the other way on `/triggers` (push/pull), frames on `/samples` (one
-  standing exchange per node pin), terminals on `/mux`. Only
+  worker to each editor: scalar outputs, node errors and edge traffic on
+  `/events` (one long exchange: the follower names its topics, the worker
+  writes every event of them), a `/snapshot` for a late joiner, trigger
+  presses the other way on `/triggers` (one exchange per press, its end the
+  receipt), frames on `/samples` (one standing exchange per node pin), and
+  `/hold`, `/runs`, `/projects` and `/worker/restart`, with which a daemon
+  of another build asks the worker to save and `exec` itself. Only
   `bool`/`int`/`float`/`str` are values on the wire
   (`zeughaus-core/src/wire.rs`); frames have their own path; everything else
-  stays in the runner.
+  stays in the worker.
 
-**Who executes** is the runner that holds the graph: it executes every
+**Who executes** is the worker that holds the graph: it executes every
 top-level graph (`graph.sub` with `parent == 0`) of its document and no
-other. A graph belongs to the runner it was created on; an editor files each
-graph under the runner it received it from and routes every edit of that
-graph's nodes to that runner's link.
+other. A graph belongs to the worker it was created on; an editor files each
+graph under the host link it received it from and routes every edit of that
+graph's nodes to that link. The worker tells its daemon which graphs the
+document holds (`/daemon/graphs`), for the panes that show them.
 
-**Persistence.** A runner writes each top-level graph, with its descendants
-and their edges, to `<state-dir>/graphs/<id>.zgh` (the JSON `GraphDocument`
-of `zeughaus-core/src/document.rs`), at most once per second and on restart
-and stop; the file of a deleted graph is removed. On start it loads every
-`graphs/*.zgh`; an unreadable file is logged and left alone, a node or edge
-that does not fit (duplicate id, missing parent or endpoint, a top-level node
-that is not a `graph.sub`) is skipped with a warning.
+**Persistence.** A worker writes each top-level graph, with its descendants
+and their edges, to `<state-dir>/graphs/<id>.zgh` of its user's state
+directory (the JSON `GraphDocument` of `zeughaus-core/src/document.rs`), at
+most once per second and on restart and stop; the file of a deleted graph is
+removed. On start it loads every `graphs/*.zgh`; an unreadable file is
+logged and left alone, a node or edge that does not fit (duplicate id,
+missing parent or endpoint, a top-level node that is not a `graph.sub`) is
+skipped with a warning.
 
-**Finding runners.** A runner writes its pinned URL
-(`weida://sha256:<fp>@host:port/`) to `<state-dir>/endpoint` after it
-started listening. The editor dials the runner in its own state directory's
-`endpoint` file and every URL in `remotes = [..]` of
-`<state-dir>/zeughaus.toml`, and re-reads both when they change; a URL that
-does not parse or pins no peer is logged and skipped. A runner that
-disappears from the list loses its graphs in the editor. The CIs are the
-URLs in `ci = [..]` of the same file, read the same way; a fingerprint
-listed under both is kept as a runner.
+**Finding hosts.** The editor (`zeughaus/src/prefs.rs`, `transport.rs`) and
+`zeughaus-cli` read this machine's `local.json`, the `remotes = [..]`
+(direct daemon URLs, each pinning its host) and `ci = [..]` of
+`<state-dir>/zeughaus.toml`, and the hosts every CI's overview lists; the
+editor re-reads the files when they change, and a URL that does not parse or
+pins no peer is logged and skipped. A link of the editor is one user of one
+host (`HostUser`): on this machine's host the user the editor runs as,
+elsewhere the user the host's `/workspace` attach names
+(`ServerHello.principal`), the one the editor's key reaches there. A section
+is labelled by the host's alias, `alias/user` when two users of one host are
+linked. A host that disappears from the lists loses its graphs in the
+editor.
 
-**Redial is weida's, resync is ours.** An editor dials each runner once
+**Redial is weida's, resync is ours.** An editor dials each CI once
 (`zeughaus/src/transport.rs`, `first_dial`) under a `ReconnectPolicy`
-(250 ms doubling to 4 s, never giving up). What a redial cannot restore, the
-editor does on `PeerEvent::Connected`: a fresh `/graph` attach and
-`/snapshot`, reopened feed exchanges, a fresh mux attach. A runner that
-restarted is a new peer with a new address in its `endpoint` file; that file
-is what replaces the tasks. Edits made while a link is down wait in the
-editor and are sent after the next attach.
+(250 ms doubling to 4 s, never giving up) and resyncs on
+`PeerEvent::Connected`. A host link opens one routed exchange per stream,
+and a task whose exchange ended opens it again after a pause that doubles
+from 250 ms to 4 s: a fresh `/graph` attach and `/snapshot`, reopened feed
+exchanges, a fresh workspace attach. Edits made while a link is down wait in
+the editor and are sent after the next attach.
 
-**Without a runner**, the editor starts anyway and edits a local scratch
+**Without a host**, the editor starts anyway and edits a local scratch
 graph: nothing computes it, the status bar says so, and the graph is gone on
 close unless saved as a file (`.zgh`). Save exports the focused graph, Load
-imports a file as a new graph (fresh ids) into the focused section's runner,
+imports a file as a new graph (fresh ids) into the focused section's host,
 or into the scratch graph when that section is `Local`; both are explicit
 palette commands, and no file is read or written behind the user's back.
-A runner whose `--feed-addr` is on the WireGuard address fails to start
-until `wg0` is up at boot, and the service manager retries.
+A daemon whose `listen` address is not up yet (WireGuard at boot) fails to
+start, and the service manager starts it again.
 
 ## 2. Crates
 
@@ -116,27 +228,34 @@ until `wg0` is up at boot, and the service manager retries.
 |---|---|---|
 | `zeughaus-core` | `Ty`/`Typed`/`Value`, pins, `ExecutableNode`/`DomainPlugin`, settings, converters, scalar wire encoding, graph document types | yes |
 | `zeughaus-runtime` | `GraphExecutor`: topology, node instances, edge cache, dirty set, async work, node errors | yes |
-| `zeughaus-link` | the runner<->editor protocol over weida: paths, graph, feed, events, snapshot, triggers, run files, hold, the CI view, the runner<->CI enlist protocol, and the credentials both ends present | native |
-| `zeughaus-mux` | terminal mux wire model: stable ids, workspace topology, rows/deltas, bounded codec, client-side `TerminalView` | yes |
-| `zeughaus-terminal` | the terminal engine: PTYs (`portable-pty`) and a pinned `wezterm-term` in the runner; byte-fed sessions and the read-only stream in both runner and CI | native |
-| `zeughausd` | the executing process: graph document, executor, weida listener, feed server, mux service, job host, and the executor of the CI jobs it is assigned |
-| `zeughaus-ci` | the CI service: pipelines, scheduler, webhook intake, runner registry, stored transcripts; executes nothing |
+| `zeughaus-link` | what travels over weida: the worker's paths (graph, feed, events, snapshot, triggers, run files, hold, projects), the routing frames, the daemon's local API, the activity, the CI view, the worker<->CI enlist protocol, manual runs, and the credentials every end presents | native |
+| `zeughaus-route` | routed exchanges: the pool of parked exchanges, the front, the parking side, splicing, kraxn dials through a route, and the route a client takes to a host | native |
+| `zeughaus-workspace` | a host's workspace on the wire: stable ids, tabs, groups and pane trees, the bounded codec of the `/workspace` control exchange | yes |
+| `zeughausd` | the host daemon (`serve`), each user's worker (graph document, executor, feed server, job host, the executor of the CI jobs it is assigned, agent sessions, maintenance), the terminals' shims, `install` and `update` | native |
+| `zeughaus-cli` | the command line: the CI's MCP server and a script's questions, the agent sessions and work shells, a host's workers and terminals, release bundles | native |
+| `zeughaus-ci` | the CI service: pipelines, scheduler, webhook intake, runner registry, the router to hosts, the archive of logs; executes nothing | native |
+| `zeughaus-blobs` | artifact sets by content: manifests by BLAKE3 root, the CI's compressed store, the workers' raw caches | native |
+| `zeughaus-update` | the self-updater of `zeughausd` and `zeughaus-ci`, and the helpers of the install profiles | native |
 | `zeughaus` | the editor | native + wasm32 |
-| `iced_terminal` | terminal widget: one wgpu primitive per pane, input to `TerminalCommand`s, bundled font | native |
 | `iced_tabs` | the tab tree the workspace shell uses: sections, one level of groups, drop targets and markers | yes |
-| `zeughaus-theme` | the editor's theme: an `iced::Theme` paired with a terminal colour scheme, the catalogs of every widget the editor draws, the bundled pack, the WezTerm scheme parser | yes |
+| `zeughaus-theme` | the editor's theme: an `iced::Theme` paired with a terminal colour scheme, the catalogs of every widget the editor draws (`iced_kraxn`'s with the `terminal` feature), the bundled pack, the WezTerm scheme parser | yes |
 | `zeughaus-transform`, `-flow`, `-graph`, `-ml` | pure plugins | yes |
-| `zeughaus-job` | the `job.run` node and the `ProcessHost` trait it executes through; the runner implements the host, the editor registers the plugin detached | yes |
+| `zeughaus-job` | the `job.run` node and the `ProcessHost` trait it executes through; the worker implements the host, the editor registers the plugin detached | yes |
 | `zeughaus-capture`, `-db`, `-record`, `-llm` | plugins that touch the OS | native |
 
+Terminals are kraxn's, a path dependency on the sibling checkout
+`../kraxn`: `kraxn` records a PTY's output, `kraxn-fs` keeps a log in a
+directory (the CI's archive), `kraxn-weida` serves and joins sessions and
+replicas over weida, `iced_kraxn` draws a session.
+
 Dependency direction: plugins depend on core only. The runtime depends on
-core. The runner depends on runtime, link, mux, terminal and every
-plugin. The widget crates know nothing of the editor's theme: each implements
-its catalog for `iced::Theme`, and `zeughaus-theme` implements the same
-catalogs for its own type. The editor depends on core, link, mux, the
-widget crates, the theme and the plugins it can link -- **not on the
-runtime**: it holds node instances for what a node knows about itself, and
-gets every value from the runner.
+core. `zeughausd` depends on runtime, link, route, workspace, blobs, update,
+kraxn and every plugin. The widget crates know nothing of the editor's
+theme: each implements its catalog for `iced::Theme`, and `zeughaus-theme`
+implements the same catalogs for its own type. The editor depends on core,
+link, route, workspace, kraxn, the widget crates, the theme and the plugins
+it can link -- **not on the runtime**: it holds node instances for what a
+node knows about itself, and gets every value from a worker.
 
 ## 3. Type system (`zeughaus-core`)
 
@@ -161,7 +280,7 @@ editor's inline value text); nominal plugin types stay opaque.
 Coercion across an edge uses the value's own tag, not the source pin's
 declaration (an `Any` output lands correctly on a typed input). Converters are
 registered per type pair in `TypeConverters`; the one built-in is
-`Int -> Float`. Editor and runner build the same registry from the same
+`Int -> Float`. Editor and worker build the same registry from the same
 plugins, so "what may connect" and "what is coerced" agree.
 
 ## 4. Nodes, pins, settings
@@ -185,16 +304,16 @@ two nodes (section 8).
 `SettingDef` names a key, a default, a placeholder and a `SettingKind` --
 `Text`, `Multiline`, `Title` (the node's own name as an editable heading) or
 `Fields { types }` (a `name:type` row editor). The value is always text: the
-editor stores it in the node's `params`, the runner hands it to
+editor stores it in the node's `params`, the worker hands it to
 `set_parameter(key, Value::new(text))`, and the node parses. A node that
-refuses a value returns `ZeughausError::InvalidParameter(reason)`; the runner
+refuses a value returns `ZeughausError::InvalidParameter(reason)`; the worker
 publishes `SettingRejected` and every editor draws the reason under the field.
 Const nodes are ordinary nodes with a `value` setting.
 
 Some parameters are **derived by the editor** rather than typed: `db_path`
 (from the enclosing `db.database`), `relations` (from wires between field
 pins), `renamed_from` (a table's previous name). They are plain `params` keys
-the runner applies like any other.
+the worker applies like any other.
 
 **Derived pins.** `sync_pins(connected)` lets a node reshape its inputs from
 what is wired to it (a variadic merge grows a slot; a recorder takes the
@@ -238,7 +357,7 @@ once per graph revision. Semantics:
   last output into the edge and dirties only the target's subtree, so a node
   with side effects does not re-fire because someone drew a wire.
 
-The runner's loop (`zeughausd/src/runner.rs`) applies document changes to the
+The worker's loop (`zeughausd/src/runner.rs`) applies document changes to the
 executor, diffing parameters against what it last applied so a drag (which
 changes the node) does not rerun a node; serves clocked nodes; runs a pass;
 publishes what changed since the last publish (outputs, cleared pins, errors,
@@ -253,16 +372,16 @@ The editor's model is `EditorNode`/`EditorEdge` plus one `ExecutableNode`
 instance per node, used only for what a node knows about itself: its pins,
 its settings, whether it accepts a value, how it reshapes under connections.
 Nothing is executed. Values, errors and setting refusals on screen are what
-the runner reported (`remote_outputs`, `remote_errors`, `setting_errors`),
+the worker reported (`remote_outputs`, `remote_errors`, `setting_errors`),
 sequence-guarded per pin so a late event never overwrites a fresh one, and
 cleared wholesale when the runtime goes away. A pin whose last run produced
 no value is drawn dim.
 
-Local edits go to the runner of their graph as `Edit` frames; the editor
+Local edits go to the worker of their graph as `Edit` frames; the editor
 applies the `Changed` frame that comes back, without echoing it again.
 Settings edits are held back 400 ms after the last keystroke
 (`pending.rs`) and flushed on close. Edits made while a window still owes
-the runner a key are not overwritten by an older shared value for that key.
+the worker a key are not overwritten by an older shared value for that key.
 
 Connection rules run in one place (`wire_refusal`): while a cable is dragged,
 to decide whether the pin under the cursor is a target, and again when a drop
@@ -274,9 +393,9 @@ at the drop.
 `db.database`) has no pins of its own: the editor synthesizes them from its
 direct `graph.input`/`graph.output` children, named by each child's title. An
 edge drawn onto a container's pin is stored against the boundary child, so
-the runner and the executor see one flat graph of real nodes; only the editor
+the worker and the executor see one flat graph of real nodes; only the editor
 knows about nesting. Deleting a container deletes its contents, recursively
-in the runner and locally in every editor. A top-level graph is a
+in the worker and locally in every editor. A top-level graph is a
 container too: it is what a graph tab shows, and closing its last tab with
 its close button deletes it. A nested container's `open` button opens its
 contents in a tab of its own.
@@ -284,7 +403,7 @@ contents in a tab of its own.
 **Layout.** `AutoLayout` ranks nodes by longest path from a source and orders
 a rank by the barycentre of its placed predecessors; a cycle admits the lowest
 remaining id as if its incoming edges were not there. It is an ordinary move,
-shared through the runner.
+shared through the worker.
 
 **Workspace.** The window is undecorated and draws its own titlebar: the
 button in the corner moves the tab strip between the titlebar and a sidebar
@@ -294,39 +413,39 @@ with a transparent exterior and an opaque workspace. Maximizing removes
 the rounding and resize grips; restoring the window brings them back.
 The browser canvas stays rectangular.
 Below it are tabs of split panes (`iced_tabs::tree`, `pane_grid`). The tab
-bar holds every connected runner's tabs and groups one after the other,
+bar holds every connected host link's tabs and groups one after the other,
 without section headers, plus the editor's `Local` scratch graphs (no
-runner) or `Not running` graphs (their runner is not connected). A runner's
-part is its shared workspace: loose tabs and one level of coloured,
-collapsible groups, each tab a split tree whose leaves are terminals
-(section 9) or graphs, and order, groups, splits and ids come from the
-runner. Tabs never move between runners. A tab or group of a runner other
-than this machine's (the one its endpoint file names) carries its host's
-glyph, the `device=` label the CI lists for it (laptop, desktop, media,
-server) or a remote glyph without one (`zeughaus/src/app/hosts.rs`). The
-bar's toolbar opens a shell, a graph or a group on this machine's runner,
+host) or `Not running` graphs (their host is not connected). A host link's
+part is its user's shared workspace on that host: loose tabs and one level
+of coloured, collapsible groups, each tab a split tree whose leaves are
+terminals (section 9) or graphs, and order, groups, splits and ids come
+from the daemon. Tabs never move between hosts. A tab or group of a host
+other than this machine's (the one its `local.json` names) carries its
+glyph, the `device=` label the CI lists for a runner of it (laptop, desktop,
+media, server) or a remote glyph without one (`zeughaus/src/app/hosts.rs`).
+The bar's toolbar opens a shell, a graph or a group on this machine's host,
 and the choice beside each on another one.
 
-After the runners the `Projects` section holds one locked group per project
+After the hosts the `Projects` section holds one locked group per project
 (`zeughaus/src/app/projects.rs`, `compose`): every project the user opened
-(saved as `projects` in `editor.toml`) and every one a runner has a project
+(saved as `projects` in `editor.toml`) and every one a host has a project
 group for (`GroupSnapshot::project`), unless the user closed its group and
 no tab came since. The group is named after the repository, tinted by its
 name, and its header carries a terminal glyph that brings its work shell
-to the front (dim while there is none: then it asks this machine's runner
+to the front (dim while there is none: then it asks this machine's host
 for one with `OpenProject`), then one glyph per CI channel (dev, nightly,
 release, the rest) in the colour of its newest pipeline, each opening that
 channel's view as a tab of the group. Its tabs are the project's Board,
-its work shells, its masters, its plan sessions, its other runner tabs and
-the channel views opened, in that order; the runner tabs stay their
-runners' and carry their host's glyph. A collapsed group repeats the badge
+its work shells, its masters, its plan sessions, its other host tabs and
+the channel views opened, in that order; the host tabs stay their
+hosts' and carry their glyph. A collapsed group repeats the badge
 of a tab whose agent waits. Ctrl+PageDown and Ctrl+PageUp walk all of it
 in the bar's order. In both bar placements tabs are
 dragged into and out of groups (collapsed ones too), onto another tab's
 content to split it, and a pane is dragged by its grip back into the bar to
 become a tab (`zeughaus/src/workspace.rs`, `drop_allowed`). A tab dropped on
 another tab lands before or after it by the half the pointer is over; the
-bar's empty rest after the last runner is that runner's end, and a drop
+bar's empty rest after the last host is that host's end, and a drop
 onto the place an item already has sends nothing (`drop_command`). Each
 pane draws its own graph; the camera is kept per graph, the focused pane's
 graph is where the palette spawns nodes, and the selection is dropped when
@@ -372,9 +491,9 @@ yellow, a `Bool` pin blue, a constant's header the green tinted into the
 chrome. The chrome (titlebar, status line) uses the extended
 palette's roles; the graph goes through `iced_nodegraph`'s catalog, whose
 defaults already derive from the extended palette; the terminal renders the
-theme's palette with any entry an OSC 4/10/11 changed laid over it (the
-runner's default palette is a constant both ends pin, so "unchanged" means
-the same thing on both). The widget crates implement their catalogs for
+theme's palette with any entry an OSC 4/10/11/12 changed laid over it, and
+the same colours go to the session as the viewer's `TerminalInfo`, which a
+program's colour queries are answered from. The widget crates implement their catalogs for
 `iced::Theme`; `zeughaus-theme` implements every catalog for its type by
 delegating to the inner iced theme. The command palette is the editor's
 own view over `iced_palette`'s filtering, drawn with the editor's theme.
@@ -389,15 +508,15 @@ and the tab bar's placement are per window and persist in
 ComicShannsMono Nerd Font Propo, Nerd Fonts v3.5.1, the default font of the
 application and of the headless host, so a capture shows the letters the
 user sees. It is also the icon set: codicons and the Material circles are
-glyphs of that face at their own width. Terminals keep the Mono variant of
-`iced_terminal`, whose cell grid needs one advance for every glyph.
+glyphs of that face at their own width. Terminals draw the Mono variant
+(`zeughaus/src/fonts.rs`), whose cell grid needs one advance for every glyph.
 
 **Back and Forward** (`zeughaus/src/history.rs`, `app/history.rs`). After
 every message the editor compares what the window shows with the current
 place of an undo tree and records a change as a visit: back to the parent
 is a Back step, to a child a Forward step, anything else a new child, so a
 place reached after a Back branches off and the old way forward stays. A
-place is a runner's tab or a CI view (by CI, repository, channel, pipeline
+place is a host's tab or a CI view (by CI, repository, channel, pipeline
 and job, since the views' ids are per process) with the ticket popout over
 it; a place left within 750 ms of an automatic visit was passed through
 and is taken out. Back and Forward skip places that are gone, the tree
@@ -417,11 +536,11 @@ walk it; the History button draws it as a git-style graph.
 | `capture` | `screen` | xdg-desktop-portal ScreenCast/Screenshot on Wayland (async, retried while the portal warms up), `scrap` otherwise |
 | `db` | `database` (container), `table`, `insert`, `query`, `sql` | SQLite; section 8 |
 | `record` | `writer`, `player` | a recording is a directory of `<seq>.png` plus `index.jsonl`; the player is a clocked source |
-| `job` | `run` | a process in a terminal the runner owns, a timestamped WAL per run on disk; section 13. Registered detached in the editor: same catalog, never executes |
+| `job` | `run` | a process in a terminal of the worker's user, an exit record and artifacts per run on disk; section 13. Registered detached in the editor: same catalog, never executes |
 
 Registration is one list in each process (`Runner::new`, `App::new`), the
 same plugins in the same order, native-only ones gated in the editor. A node
-type the runner cannot instantiate is a node that never runs; a type the
+type the worker cannot instantiate is a node that never runs; a type the
 editor cannot instantiate cannot be placed. `catalog_entry(type_id, name,
 category, &instance)` builds a definition from an instance so the two cannot
 drift.
@@ -437,198 +556,208 @@ connect.
 
 The wire carries nothing, and the runtime keeps it out of execution
 (`Graph::is_dataflow`), which is what makes two tables referencing each other
-a legal schema and not a cycle. The relations reach the runner as the derived
+a legal schema and not a cycle. The relations reach the worker as the derived
 `relations` parameter, exactly as `db_path` is derived from the enclosing
 `db.database`. Renaming a table renames it in the file once (`renamed_from`);
 removing a field drops the column.
 
-## 9. Terminals: a runner-owned multiplexer
+## 9. Terminals: kraxn sessions in shims
 
-The runner is also a terminal multiplexer, in the shape of WezTerm's mux and
-without its code: `portable-pty` spawns the child, a pinned `wezterm-term`
-parses its output into a canonical screen with stable row indices and change
-sequence numbers (`zeughaus-terminal`), and `zeughausd/src/mux` serves
-that screen to every editor over one `/mux` path. PTY bytes never leave the
-runner; what travels is `zeughaus-mux`'s wire model: rows as spans with
-wire-stable styles, deltas of the rows that changed since the sequence number
-the client holds, and whole workspace snapshots for the tab and split
-topology. The codec is a fixed frame header (length, protocol version, stable
-numeric kind, flags, request id) over `postcard` bodies, every length bounded
-before allocation; golden tests pin the header and the kind numbers.
+A terminal is a process of its own, the shim, and its output is recorded
+with kraxn. The daemon starts shims and keeps the workspace that shows
+them, the shims serve the terminals, and editors draw them with
+`iced_kraxn`.
 
-**Four exchange kinds** ride one pooled QUIC connection, told apart by their
-first frame. A *control* exchange per client carries the attach (hello,
-topology, one head per terminal, so the first paint is one round trip), the
-structural commands with correlated, deduplicated replies, and every later
-snapshot. A *terminal* exchange per attached terminal is full duplex: input
-up, deltas down. *Row fetches* and *resource fetches* (an image's pixels)
-are short exchanges of their own so a scrollback page or an image cannot
-block a keystroke. A delta is computed per subscriber
-from the last sequence number that subscriber received and carries every
-retained row written since, so a slow client gets fewer, larger deltas and
-never a queue; output is coalesced at a 12 ms cadence. The client
-(`zeughaus-mux/src/view.rs`) applies heads by replacement, deltas only at
-their exact base, pages into holes, and keeps its row store bounded around
-the viewport.
+**The shim** (`zeughausd shim --terminal <n> --connect <socket>`,
+`zeughausd/src/shim/`) runs as the terminal's user. It asks the daemon what
+to run (`/daemon/shim-spec`: the spawn request, the log's id and the user's
+runner name, answered once and only to that user's uid; the daemon keeps a
+request, which holds an environment and the values the log masks, in memory
+until then), fixes the child's locale, merges the secret documents the
+request names (section 14, **Secrets**), and starts the program on a PTY
+(`portable-pty`) with `TERM=xterm-256color`, `COLORTERM=truecolor`,
+`ZEUGHAUS_TERMINAL=<n>`, `ZEUGHAUS_HOST=<alias>` and, once the user's worker
+enlisted, `ZEUGHAUS_RUNNER`. The PTY keeps a size of 0 pixels: the viewers'
+cells differ. The output goes through the masker (section 14) into a kraxn
+`Recorder` on a `MemStore`: the log is in the shim's memory and nowhere else
+on the host. It keeps the raw output of the last 1,000 rows or 16 MiB beyond
+its keyframes, releases the history past 100,000 rows (past 1,000,000 while
+a CI archives the log, and what the CI acknowledged), and carries the
+annotations `zeughaus.label`, `zeughaus.kind`, `command`, `cwd`, `host` and
+`user`. The recording is published as kraxn session `<n>` on a
+`kraxn_weida::Server` without a listener: its viewers, replicas and the
+daemon's catalog reach it through 4 exchanges the shim keeps parked at the
+daemon (`Backend::Session(n)`). `/kraxn/view`, `/kraxn/catalog` and
+`/kraxn/replicate` go to the server with the access the router decided,
+`/shim/close` ends the child, any other path is refused. A shim never exits
+because the daemon went away: weida dials the socket again and the parks
+come back.
 
-**History is the runner's.** A shell keeps 20 000 rows of scrollback in the
-runner's `wezterm-term` model; an editor holds at most 1 000 rows per
-terminal around its viewport (`ROW_CAPACITY`), gets 128 rows above the
-screen with a head, and fetches the rest when it scrolls there. Stable row
-numbers belong to one screen: the primary and the alternate screen count
-theirs independently, so every switch between them starts a new epoch, and
-the runner answers it with a fresh head instead of a delta. Fetches and
-pages name their epoch; a stale one is refused.
+**The end of the child.** When the child exits (its output drained for up
+to 1 s more), the masker's held bytes go out, the exit becomes the log's
+`exit` annotation (`code=<n|none>`, `killed=<bool>`) and the log ends:
+`Recorder::finish` freezes the primary screen's lines down to the last one
+written into the history. A shim without an archive then serves the
+finished log until it is closed; one a CI archives exits once the CI
+acknowledged the end of the log, 30 s after a close, or a day after the end.
+`/shim/close` hangs up the child's process group (`SIGHUP`, `SIGKILL` 5 s
+later; Windows ends the child).
 
-**Images.** Sixel and iTerm2 images are drawn; kitty graphics stay off,
-because its placements, deletes and unicode placeholders are not what a row
-carries. The controlling pane reports its cell in device pixels with every
-resize (`TerminalCommand::Resize { size, cell }`), the runner gives
-`wezterm-term` the grid's size in pixels from it, so images land on cells
-and a child's `CSI 14 t`/`CSI 16 t` is answered; the PTY itself keeps a
-size of 0 pixels. A row carries `ImageSpan`s: which image (its content
-hash), which part of it in image pixels, over which cells, inset within
-them. The runner remembers the 64 images rows were last built with; a
-client fetches each image's RGBA pixels once (`ResourceFetch`/`Resource`,
-at most 8192 px a side and 16 MiB), holds 32 per terminal, and
-`iced_terminal` draws them as textures through its glyph pipeline, above
-the cell backgrounds and below the selection and the text. Text written
-over an image replaces it cell by cell, as in any terminal.
+**The daemon's terminals** (`daemon/sessions.rs`). Per user, the daemon
+keeps the terminals it started or found in the workspace file, with ids from
+a counter the file keeps. `/daemon/spawn` (a `SpawnRequest`: kind, label,
+program, args, cwd, env, size and `SizePolicy` `Follow` or `Fixed`,
+`Placement` `Detached`, `Triggered` or `Project(<origin>)`, the values the
+log masks, the CI that archives it, the `SecretDocs` to merge) takes a new
+id and a random 16-byte log id, places the terminal in the workspace and
+starts its shim. Once a shim parks, the daemon opens `/kraxn/catalog`
+through it and follows what it says: the title, the status of an omp agent
+in it (section 13, **Agent status**) and how its child ended, which answers
+`/daemon/wait`. A terminal is forgotten once its shim is gone, or when its
+shim has not parked within 30 s of the terminal's start or of the daemon's.
+A reaper runs every 250 ms: it closes a shell or an agent session whose
+child exited as `close_on_exit` in the user's `zeughaus.toml` says
+(`always`, the default, `success` or `never`, read at every exit;
+`daemon/close.rs`), never the terminal of a run (a graph job, a triggered
+run, a CI job, maintenance), which keeps its finished log until it is
+closed, nor one a CI archives. `/activity` (any access of the user) is one
+long exchange per reader: the whole list, the live terminals and then the
+256 newest closed ones, then one entry per change; a reader 256 changes
+behind gets the whole list again. The daemon keeps no log: what a closed
+terminal showed is gone, unless a CI archived it.
 
-**Keys and alerts.** A key travels as semantics (key, modifiers, press or
-release) and is encoded in the runner, where the modes are known:
-`wezterm-term` encodes the legacy xterm forms itself (Shift+Enter becomes a
-line feed, which xterm cannot tell from Enter otherwise), and kitty's
-keyboard protocol, which a child negotiates in-band, is encoded with
-wezterm's own encoder in `zeughaus-terminal/src/convert.rs`. On the
-alternate screen the wheel goes to the runner too and becomes cursor keys
-for a child that does not read the mouse. OSC 9 and OSC 777 notifications
-are ordered events like the bell; the editor shows them on the desktop
-unless the window has the focus and its focused pane is that terminal. An
-OSC 8 link is opened by the platform's handler on an explicit Ctrl+click,
-for `http`, `https` and `file` only.
+**The local API** (`zeughaus-link/src/daemon.rs`) is what a user's worker
+and shims ask the daemon, on `Service::Daemon` and only from the user's own
+uid: `/daemon/spawn`, `/daemon/wait`, `/daemon/close`, `/daemon/runner`
+(the runner name the CI gave the worker), `/daemon/shim-spec`,
+`/daemon/graphs` (which graphs the worker's document holds) and
+`/daemon/watch`, which a worker holds open. Each is one routed exchange: a
+request frame, then a `Result` frame, at most 1 MiB each.
 
-**Tab titles.** The terminal engine reports changed OSC titles to the
-runner's mux service independently of screen subscribers. If the title
-names a tab or a detached terminal, the runner advances the workspace
-revision and publishes a snapshot on the control exchange. No terminal
-stream is needed to keep an inactive tab's title current. A user-supplied
-tab name takes precedence; otherwise the first non-empty surface names the
-tab. Repeated identical OSC titles do not publish another revision.
+**The workspace** (`daemon/workspace/`, wire in `zeughaus-workspace`). The
+daemon owns each user's tab order, groups, splits, ratios, pane and terminal
+ids; each editor owns its presentation state. An editor attaches on
+`/workspace` of `Service::Daemon`: `ControlAttach`, answered with
+`ControlAttached` (the hello, whose `principal` names the user, and the
+whole topology in one message, so the first paint is one round trip); then
+`Command`s go up and `CommandReply`s and a fresh `WorkspaceSnapshot` per
+revision come down. A command resent after a redial is answered from the
+replies remembered for its client, not applied twice; a client with view
+access gets every snapshot and every command it sends is refused. Frames
+are a fixed header (magic, major 6, minor, numeric kind, flags, length,
+request id) over a `postcard` body bounded by its kind before anything is
+allocated; golden tests pin the header and the kinds. No command carries an
+argv: a terminal is created from a daemon-side profile (the user's login
+shell: the passwd shell with `-l`, else `/bin/sh -l`; `%ComSpec%` on
+Windows), or one the daemon started for the worker is shown
+(`AttachTerminal`). The workspace is written to
+`<daemon state>/users/<user>/workspace.json` (version 3; a file of another
+version is not read, and the user starts with a fresh workspace) after
+every change of the structure or the set of terminals and at a stop: the
+structure, the id counters and per terminal what its activity reports, never
+what it runs. A starting daemon reads it and waits 30 s for the shims of the
+terminals it names; those that do not park go like dead panes. Every graph
+of the worker's document that no pane shows gets a tab once.
 
-**Ownership.** The runner owns tab order, splits, ratios, pane and terminal
-ids; each editor owns its presentation state. Any client may view a terminal;
-exactly one holds its **lease** and may type, resize and move the mouse in
-it. The first client that types acquires an unowned terminal, another takes
-it with `TakeControl` (`Ctrl+Shift+T`), and a lease survives a network blink
-for ten seconds so a redial does not turn a shell read-only. Closing a pane
-kills its child; closing an editor window does not.
+**Tab titles.** The daemon learns a terminal's title from its shim's
+catalog, whether or not anyone views it. A new title that a snapshot shows
+(a tab without a name of its own whose first surface is that terminal, or
+the detached list) is a new workspace revision; the same title again is
+none. A user-supplied tab name takes precedence.
 
-**Shims and restart.** On unix every terminal's PTY and child live in a shim
-process, the runner binary started as `zeughausd shim
-<state-dir>/terminals/<id>` (`zeughaus-terminal/src/shim`). It detaches into
-a session of its own, starts the profile from `spec.json`, writes the
-terminal's WAL, keeps the last 4 MiB of output, and serves one session at a time on `sock`
-with length-prefixed postcard frames (`Hello`/`Welcome`, `Input`, `Resize`,
-`Redraw`, `Close`; `Output`, `Exited`). A new session gets the replay first,
-parsed with the terminal's answerbacks muted, then live output, with no gap
-between them. Dropping a session leaves the shim running; only `Close` (a
-closed pane, `CloseTerminal`) ends it.
+**Restart.** `SIGUSR1` (and the updater once it installed a build) makes the
+daemon save every user's workspace and `exec` its binary with the same
+arguments; the shims and workers outlive it, park at the new process through
+weida's redial (`Relink` on a local socket), and the tabs and splits come
+back with the same ids, so an editor keeps its active tab and focus. A
+worker whose park names another build is asked through `/worker/restart` to
+save its graphs and `exec` itself, at most once a minute. SIGINT/SIGTERM
+stop the daemon and leave shims and workers for the next one. On Windows the
+daemon restarts by exiting, and its boot task's wrapper starts it again.
 
-**The WAL.** Every terminal's byte stream is written to a WAL with a time
-per chunk (`zeughaus-terminal/src/wal.rs`): the magic `ZGHWAL1\n`, then
-records of `u64 LE` microseconds since the epoch, `u32 LE` length and the
-bytes one PTY read returned, stamped by the shim before anything else
-touches them. A reader stops at the last complete record, so a torn tail is
-not an error: `tail_records` returns the whole records that hold the last
-bytes by walking the headers, and `first_at` the time of the first one. The
-times sit on the byte stream, not on lines; a line's time is derived from
-the chunk that holds its first byte, so a step that prints its name and
-finishes later is one line at the moment it began (`timed_lines` in
-`zeughaus-ci/src/excerpt.rs`). A shell's WAL is `wal` in its shim
-directory, rotates at 64 MiB into `wal.1` and goes with the terminal; a
-job run's is `<run_dir>/wal` and stays with the run. The mux writes
-`<state-dir>/workspace.json` (tabs, groups, splits, id counters, per
-terminal its label, grid and job run) after every structural change; a
-version 1 file is migrated, its graph panes dropped. A starting runner
-reattaches every saved terminal, rebuilds the workspace around the ones that
-came back (dead panes removed), gives every graph it owns and no pane shows
-a tab, closes shims nothing refers to, and continues the id counters.
-`SIGUSR1` saves and `exec`s the
-runner's binary again with the same arguments; the incarnation is new, the
-terminal and tab ids are the old ones, so an editor keeps its active tab and
-focus. SIGINT/SIGTERM still drain and exit, leaving shells in their shims
-for the next runner. Windows keeps terminals in the runner process.
+**Lease and size.** Any number of viewers join a terminal; one holds its
+lease, and only its input reaches the program. kraxn's session hub decides
+(`kraxn-weida`): the first participant that joins with control access holds
+the lease, `TakeControl` takes it from the holder, `ReleaseControl` gives it
+up, and when the holder leaves the lease goes to the participant that joined
+first with control access. An editor joins the terminals its tabs show with
+control access, the Overview's docked terminals and a CI transcript with view
+access. A terminal's size follows its `SizePolicy`: a pane's (`Follow`) the
+participant active last, a run's (`Fixed`) the 500x24 it started with.
+Closing a pane kills its child; closing an editor window does not.
 
-**Locale.** Shells and jobs inherit the runner's environment, and the runner
-fixes its locale before any thread exists
-(`zeughaus-terminal/src/locale.rs`): the locale variables of its own
-environment when it has any, else the first readable `locale.conf`
-(`$XDG_CONFIG_HOME`, `~/.config`, `/etc/locale.conf`, `/etc/default/locale`)
-or on macOS the `AppleLocale` default mapped onto `locale -a` (language to
-`LANG`, region to `LC_NUMERIC`/`LC_TIME`/`LC_MONETARY`). A value `locale -a`
-does not list is dropped, a non-UTF-8 `LC_ALL` becomes `LANG`, and a
-non-UTF-8 character type gets a UTF-8 `LC_CTYPE`. The editor's locale plays
-no part; shims already running keep theirs.
+**Keys and alerts.** The widget reports what the user does as actions; the
+editor sends input as kraxn `Input` (a key with its modifiers, press, repeat
+or release, the mouse, a paste, focus), and the shim's recorder encodes it
+with the modes the program set (the kitty keyboard protocol, xterm's
+encodings, the mouse modes, bracketed paste). A viewer without the lease
+selects, copies and scrolls locally. A program's notification (OSC 9, 777 or
+99) becomes a notice unless the user looks at that terminal or it runs an
+omp agent. A clipboard write (OSC 52) reaches the system clipboard only from
+the terminal the user looks at; a program that reads the clipboard gets an
+empty one. An OSC 8 link is opened by the platform's handler on an explicit
+Ctrl+click, for `http`, `https` and `file` only. The editor finds
+`zeughaus_show` in a terminal's live output itself (`term::uservar`).
 
-**Security.** The runner's identity (`runner.pem`) and one client identity
-(`client.pem`) live under the state directory (`ZEUGHAUS_STATE_DIR`, else
-`$XDG_STATE_HOME/zeughaus`, else `~/.local/state/zeughaus`), owner-only,
-written atomically; a PEM that exists but does not parse is an error, never
-overwritten. The listener requires a trusted client certificate on every path
-(`client.pem` plus any `clients/*.pem`), and a bind on anything but loopback
-without client trust refuses to start. Every `/mux` exchange is authorized by
-the peer identity weida proved; a terminal id is a name, never a credential.
-A client creates terminals only from runner-side profiles (the login shell)
-or attaches ones the runner created for a job; no mux command carries an
-argv. OSC 52 and downloads are not wired; a hyperlink is reported, never
-opened, by a click.
+**Images.** kraxn decodes sixel, iTerm2 and kitty images (kitty's file and
+shared-memory transfers are refused), keeps each once as lossless WebP and
+sends its own image records; the editor joins with `Target::NATIVE`, and
+`iced_kraxn` draws the images as textures under the highlights and the text.
 
-**Rendering** (`iced_terminal`) is one custom wgpu primitive per pane: rows
-are shaped once per content and instanced once per palette, a changed row
-replaces only its arena ranges, a cursor move touches no row, an idle
-terminal schedules no redraw. The font is bundled so the cell grid is the
-same on every host at one scale. A cell is drawn in whole device pixels, so
-the editor hands each pane its window's scale factor (asked for when the
-window opens, updated on `Rescaled`) and the pane counts its columns with
-the cell rounded at that scale; a pane keeps its grid a logical pixel off
-its side edges. Keys: `Ctrl+Shift+C`/`V` copy and paste,
-`Ctrl+Shift+Escape` gives the keyboard back to the app; on macOS `Cmd+C`/
-`V`/`T`/`Escape` do the same, Command never reaches the child, the left
-Option is Meta and the right Option composes like AltGr. `Ctrl+Space`
-(and `Cmd+Shift+P` on macOS) never reaches the shell: the command palette
-acts on the whole window (tabs, panes, terminals, the graph), is drawn over
+**Locale.** A shim fixes its child's locale (`shim/locale.rs`): the locale
+variables of its own environment when it has any, else the first readable
+`locale.conf` (`$XDG_CONFIG_HOME`, `~/.config`, `/etc/locale.conf`,
+`/etc/default/locale`) or on macOS the `AppleLocale` default mapped onto
+`locale -a` (language to `LANG`, region to `LC_NUMERIC`/`LC_TIME`/
+`LC_MONETARY`). A value `locale -a` does not list is dropped, a non-UTF-8
+`LC_ALL` becomes `LANG`, and a non-UTF-8 character type gets a UTF-8
+`LC_CTYPE`. The editor's locale plays no part.
+
+**Rendering** (`iced_kraxn`) is one custom wgpu primitive per pane: a row is
+shaped once per content and instanced once per palette, a frame that changed
+one row uploads from that row on, a cursor move or a selection touches no
+row, and an idle terminal schedules nothing but the focused pane's cursor
+blink. The face is the editor's bundled Mono face, so the cell grid is the
+same on every host at one scale; the editor hands each pane its window's
+scale factor (asked for when the window opens, updated on `Rescaled`), and a
+pane asks for a resize only once its grid has held still for 60 ms. Keys:
+`Ctrl+Shift+C`/`V` copy and paste, `Ctrl+Shift+T` takes the lease,
+`Ctrl+Shift+Escape` gives it up; on macOS `Cmd+C`/`V`/`T`/`Escape` do the
+same, Command never reaches the child, the left Option is Meta and the right
+Option composes like AltGr. `Ctrl+PageDown`/`Ctrl+PageUp` and `Ctrl+Space`
+(and `Cmd+Shift+P` on macOS) never reach the shell: the command palette acts
+on the whole window (tabs, panes, terminals, the graph), is drawn over
 whichever tab is in front, and holds the keyboard while it is open.
 
 ## 10. The sample feed
 
 Frames never travel on `/graph`. A viewer holds one standing exchange per
 (node, pin) on `/samples`: it sends a `FeedRequest` once, naming the size it
-draws, and the runner scales the newest frame to a ladder tier (240, 360,
+draws, and the worker scales the newest frame to a ladder tier (240, 360,
 480, 720, 1080 lines; box-averaged, at most 4x4 samples per output pixel) and
 writes `FrameHeader`-prefixed frames until the viewer stops reading. Two
 viewers of similar size share one scaled result. Backpressure is QUIC's: a
 slow viewer gets fewer frames -- always the current one, never a backlog.
-The runner keeps an authoritative frame registry per pin and an LRU of scaled
+The worker keeps an authoritative frame registry per pin and an LRU of scaled
 results keyed by (pin, tier, sequence).
 
 ## 11. Configuration
 
 | what | where |
 |---|---|
-| runners to dial | the local runner's `<state-dir>/endpoint` (written by the runner at start) plus `remotes = ["weida://..."]` in `<state-dir>/zeughaus.toml`; both are re-read when they change. A graph lives on the runner it was created on and in its `<state-dir>/graphs/<id>.zgh` |
-| feed/listener bind | `zeughausd --feed-addr <host:port>`; default loopback with an OS-chosen port, so two runners on one host do not collide |
-| credentials | `--state-dir <path>` on the runner, else `ZEUGHAUS_STATE_DIR`, else XDG state; a remote editor needs `client.pem` copied into its own state directory |
+| hosts to reach | this machine's daemon by its `local.json` (`/var/lib/zeughausd/local.json`, else `<state-dir>/zeughausd/local.json`), direct daemon URLs in `remotes = ["weida://..."]` and CIs in `ci = [..]` of `<state-dir>/zeughaus.toml`, and the hosts the CIs list; the editor re-reads the files when they change. A graph lives on the worker it was created on and in that user's `<state-dir>/graphs/<id>.zgh` |
+| a host's daemon | `zeughausd serve [--state-dir D] [--config F]`; its state directory is `/var/lib/zeughausd` as root, else `<state-dir>/zeughausd`, and holds `zeughausd.toml` (section 1), `host.pem`, `local.json`, `zeughausd.lock`, a user daemon's `sock`, and per user `users/<user>/workspace.json` |
+| credentials | `<state-dir>` is `ZEUGHAUS_STATE_DIR`, else `$XDG_STATE_HOME/zeughaus`, else `~/.local/state/zeughaus` (`%LOCALAPPDATA%\zeughaus\state` on Windows; a root daemon takes a user's from the user's home). `client.pem` there is what the user's editor, `zeughaus-cli` and MCP server present: a host lets it in through `[[allow]]`, a CI through its certificate under the CI's `clients/` |
 | editor preferences | `<state-dir>/editor.toml` (`theme`, `tabs`), written by the editor when they change; `<state-dir>/themes/*.toml` are WezTerm colour schemes offered as themes by file name |
 | capture backend | the portal is used when `WAYLAND_DISPLAY` is set |
-| paths inside nodes | `db.database` `path` and `record.writer` `dir` are settings, resolved against the runner's working directory |
+| paths inside nodes | `db.database` `path` and `record.writer` `dir` are settings, resolved against the worker's working directory |
 | LLM endpoint | the `base_url` setting on each conversation node (default `http://localhost:1234/v1`) |
-| runs | `<state-dir>/runs/<run-id>/` holds `wal` (a run from before the WAL: `log`), `exit` and `artifacts/` of every job run this runner executed; `--keep-runs <n>` (default 50) is how many successful runs stay, pruned when a run starts; failed runs and runs without an exit record are never pruned |
-| terminals | `<state-dir>/terminals/<id>/` (`spec.json`, `sock`, `shim.log`, a shell's `wal` and `wal.1`) per live terminal, `<state-dir>/workspace.json` for the tabs a restarted runner restores |
-| editor restart | `SIGUSR1` writes `<state-dir>/restore-<pid>.json` (window size and maximized state, active tab, focused pane and collapsed sections and groups by runner, cameras, node sizes, selection, an open palette with its input, a rename in progress, terminal scroll-back, nested views open in a section without a runner, the scratch document without a runner) and `exec`s the editor, which reads and deletes it through `ZEUGHAUS_RESTORE`. The window's position is not restored: a Wayland client can neither read nor set it |
-| deployment | A host is bootstrapped once by `deploy/bootstrap.sh <profile>` (or a `deploy/setup-*.sh` that ends in it) and then updates itself (section 14, **Releases and the updater**). The `desktop` profile (`zeughausd install desktop`) puts the binaries in `~/.cargo/bin`, the systemd user unit `zeughausd` (`KillMode=process`: the shims outlive the runner process; `reload` is `SIGUSR1`), and `~/.local/share/applications/net.doodleshnookie.Zeughaus.desktop` with its icon, which is how a Wayland compositor shows the editor's icon. Where `systemd-run --user --scope true` succeeds at start, the runner starts every shim in a transient scope of its own, so systemd-oomd, which kills whole cgroups, takes one terminal instead of the unit with every shell |
-| self-update | `<state-dir>/update.toml` (`channel`, optional `url`) turns the updater of the runner and of the CI on (section 14, **Releases and the updater**); every host has one, on `dev`. It works in `<state-dir>/updates/<build>/` and keeps its trial state in `<state-dir>/updates/state.json`; `<state-dir>/install.toml` (`profile`, `bin_dir`, optional `feed_addr`) says which files of the release's `share/` it rewrites for a new build. Without `update.toml` nothing is checked or fetched |
-| maintenance | `<state-dir>/maintain.toml` (`[[task]]`: `name`, `command` argv, `every_minutes`, `timeout_minutes`, default 30) lists tasks the runner runs itself (section 13, **Maintenance**); `<state-dir>/maintain/<name>.json` records each one's last start. Without the file nothing runs |
+| runs | `<state-dir>/runs/<run-id>/` holds `activity.json` (the run's terminal, start, `cwd` and artifact globs), `exit` and `artifacts/` of every job run the worker executed; `zeughausd worker --keep-runs <n>` (default 50) is how many successful runs stay, pruned when a run starts; failed runs and runs without an exit record are never pruned |
+| terminals | in memory: a terminal's log lives in its shim until the shim ends; `<daemon state>/users/<user>/workspace.json` names the terminals a restarted daemon waits for |
+| editor restart | `SIGUSR1` writes `<state-dir>/restore-<pid>.json` (window size and maximized state, active tab, focused pane and collapsed sections and groups by host, cameras, node sizes, selection, an open palette with its input, a rename in progress, terminal scroll-back, nested views open in a section without a host, the scratch document without a host) and `exec`s the editor, which reads and deletes it through `ZEUGHAUS_RESTORE`. The window's position is not restored: a Wayland client can neither read nor set it |
+| deployment | A host is bootstrapped once by `deploy/bootstrap.sh <profile>` (or a `deploy/setup-*.sh` that ends in it) and then updates itself (section 14, **Releases and the updater**). The `system` profile (`zeughausd install system`, as root) puts the binaries in `/usr/local/bin`, the unit `/etc/systemd/system/zeughausd.service` (`reload` is `SIGUSR1`; `KillMode=process`; `RuntimeDirectory=zeughausd`, kept across restarts, holds the socket) and linger for every mapped user, whose worker and shims run in that user's systemd manager. The `desktop` profile puts them in `~/.cargo/bin` and the systemd user unit `zeughausd` (`KillMode=process`: the worker and the shims outlive the daemon's process). Both write `net.doodleshnookie.Zeughaus.desktop` with its icon (under `~/.local/share` or `/usr/local/share`), which is how a Wayland compositor shows the editor's icon |
+| self-update | `update.toml` (`channel`, optional `url`) in the daemon's or the CI's state directory turns its updater on (section 14, **Releases and the updater**); every host has one, on `dev`. It works in `<state-dir>/updates/<build>/` and keeps its trial state in `<state-dir>/updates/state.json`; `install.toml` (`profile`, `bin_dir`) says which files of the release's `share/` it rewrites for a new build. Without `update.toml` nothing is checked or fetched |
+| maintenance | `<state-dir>/maintain.toml` (`[[task]]`: `name`, `command` argv, `every_minutes`, `timeout_minutes`, default 30) lists tasks the worker runs itself (section 13, **Maintenance**); `<state-dir>/maintain/<name>.json` records each one's last start. Without the file nothing runs |
 
 ## 12. Testing strategy
 
@@ -636,8 +765,9 @@ results keyed by (pin, tier, sequence).
   occupancy, change tracking, cycle handling, async holdback, pin sync).
   Integration tests in `zeughaus-runtime/tests` build small graphs from the
   transform plugin and run them.
-- Wire formats (`zeughaus-link`, `zeughaus-mux`): round trips, refusal of
-  malformed and oversized input, golden bytes for the mux header and kinds.
+- Wire formats (`zeughaus-link`, `zeughaus-workspace`): round trips, refusal
+  of malformed and oversized input, golden bytes for the workspace header
+  and kinds.
 - Editor: pure functions (layout, wire refusal, relation rules, field
   editing, pending edits, first-dial schedule) are unit-tested; the widget
   tree is verified against the running application. With the `remote`
@@ -649,193 +779,207 @@ results keyed by (pin, tier, sequence).
   paced over an optional duration, so a one-command `drag` behaves like a
   hand; `record`/`record-stop` pipe frames at 30 fps through `ffmpeg` into
   an MP4 with the pointer painted in, for showing a change in a PR.
-- Shims: `zeughausd/tests/shim.rs` starts real shims through the
-  runner binary: a shell survives its session and is reattached with its
-  screen, and the replay is bounded to the newest 4 MiB.
-- Terminal: engine tests (`zeughaus-terminal`) for styles, Unicode, alternate
-  screen, resize, deltas, eviction, exit; the pipeline's CPU side
-  (`iced_terminal`) for shaping and instance caches.
+- The daemon: `zeughausd/tests/daemon.rs` runs the built binary as a user's
+  daemon: it starts its worker and a run's shim, the run's secrets are masked
+  in its log, its end is answered, a viewer reaches the shim and a client the
+  worker, and a terminal outlives the daemon's `SIGUSR1` restart. Unit tests
+  cover the authorization table, `zeughausd.toml`, the workspace's structure
+  and file, the close policy and the masker. kraxn and `iced_kraxn` are
+  tested in their own repository.
+- The router: `zeughaus-route`'s tests on weida's in-process transport (open,
+  park, forward, refusals, a stale park, `Busy`, a cancelled caller) and one
+  chain of three nodes over `weida+unix` sockets (`io::chain`).
+- The simulation (`sim/`, see `AGENTS.md`) runs the whole stack on podman
+  machines with NAT between them; no pipeline runs it.
 - The gate before a push: `cargo fmt --check`, `cargo clippy --workspace
   --all-targets -- -D warnings` and the unit tier (`cargo nextest run -p
   <crate>`) of the crates the change touches. The pipelines run the rest: a
   push the unit tier and the doctests on every platform, the nightly and
   a release tag both tiers (section 14).
 
-## 13. Jobs: processes the runner owns
+## 13. Jobs: processes a worker runs
 
 A `job.run` node (`zeughaus-job`) executes a process with a beginning and an
-end -- a CI step, an all-night agent session -- as a terminal the runner
-owns, which an editor can attach while the process runs. The terminal ends
-with the process, and what it said is in the run's WAL.
+end -- a CI step, an all-night agent session -- as a terminal of the
+worker's user, which an editor can attach while the process runs. The run
+ends with the process; what it said is the terminal's log.
 
 **The node.** Settings `command` (program and arguments on one line, split
 like a shell splits words -- quotes group, nothing expands, no shell runs),
-`env` (`KEY=VALUE` words, added to the runner's environment), `cwd` (empty:
-the runner's), `artifacts` (globs relative to `cwd`); a malformed setting is
-`InvalidParameter`, and a setting the node no longer has (`keep_on_failure`
-in an old graph) is ignored. Pins: `run`
+`env` (`KEY=VALUE` words, added to the terminal's environment), `cwd` (empty:
+the user's home, where the terminal starts), `artifacts` (globs relative to
+`cwd`); a malformed setting is `InvalidParameter`, and a setting the node no
+longer has (`keep_on_failure` in an old graph) is ignored. Pins: `run`
 (trigger) and `cwd: Str` (state; wired, it wins over the setting, which is
 how a checkout upstream hands its directory on) in; `ok: Bool`,
 `failed: Int` (the exit code, `-1` for a signal or a kill) and `dir: Str`
 (the run directory) out. `ok` and `failed` are separate pins so each can
 drive its own trigger wire. The node acts only on its own trigger or on a
 press (`fire`, which is how `/triggers` and the palette reach it), and
-refuses while a run is live ("job busy"), while the runner is held, and in
+refuses while a run is live ("job busy"), while the worker is held, and in
 a process that does not execute. The program sees `ZEUGHAUS_RUN_DIR` (its
 run directory, where it may write artifacts directly) and, when the trigger
 carried text -- a `trigger` payload, or a string on `run` --
-`ZEUGHAUS_PAYLOAD`. The mux stays argv-free: no `TopologyCommand` carries
-a command, the graph does. The plugin defines `ProcessHost` (`held`,
-`new_run_dir`, `spawn`); the runner implements it in
-`zeughausd/src/jobs.rs` over its `MuxService`, the editor registers
+`ZEUGHAUS_PAYLOAD`. The workspace stays argv-free: no `TopologyCommand`
+carries a command, the graph does. The plugin defines `ProcessHost`
+(`held`, `new_run_dir`, `spawn`); the worker implements it in
+`zeughausd/src/jobs.rs` over its daemon's local API, the editor registers
 `JobPlugin::detached()`, which only contributes the catalog entry.
 
 **A run.** `JobHost::spawn` allocates `<state-dir>/runs/<id>/` (ids continue
-past whatever is on disk, so a restart never reuses one), creates an empty
-WAL `wal`, and
-starts the process through `MuxService::spawn_owned`: a terminal with no
-pane whose PTY bytes are appended to the WAL before they are parsed, by the
-shim that holds the PTY. The node defers the wait to the blocking pool; when
-the child exits, `exit` is written (`code`, `killed`, `started`, `finished`),
-declared artifacts are copied under `artifacts/`, and the outputs are
-delivered like any async result. A run is over when its program is, with the
-program's exit code, and its terminal closes whatever the outcome; the WAL
-holds what it showed. A restarted runner closes the terminals of recorded
-runs the same way.
-Readers go through `jobs::run_output`, which also reads the raw `log` of a
-run from before the WAL.
+past whatever is on disk, so a restart never reuses one), asks the daemon
+for a terminal (`/daemon/spawn`: 500x24 and fixed, since ConPTY hard-wraps
+every line at the width; detached, or in the `Triggered` group for a press
+from outside the editors) and writes `activity.json` into the run directory
+(its kind, label, terminal, start, `cwd` and artifact globs). The node
+defers the wait to the blocking pool (`/daemon/wait`); when the child exits,
+`exit` is written (`code`, `killed`, `started`, `finished`), declared
+artifacts are copied under `artifacts/`, and the outputs are delivered like
+any async result. A run is over when its program is, with the program's
+exit code; its terminal then holds the finished log until it is closed.
 The `flow.all` node is the fan-in: it fires once every wired input has
-fired since it last fired, so a job starts when both of its predecessors' `ok`
-pins have. The graph holds nothing about runs; `/runs` on the runner serves
-any run file (`wal`, `exit`, `artifacts/<rel>`) by range (`RunFileRequest` -> `RunFileReply`,
-`zeughaus-link/src/runs.rs`), so output and artifacts stay on the machine that
-produced them.
+fired since it last fired, so a job starts when both of its predecessors'
+`ok` pins have. The graph holds nothing about runs; `/runs` on the worker
+serves a run's files (`exit`, `artifacts/<rel>`) by range (`RunFileRequest`
+-> `RunFileReply`, `zeughaus-link/src/runs.rs`), so artifacts stay on the
+machine that produced them. A run's output is its terminal's log, not a file
+of the run.
 
-**Owned terminals in the mux.** Terminal lifetime is separate from pane
-lifetime for terminals the runner owns: the workspace snapshot lists them in
-`detached` while no pane shows them, `AttachTerminal { terminal, target }`
-gives one a pane (a new tab or a split), `ClosePane`/`CloseTab` on such a
-pane detaches instead of killing, and `CloseTerminal` kills and forgets.
-Profile-spawned terminals keep dying with their pane. The editor's palette
-offers "Terminal / Attach" and "Terminal / Close" per detached terminal.
+**Owned terminals in the workspace.** Terminal lifetime is separate from
+pane lifetime for terminals the daemon started for the worker: the workspace
+snapshot lists them in `detached` while no pane shows them,
+`AttachTerminal { terminal, target }` gives one a pane (a new tab or a
+split), `ClosePane` and `CloseTab` on such a pane detach it instead of
+killing it (except `CloseTab` of a tab in a locked group, which is the
+run's), and `CloseTerminal` kills and forgets. Profile-spawned terminals keep
+dying with their pane. The editor's palette offers "Terminal / Attach" and
+"Terminal / Close" per detached terminal.
 
 **Hold and drain.** `/hold` (`HoldRequest { held }` -> `HoldReply { held,
-live_runs }`) flips the host's flag; the palette offers "Runner / Hold" and
-"Runner / Release". SIGINT/SIGTERM hold the runner and let it exit once no
-run is live, logging what it is draining; a runner with no live runs exits
-at once.
+live_runs }`) flips the worker's flag; the palette offers "Runner / Hold"
+and "Runner / Release". SIGINT/SIGTERM hold the worker and let it exit once
+no run is live, logging what it is draining; a worker with no live runs
+exits at once. `SIGUSR1` saves the graphs and `exec`s the worker's binary.
 
-**Runs across a restart.** A run's terminal carries its run directory,
-start time, `cwd` and artifact globs in `workspace.json`. A restarted runner
-adopts every reattached run without an `exit` record (`JobHost::adopt_runs`):
-it waits for it like the node would have, then writes `exit` and copies the
-artifacts (`zeughaus_job::record_run_end`). The node that started it is gone
-with the old process, so its `ok`/`failed` pins do not fire for an adopted
-run; adopted runs count as live for a drain.
+**Runs across a restart.** A restarted worker adopts every run directory
+without an `exit` record whose `activity.json` names a terminal
+(`JobHost::adopt_runs`): it waits for that terminal through the daemon like
+the node would have, then writes `exit` and copies the artifacts
+(`zeughaus_job::record_run_end`). The node that started it is gone with the
+old process, so its `ok`/`failed` pins do not fire for an adopted run;
+adopted runs count as live for a drain.
 
-**One runner per state directory.** A serving runner holds an exclusive
-`flock` on `<state-dir>/runner.lock` (with its pid in it) and refuses to
-start when another holds it: both would reattach the same shims, a shim
-serves only the newest connection, and the second runner would take the
-first one's terminals and leave them unreachable when it exits. The file
-is close-on-exec, so a restart's `exec` releases it to the new image.
-Arguments the serving mode does not know, `--help` included, never reach
-it: the binary prints its usage instead.
+**One process per state directory.** A worker holds an exclusive `flock` on
+`<state-dir>/runner.lock` (with its pid in it; Unix) and refuses to start
+when another holds it: both would run the same graphs and adopt the same
+runs. A daemon holds `zeughausd.lock` of its state directory the same way:
+a second one would take the first one's shims. The files are close-on-exec,
+so a restart's `exec` releases them to the new image. Arguments a mode does
+not know, `--help` included, never start it: the binary prints its usage
+instead.
 
 **Triggers** carry an optional payload (`TriggerRequest { node_id, payload }`)
 that becomes the node's `fire` parameter; a bare press sends none. They come
-through weida only: no HTTP listener and no polling in the runner.
+through weida only: no HTTP listener and no polling in the worker.
 
-**The CLI** is the runner binary as a client (`zeughausd/src/cli.rs`):
-`zeughaus-cli trigger <endpoint> <node-id> [payload]` pushes on
-`/triggers` marked `external`: the run it starts gets a tab in the runner's
-locked `Triggered` group, which only the runner fills and from which no tab
-is dragged and which exists only while it holds a tab (the next run creates
-it again); a press from an editor leaves its run detached. The group shows
-runs that are still going: a run's terminal closes when its program ends.
-`zeughaus-cli hold <endpoint> on|off` asks `/hold` and
-prints the reply. `<endpoint>` is the pinned root URL a runner prints at
-start; the client identity comes from the state directory (`--state-dir`,
-`ZEUGHAUS_STATE_DIR`), so a script, a cron entry or a webhook relay is the
-same principal as an editor on that machine. No graph is involved.
-`zeughaus-cli mcp` is the subcommand that serves instead of asking once:
-see "The CI over MCP" in section 14.
+**The CLI** (`zeughaus-cli`). `zeughaus-cli trigger [--host H] [--user U]
+<node-id> [payload]` presses a node on `/triggers` of the user's worker,
+marked `external`: the run it starts gets a tab in the user's locked
+`Triggered` group, which only the daemon fills and from which no tab is
+dragged and which exists only while it holds a tab (the next run creates it
+again); a press from an editor leaves its run detached. `zeughaus-cli hold
+[--host H] [--user U] on|off` asks `/hold` and prints the reply. A host is
+reached as an editor reaches it (`zeughaus-cli/src/hosts.rs`, section 1):
+without `--host` this machine's, without `--user` the user the command runs
+as there, and on another host the one user its `allow` gives this machine's
+key. The client identity is the state directory's `client.pem`
+(`--state-dir`, `ZEUGHAUS_STATE_DIR`), so a script, a cron entry or a
+webhook relay is the same principal as an editor on that machine. No graph
+is involved. `zeughaus-cli hosts` prints every host with its route
+(`<alias> <fingerprint> local <socket>|direct <address>|ci <url>`, `-` for
+none), and `term` (`zeughaus-cli/src/term/`) drives a host's terminals from
+a script or a test: `list` prints `<n> <kind> <state> <label>` from
+`/activity`, `dump` joins as a viewer and prints the last history rows and
+the screen as text (`--ci <session>`: a log the CI archived), `send` takes
+the lease, pastes a text and presses Enter, `spawn` opens a shell tab on
+`/workspace` and prints its id. `zeughaus-cli mcp` is the subcommand that
+serves instead of asking once: see "The CI over MCP" in section 14.
 
 **Project groups.** A plan session, a master and a work shell get a tab in
-the runner's locked group of their repository's origin instead
-(`OwnedPlacement::Project`, `GroupSnapshot::project`), named after the
-origin's last segment and tinted by a hash of that name
-(`zeughaus_mux::project_color`), made by the first run that needs it and
-gone with its last tab; a project group never takes the last group slot,
-which stays for `Triggered`, so without a slot such a run lands there.
-Closing a tab of a locked group ends its run or session. A CI job's run is
-detached: it is watched through the CI's transcript. A work shell comes from
-the mux command `OpenProject { origin, branch }`: the runner starts
-`zeughaus-cli work <origin> --branch <branch>`, which clones
-`<work root>/<origin>` when it is missing (the work root is
+the user's locked group of their repository's origin instead
+(`Placement::Project`, `GroupSnapshot::project`), named after the origin's
+last segment and tinted by a hash of that name
+(`zeughaus_workspace::project_color`), made by the first terminal that needs
+it and gone with its last tab; a project group never takes the last group
+slot, which stays for `Triggered`, so without a slot such a terminal lands
+there. Closing a tab of a locked group ends its run or session. A CI job's
+run is detached: it is watched through the CI's transcript. A work shell
+comes from the workspace command `OpenProject { origin, branch }`: the
+daemon starts `zeughaus-cli work <origin> --branch <branch>` as the user,
+which clones `<work root>/<origin>` when it is missing (the work root is
 `$ZEUGHAUS_WORK`, else `~/work`) and becomes `$SHELL` there.
 
 **Projects.** `/projects` (`zeughaus_link::projects`, JSON) lists what the
-runner's user can open: the repositories each forge of `[projects]` in
+worker's user can open: the repositories each forge of `[projects]` in
 `<state-dir>/zeughaus.toml` lists with push access (`[[projects.forge]]`
 with `kind = "forgejo"` and its `url`, or `kind = "github"`, and `token`,
 the argv whose stdout is the token), a mirror of a repository on
 `primary` left out, plus every checkout under the work root
-(`zeughausd/src/projects.rs`). A listing is kept 300 s unless the
+(`zeughausd/src/projects.rs`, Unix). A listing is kept 300 s unless the
 request asks for a refresh; a forge that fails adds a line to `errors`.
 
-**Agent status.** Every terminal the runner starts sees its id as
-`ZEUGHAUS_TERMINAL`. The zeughaus omp plugin (`omp-plugin/src/agent-status.ts`)
-writes the main agent's state there as the user variable `zeughaus_agent`
-(`OSC 1337;SetUserVar`, base64 JSON `{"v":1,"state","role","repo","doc",
+**Agent status.** Every terminal sees its id as `ZEUGHAUS_TERMINAL`. The
+zeughaus omp plugin (`omp-plugin/src/agent-status.ts`) writes the main
+agent's state there as the user variable `zeughaus_agent` (`OSC
+1337;SetUserVar`, base64 JSON `{"v":1,"state","role","repo","doc",
 "detail","at","pid","host"}`), only from the TUI and only on a change. The
-terminal engine reports user variable changes (`Session::on_user_var`) and
-keeps their values, which a reattached session gets back from its WAL's
-replay; the runner parses the value (`zeughaus_link::AgentStatus`) and sends
-it with the terminal's activity entry (`ActivityEntry::agent`), on
-`/activity` too. Every 2 s it drops the status of an agent on its own host
-whose `pid` is gone, until that terminal reports a new one. The editor
-shows the status as the tab's role glyph in the state's colour, raises a
-pinned notice for an agent that waits for its user while nobody looks at
-its terminal (resolved once it works again, ends or is looked at), and
-lists agents on the CI page's Overview.
+shim's recorder keeps user variables with the screen, and the daemon reads
+`zeughaus_agent` from the shim's catalog (`SessionInfo::user_vars`), parses
+it (`zeughaus_link::AgentStatus`) and sends it with the terminal's activity
+entry (`ActivityEntry::agent`) on `/activity`. Every 2 s it drops the status
+of an agent on its own host whose `pid` is gone, until that terminal reports
+a new one. The editor shows the status as the tab's role glyph in the
+state's colour, raises a pinned notice for an agent that waits for its user
+while nobody looks at its terminal (resolved once it works again, ends or is
+looked at), and lists agents on the CI page's Overview.
 
-**Maintenance** (`zeughausd/src/maintain.rs`). One thread reads
-`<state-dir>/maintain.toml` every 60 s, after 30 s at start; a file that
-does not parse or hold (bad or duplicate name, empty `command`, a period
-outside 1 to 10080 minutes, a deadline outside 1 to 1440) is logged once as
-`[maintain] <path>: <error>` and no task runs. A task is due when
+**Maintenance** (`zeughausd/src/maintain.rs`). One thread of the worker
+reads `<state-dir>/maintain.toml` every 60 s, after 30 s at start; a file
+that does not parse or hold (bad or duplicate name, empty `command`, a
+period outside 1 to 10080 minutes, a deadline outside 1 to 1440) is logged
+once as `[maintain] <path>: <error>` and no task runs. A task is due when
 `maintain/<name>.json` is missing or `every_minutes` have passed since its
-`started`. It runs only when the runner is not held and has no live run: as
+`started`. It runs only when the worker is not held and has no live run: as
 a run of the job host (`<exe> timeout <secs> -- <command..>`, label
-`maintain <name>`, working directory the home directory, `external`, so a
-terminal in the `Triggered` group while it runs), one task at a time.
-While it runs the host counts as held: a CI `prepare` waits and a graph job
-is refused, so a toolchain update never swaps files under a build. A task
-that does not end with code 0 is logged as `[maintain] <name>: exited N |
-timed out | killed; log <run>/wal` and sent as `RuntimeEvent::Alert` on the
-`machine` topic, which every editor shows as a notice.
-`zeughaus-cli maintain` prints one line per task from the files alone,
-so it runs beside the serving runner: `<name>  every <m> min  <never | ok |
-exit N | timed out | killed | running>  <age> ago  <run dir>`.
+`maintain <name>`, working directory the home directory, a detached
+terminal), one task at a time. While it runs the host counts as held: a CI
+`prepare` waits and a graph job is refused, so a toolchain update never
+swaps files under a build. A task that does not end with code 0 is logged as
+`[maintain] <name>: exited N | timed out | killed | ended without an exit
+code` and sent as `RuntimeEvent::Alert` on the `machine` topic, which every
+editor following the worker shows as a notice. `zeughaus-cli maintain`
+prints one line per task from the files alone, so it runs beside the
+worker: `<name>  every <m> min  <never | ok | exit N | timed out | killed |
+no exit code | running>  <age> ago  <run dir>`.
 
 ## 14. CI: pipelines from a repository's `.zeughaus-ci/` folder
 
-`zeughaus-ci` (`zeughaus-ci/`) is a third process: a service that schedules
-pipelines onto the runners that enlist into it and keeps their records and
-transcripts. It executes nothing. A runner executes: with an
-`<state-dir>/enlist.toml` it dials the CI and runs what it is assigned as
-jobs of its own `JobHost` (`zeughausd/src/enlist/`). An editor lists CIs
-as `ci = ["<endpoint>"]` next to `remotes` in `zeughaus.toml`. In production:
+`zeughaus-ci` (`zeughaus-ci/`) is a service that schedules pipelines onto
+the runners that enlist into it, keeps their records and the logs of their
+runs, and routes editors to the hosts that park at it. It executes nothing.
+A runner is one user of a host: that user's worker, with an
+`<state-dir>/enlist.toml`, enlists through the host's daemon and runs what
+it is assigned as jobs of its own `JobHost` (`zeughausd/src/enlist/`). An
+editor lists CIs as `ci = ["<endpoint>"]` next to `remotes` in
+`zeughaus.toml`. In production:
 
-| host | process | Unix user | address | enlisted as |
+| host | process | user | address | runner |
 |---|---|---|---|---|
 | sadala (aarch64) | `zeughaus-ci serve` | `zeughaus-ci` | weida `10.8.0.1:7444`, HTTP `127.0.0.1:8686` | - |
-| sadala | runner | `zeughaus` | `10.8.0.1:7443` | `sadala` |
-| tuco-pc | runner | `hannes` | `10.8.0.10:7443` | `tuco-pc-hannes` |
-| tuco-pc | runner: containers, Windows VM | `zeughaus` | `10.8.0.10:7444` | `tuco-pc` (default runner) |
-| atik (macOS) | runner, launchd agent | `uebelacker` | `10.8.0.7:7443` | `atik` |
-| wohnzimmer (Windows 10) | runner, boot task | `zeughaus` | `10.8.0.12:7443` | `wohnzimmer` (`os = "windows"`) |
+| sadala | `zeughausd serve` | root; worker `zeughaus` | `10.8.0.1:7443` | `sadala` |
+| tuco-pc | `zeughausd serve` (`system`) | root; workers `zeughaus` (containers, Windows VM) and `hannes` | `listen` of its `zeughausd.toml` | `tuco-pc` (default runner), `tuco-pc-hannes` |
+| atik (macOS) | `zeughausd serve`, launchd agent | `uebelacker` | `listen` of its `zeughausd.toml` | `atik` |
+| wohnzimmer (Windows 10) | `zeughausd serve`, boot task | `zeughaus` | `listen` of its `zeughausd.toml` | `wohnzimmer` (`os = "windows"`) |
 
 **Jobs are scripts.** Every `.sh`/`.ps1` file in `.zeughaus-ci/` with a TOML header
 between `# /// ci` and `# ///` is a job named after its file. The header
@@ -866,9 +1010,10 @@ it names any, include the event's channel.
 
 **Where a job runs** is decided once, when its pipeline is set up
 (`scheduler.rs`, `place_job`), and kept in the job's record as `runner` and
-`place`. `ci.toml` names the runners: `default_runner` and one
-`[runners.<name>]` each with the `fingerprint` of the runner's own pinned
-URL, its `os` (`unix`, or `windows`), the `machines` it boots and the
+`place`. `ci.toml` names the hosts and the runners: `[hosts.<alias>]` with
+the `fingerprint` of the host's key, `default_runner`, and one
+`[runners.<name>]` each with its `host` and `user` (one runner per host and
+user), its `os` (`unix`, or `windows`), the `machines` it boots and the
 `wait_minutes` (15) a job waits for it.
 `[platforms]` maps a platform name (`[a-z0-9][a-z0-9-]*`, e.g.
 `linux-amd64`) to a runner or a machine of one; `ci.toml` is refused when a
@@ -973,28 +1118,35 @@ for a nightly queued by hand; such a nightly and a rerun build on what the
 workspace holds. The former `clean = true` still parses, does nothing, and
 `check` warns about it.
 
-**The enlist protocol** (`zeughaus-link/src/enlist.rs`, `ENLIST_MAJOR` 8) is
-one long exchange on `/enlist` (req/rep) per runner. Frames are a 4-byte
-little-endian length and a postcard body, at most `MAX_ENLIST_FRAME_BYTES`
-(1 MiB), refused before the body is allocated.
+**The enlist protocol** (`zeughaus-link/src/enlist.rs`, `ENLIST_MAJOR` 15) is
+one long exchange on `/enlist` (req/rep) per runner, which the runner's
+worker opens through its host's daemon: the daemon opens it at the CI with
+the host key and writes `Via { major, user }` first (section 1,
+**Routing**). Frames are a 4-byte little-endian length and a postcard body,
+at most `MAX_ENLIST_FRAME_BYTES` (1 MiB), refused before the body is
+allocated.
 
-- The runner opens with `Hello { major, name, offer, build, runs, artifacts }`:
-  its `Offer` (`os`, `arch`, `cpus`, whether it has `containers`, its
-  `machines`), the CI build it runs (0 for one built elsewhere; `ci_status`
-  shows it), a `RunReport` for each run in its `assigned/` directory and the
-  artifact sets it holds. The CI checks the
-  TLS principal against the `fingerprint` of the `[runners.*]` entry that
-  `name` names, the major, and that the runner's `os` is the host
-  `ci.toml` gives it (`windows` or not), and answers `Refused { message }` or
-  `Welcome { major, offsets }`, where each offset is how many bytes of that
-  run's output the CI already holds.
+- The CI reads the `Via` first: the TLS principal must be a host of
+  `[hosts]`, and the runner is the `[runners.*]` entry of that host and user
+  (`via_runner`); else the exchange is refused. The runner opens with
+  `Hello { major, offer, build, runs, artifacts, sessions }`: its `Offer`
+  (`os`, `arch`, `cpus`, whether it has `containers`, its `machines`), the CI
+  build it runs (0 for one built elsewhere; `ci_status` shows it), a
+  `RunReport` for each run in its `assigned/` directory, the artifact sets it
+  holds and the agent sessions it holds or held. The CI checks the major and
+  that the runner's `os` is the host `ci.toml` gives it (`windows` or not),
+  and answers `Refused { message }` or `Welcome { major, name }` with the
+  runner's name, which the worker hands its daemon (`/daemon/runner`) for the
+  `ZEUGHAUS_RUNNER` of the user's terminals.
 - The runner then reports `Machine` (a machine's status), `Started`,
-  `StartFailed`, `Output { run, offset, bytes }` (at most
-  `MAX_OUTPUT_CHUNK`), `Finished { run, end }` and `Transfer { run,
-  need, event }` (an input of the run `run` moving to this runner: `Started`,
-  `Done { bytes }` or `Failed { message }`); the CI sends `Assign`, `Kill`,
-  `Upload`, `Prefetch { run, consumer, need }`, `DropPrefetch { consumer }`
-  and `Forget`. A run is named `<repo>.<number>.<job>` (`run_id`).
+  `StartFailed`, `Terminal { run, terminal }` (the terminal of its user the
+  run's program runs in, sent right after the daemon started it),
+  `Finished { run, end }`, `Transfer { run, need, event }` (an input of the
+  run `run` moving to this runner: `Started`, `Done { bytes, moved }` or
+  `Failed { message }`) and the session reports (**Agent sessions**); the CI
+  sends `Assign`, `Kill`, `Upload`, `Prefetch { run, consumer, need }`,
+  `DropPrefetch { consumer }`, `DropArtifacts`, `Forget`, `OpenSession` and
+  `CloseSession`. A run is named `<repo>.<number>.<job>` (`run_id`).
 - `Assign` carries everything the run needs and the runner has not: the
   repository URL and the fetch token, the commit, the script, the place, the
   environment (`CI`, `CI_REPO`, `CI_REF`, `CI_SHA`, `CI_JOB`, `CI_PLATFORM`, ...), the
@@ -1004,12 +1156,9 @@ little-endian length and a postcard body, at most `MAX_ENLIST_FRAME_BYTES`
   the paths and the CPU count (`CI_WORKSPACE`, `CI_OUTPUT`, `CI_INPUTS`,
   `CI_CPUS`, `CARGO_BUILD_JOBS`, `CI_SIBLINGS` for a manual run and
   `CI_STATE` for a job with `state`).
-- Output is the run's `wal` byte for byte. The CI appends a chunk when its
-  offset is the stored length, appends only the part beyond the length when
-  the offset is below it (a resend after a reconnect), and ends the exchange
-  when it is above: the runner reconnects and resumes from the new
-  `Welcome`. Output of a run the CI did not assign to that runner is
-  refused.
+- A run's output does not travel on `/enlist`: the CI follows the run's
+  terminal into its archive (**Logs stay on the CI**). A `Terminal` of a run
+  the CI did not assign to that runner is ignored.
 
 **Job state.** A job's `state = ["fuzz-corpus"]` names stores the CI keeps
 for it, apart from workspaces, the daily cleanup and runner budgets (`state.rs`).
@@ -1037,11 +1186,13 @@ job on a Windows VM keeps no state. `ci_state`, `ci_state_get` (on
 `/state`, editors' keys only) and `ci_state_delete` list, download and
 delete versions.
 
-The runner keeps the connection (`link.rs`): it redials after 1 s, doubling
-to 30 s, starting over after a connection that lasted 60 s. It presents its
-own `runner.pem` as the client identity, and the CI's URL in `enlist.toml`
-pins the CI. Both sides log it: `[enlist] connected to <ci> as <name>`,
-`refused: <message>`, `lost: <cause>`.
+The worker keeps the connection (`link.rs`): it opens `/enlist` through its
+daemon (`Open.node` the fingerprint of the CI `enlist.toml` names) again
+after 1 s, doubling to 30 s, starting over after a connection that lasted
+60 s. The daemon presents the host key, and the CI's URL in its `[[ci]]`
+pins the CI. The worker logs `[enlist] connected to <ci> as <name>`,
+`refused: <message>`, `lost: <cause>`, the CI `[ci] runner <name>
+enlisted`.
 
 **A run on the runner** (`run.rs`). `Assign` is prepared on a thread of its
 own, after the runner is no longer held (`zeughaus-cli hold`):
@@ -1058,21 +1209,21 @@ own, after the runner is no longer held (`zeughaus-cli hold`):
 3. Write the secrets as files under `$XDG_RUNTIME_DIR/zeughaus-ci/<run>/`
    (`ci/tmp/<run>` where there is no `XDG_RUNTIME_DIR`, as on macOS), which
    the launcher removes.
-4. Render `launch.sh` and start it as a `JobHost` run marked `external`, so it
-   shows up in that runner's `Triggered` group. Persist
-   `ci/assigned/<run>.json` (the assignment without secrets and fetch
-   token) and send `Started`.
-5. Deliver the log every 200 ms from the offset of the last `Welcome`. When
-   the run ends and its log has stopped growing, move a non-empty
-   `<run>/artifacts` to `ci/artifacts/<run>/` (on success), remove
-   `<run>/inputs` and send `Finished { code, killed, timed_out, artifacts }`.
+4. Render `launch.sh` and start it as a `JobHost` run in a detached terminal
+   of the user (500x24, its size fixed, the run's secret values among its
+   masks, its log archived by this CI). Persist `ci/assigned/<run>.json`
+   (the assignment without secrets and fetch token), send `Started` and
+   `Terminal { run, terminal }`, which the CI follows.
+5. When the run ends, move a non-empty `<run>/artifacts` to
+   `ci/artifacts/<run>/` (on success), remove `<run>/inputs` and send
+   `Finished { code, killed, timed_out, artifacts }`, again after each new
+   `Welcome` until the CI forgets the run.
 
 A run is over when its program is. `inner.sh` replaces itself with the job
 and `launch.sh` ends with its exit code (70 for a checkout that failed, 71
-for an image build, 75 for the copy into the guest), so a failed run's
-terminal closes like a successful one's and nothing waits behind it: the log
-is the record, `Finished` follows once it has settled, and `<run>/inputs`
-goes with the run. For a machine job the guest's run directory goes when the
+for an image build, 75 for the copy into the guest), so nothing waits behind
+a failed run: its archived log is the record, and `<run>/inputs` goes with
+the run. For a machine job the guest's run directory goes when the
 launcher ends (on success, once the output is copied back).
 
 The launcher puts the place's persistent workspace
@@ -1089,10 +1240,8 @@ it starts the job:
   `env.ps1` and deleted, the job under `timeout`, whose job object ends the
   whole process tree at the deadline with 124 and when the launcher ends (a
   closed terminal signals nothing on Windows), and the script's exit code is
-  the job's. The Windows runner has no shims:
-  it holds every process it starts in a job object of its own, so its
-  terminals and runs end with it, and a run a restarted runner finds no
-  terminal for is recorded as killed.
+  the job's. A run a restarted worker finds no terminal for is recorded as
+  killed.
 - **Container:** `podman run --rm -it` with the workspace at `/work` and the
   inputs read-only. On macOS the engine is Apple's `container` instead
   (`stage::Engine`, chosen by the host OS, no setting): the launcher runs
@@ -1180,9 +1329,11 @@ run, to the runner that run is assigned to
 Commit statuses (`zeughaus/<job>`) go from the CI to GitHub or Forgejo
 through `curl`, with the token on stdin.
 
-**A failure says why.** When a run ends, the CI reads the end of its stored
-WAL, removes the escape sequences (`excerpt.rs`) and keeps the last 40
-lines, trailing blank ones dropped: the job's own last words. The excerpt
+**A failure says why.** When a run ends, the CI reads the last 5,000 rows of
+its archived log as lines (`excerpt.rs`: a line is a run of rows joined
+while a row is wrapped, the terminal's colours and redraws already applied)
+and keeps the last 40 lines, trailing blank ones dropped, led by the first
+panic when that is further up: the job's own last words. The excerpt
 goes into the job's record. The commit status carries its first line that
 looks like a cause
 (`panicked at`, then `error[`, `error:`, `FAILED`) instead of the bare exit
@@ -1193,10 +1344,24 @@ newest pipeline and the job's runner, and `zeughaus-ci log <repo> <n> <job>
 directory, so on sadala they go through the `/usr/local/bin/zeughaus-ci`
 wrapper, like `run`, `forge-check` and `secrets-check`.
 
-**Transcripts stay on the CI.** The output a runner sends is stored as
-`ci/pipelines/<repo>/<n>.runs/<job>/wal`, and the end of the run as
-`.../exit` (`code=<code or none>`). They go with the pipeline record, not
-with any runner's `--keep-runs`.
+**Logs stay on the CI** (`archive.rs`). Jobs and agent sessions run in
+terminals on their hosts, and the CI keeps a copy of what it starts. When a
+runner names a run's terminal (`Terminal { run, terminal }`), the scheduler
+records `(host, user, terminal)` in the job's record and the archive follows
+it: `kraxn_weida::follow` through a `PoolDial` into the host's parked
+exchanges, as the CI itself (`/kraxn/replicate` of that terminal, view
+access), into a `Replica` on a `DirStore` in
+`ci/pipelines/<repo>/<n>.runs/<job>/log/`, published on the CI's own kraxn
+server as the run's id at 500x24. An agent session's log goes the same way
+into `ci/sessions/<id>/log/` as `session-<id>`, sized by its latest viewer.
+The CI's acknowledgements let the shim release history, and the shim exits
+once the CI holds the end of the log. Following stops 5 s after the replica
+holds the end, or 10 minutes after the run or session ended without it; a
+restarted CI follows the terminals of its active jobs again. A run that
+ended is finished once the archive holds the end of its log, or after 10 s
+(`ARCHIVE_WAIT`), so a failed run's excerpt reads the whole log. The end of
+the run is `.../exit` (`code=<code or none>`) beside its `log/`. Both go
+with the pipeline record, not with any worker's `--keep-runs`.
 
 **The default branch has an owner.** `streak.rs` derives from the records,
 per job of the default branch (push and nightly pipelines), the first
@@ -1353,22 +1518,23 @@ a name or commit that is not plain, or a machine place.
 runner, so either side may restart:
 
 - A restarted CI reloads its running pipelines; their active jobs keep status
-  and runner until the runner reports.
+  and runner until the runner reports, and the archive follows the terminals
+  their records name again.
 - A runner's `Hello` settles its jobs: a `Starting` job the runner does not
   know, assigned before this connection, goes back to `Pending` and is
   assigned again; a `Running` job it does not know fails (`runner <R> lost
   the run`); a reported run the CI has no job for is told `Kill` and
   `Forget`; a reported run that already ended is handled as `Finished`;
   every listed artifact set no pending job needs is told `DropArtifacts`.
-  `Welcome.offsets` resume the output where the CI's copy ends.
 - A runner that is gone (`RunnerGone`) leaves its jobs alone. One that stays
   away past the job's timeout plus 15 minutes fails them (`runner <R> lost`);
   one that comes back before reports the runs and they go on.
-- A restarted runner reloads `assigned/*.json`, reattaches each run's terminal
-  (`adopt_runs`), waits for the `exit` record of those without an end, and
-  delivers log and `Finished` after the next `Welcome`. An `Assign` it had
-  not started is lost, and the CI assigns it again. `Forget` removes a run's
-  file.
+- A restarted worker reloads `assigned/*.json`, takes over each run's
+  terminal, which outlived it in its shim (`adopt_runs` waits for it through
+  the daemon and writes its `exit` record), records a run whose terminal is
+  gone as killed, and reports `Finished` after the next `Welcome`. An
+  `Assign` it had not started is lost, and the CI assigns it again. `Forget`
+  removes a run's file.
 
 **Machines** (`machine.rs`, a runner's `[machines.<name>]`) are Windows VMs
 (`kind = "windows-vm"`) that run `.ps1` jobs. One is booted on the first job
@@ -1382,29 +1548,30 @@ The runner reports each machine's status to the CI as `Machine`.
 
 **The CI view.** `zeughaus-ci serve` is a weida peer for editors too: `/ci`
 (`CiRequest` -> `CiReply`, `zeughaus-link/src/ci.rs`, `serve.rs`), `/events`,
-`/snapshot` (no outputs) and `/mux`. An editor's
-key is under `<state-dir>/clients/`; a runner's is pinned by `ci.toml`, and
-each service admits only the kind of peer it is for. `/ci` answers an
-overview (every channel with its newest pipeline, and the machines: every
-configured runner in name order as `kind = "runner"` with `offline` or
-`online`, then each
-machine the connected runners report as `kind = "windows-vm"`, each with the
-jobs active on it as `MachineJob { repo, channel, number, job }`, and the
-`[platforms]` of `ci.toml` as (platform, target) pairs), a channel's pipelines
-newest first by pages, one pipeline, opens or closes a transcript, answers
+`/snapshot` (no outputs), the archive's `/kraxn/view` and `/kraxn/catalog`,
+and the router's `/route/open`. An editor's key is under
+`<state-dir>/clients/`; a host's is pinned by `[hosts]` of `ci.toml`, and
+each service admits only the kind of peer it is for (`transport.rs`). `/ci`
+answers an overview (every channel with its newest pipeline, the hosts
+(**Hosts by name**), and the machines: every configured runner in name order
+as `kind = "runner"` with `offline` or `online`, then each machine the
+connected runners report as `kind = "windows-vm"`, each with the jobs active
+on it as `MachineJob { repo, channel, number, job }`, and the `[platforms]`
+of `ci.toml` as (platform, target) pairs), a channel's pipelines newest
+first by pages, one pipeline, opens or closes a transcript, answers
 `Log { repo, number, job, tail, timestamps }` with the last lines of a job's
-stored output as plain text (at most 5000 lines and 3 MiB, read from the end
-of its `wal`, `finished` once its `exit` exists; with `timestamps` every line
-starts with `[+<seconds>s]` since the job's first output, by the time of the
-record that holds the line's first byte, and lines with no text are left out),
-answers `Timing { repo, number, job, top }` with the `top` (1 to 100) lines of
-a job's output that the longest pauses follow, in output order, each with the
-time it began after the first output and how long it stood (until the next
+archived log as plain text (at most 5000 lines and 3 MiB, read from its last
+200,000 rows; `finished` once its `exit` exists; with `timestamps` every line
+starts with `[+<seconds>s]` since the log's first line appeared, by the time
+its own first row got its text, and lines with no text are left out; a
+running job's lines still on its screen are not among them yet), answers
+`Timing { repo, number, job, top }` with the `top` (1 to 100) lines of a
+job's output that the longest pauses follow, in output order, each with the
+time it began after the first line and how long it stood (until the next
 line began; the last one until the end of the job, `finished` of its record,
-else now), and with the number of lines, the span, `finished` once the `exit`
-exists and `truncated` when the 64 MiB it reads from the end of the `wal`
-did not hold all of it (a window that opens inside the output drops its first
-line, which may be the end of one that began before), answers
+else now), and with the number of lines, the span, `finished` once the
+`exit` exists and `truncated` when the last 200,000 rows did not hold all of
+it (a window that opens inside a wrapped line drops that line), answers
 `Find { repo, sha }` with the newest
 of a repository's last 500 pipelines, of any channel and a manual run too, whose
 commit id starts with the 4 to 40 hex digits `sha` (`Pipeline`, empty when
@@ -1443,11 +1610,12 @@ and `Working` (agents that wait or work, as their terminals' activity
 reports them, tickets awaiting review, failed channels, sessions failed in
 the last day, running channels and live sessions; a terminal row's terminal
 is docked read-only beside the list, and Enter or a click brings its tab
-to the front), the projects (the local runner's `/projects` and every CI
-repository, filtered by a search, each shown as a group with its Board on
-Enter), and each CI's runners (device glyph, name, state, running jobs
-that open their transcripts; under them the chosen runner's `/activity`,
-`Reopen` for an archived run). A project's Board and its channel views are
+to the front), the projects (the `/projects` of the editor's own worker and
+every CI repository, filtered by a search, each shown as a group with its
+Board on Enter), and each CI's runners (device glyph, name, state, running
+jobs that open their transcripts; under them the activity of the chosen
+runner's user on its host, when this editor reaches it). A project's Board
+and its channel views are
 tabs of its group in the bar. The Board is the project's lifecycle on one
 screen: the channel rail (glyph in the tone of the newest pipeline, name,
 the queued events as hollow pulsing dots, then the newest 12 pipelines as
@@ -1539,21 +1707,22 @@ after the channel's tab (`ViewKey::Job`, a `JobRef` of channel view,
 pipeline and job), or brings that tab to the front; its card is tinted
 with the accent while the tab is open, and closing the tab closes the
 transcript. The tab shows the channel as a link back, the job's status
-and duration over the transcript. The CI creates a
-`Session::fed` (`zeughaus-terminal`), a screen that a follower task feeds
-from the stored `wal` every 200 ms and that ends with the `exit` file, and
-serves it on its own `/mux` through `zeughaus_terminal::serve::stream_terminal`,
-so the editor shows it through the ordinary terminal stream, live,
-read-only. The CI's mux has no workspace, no shells and ignores input except
-a resize: the transcript pane sizes the screen without controlling it
-(`iced_terminal::Terminal::sizing`), and the CI rewraps it to the pane that
-asked last, so it fills the pane and its lines wrap at the pane's edge. It
-keeps at most 16 transcript screens across editors and closes the least
-recently opened one first; an editor asks again for its open transcripts
-after the CI restarts. The page's ids are the editor's own and no CI knows
-them (`SurfaceRef::Ci` stays in the wire type, unused). An editor's link to
-a CI takes no workspace, graph or feed of its own: only `/events`,
-`/snapshot`, `/ci` and `/mux`.
+and duration over the transcript. `OpenTranscript` answers the name of the
+job's log on the CI's kraxn server (the run's id, `<repo>.<n>.<job>`) and,
+while the job runs, `LiveRoute { host, user, terminal }`, its terminal on
+its host; a stored log is published for the asking editor. The editor joins
+the CI's `/kraxn/view` with view access, read-only: a running job's log
+follows its output, and one that ended (`live: None`) is shown by its
+history alone (`iced_kraxn::Terminal::finished`), laid out for the pane. A
+copy the CI cannot replay for this editor's engine (`Refusal::OtherEngine`)
+is joined at the job's terminal through the route to its host instead. At
+most 16 stored logs are published at once across editors, the one asked for
+longest ago withdrawn first (`CloseTranscript` withdraws one); an editor
+asks again for its open transcripts after the CI restarts. The page's ids
+are the editor's own and no CI knows them (`SurfaceRef::Ci` stays in the
+wire type, unused). An editor's link to a CI takes no workspace, graph or
+feed of its own: `/events`, `/snapshot`, `/ci`, `/kraxn/view`, and
+`/route/open` for the hosts it is routed to.
 
 **The CI over MCP** (`zeughaus-cli/src/mcp/`). `zeughaus-cli
 [--state-dir <dir>] mcp [--ci <url>]` is one more client of `/ci`, for an
@@ -1657,7 +1826,7 @@ CI matches it, so credentials in a remote's URL are cut before it is sent)
 and `actor` is `<user>@<host>`.
 
 **Disk.** The CI keeps the 200 newest pipeline records per channel, with
-their transcripts (running ones never go), and no artifacts. A runner
+their logs (running ones never go), and no artifacts. A runner
 deletes workspaces beyond its `budget_gb` (50) least recently used first,
 through `podman unshare rm` because podman containers leave subordinate-uid
 files (plain removal under Apple's `container`, whose virtiofs writes files
@@ -1696,26 +1865,28 @@ the job does not start), reads the names, the project's value before the
 global one, revokes the job token and hands the values to the job through
 files; the CI revokes it by its accessor once the run started, failed to
 start or ended. The persisted assignment never holds the wrapping token.
-The runner masks each value of at least 4 bytes as `*` in the log it sends
-the CI, which keeps every byte offset: records are held back until no
-occurrence can still reach into them (`enlist/mask.rs`). Its own WAL keeps
-the output unmasked, and a run a restarted runner recovers is delivered
-unmasked. `zeughaus-ci secrets-check`, the repository setup lines and every
+The worker hands the values to the terminal it asks the daemon for, and the
+shim masks each value of at least 4 bytes as `*` of its length before its
+recorder sees the output (`zeughausd/src/shim/mask.rs`), holding back the
+last bytes until no occurrence can still reach into them; so the log, every
+viewer and the CI's copy hold the masked output only, every byte offset
+kept. `zeughaus-ci secrets-check`, the repository setup lines and every
 start of `serve` list each own secret and, read through a job token as a
 job reads them, each granted one as present or missing.
 
-A runner's shells and agent sessions get the zeughaus secrets of their
-kind (`mux/secret_env.rs`, through `get-secret --json` with the runner
-user's own OpenBao credentials): a project's work shell
+A user's shells and agent sessions get the zeughaus secrets of their kind
+(`zeughausd/src/shim/secrets.rs`: the shim reads them through `get-secret
+--json` with its user's own OpenBao credentials): a project's work shell
 `zeughaus/<origin>/shell`, then `zeughaus/shell`; an agent session
 `zeughaus/<origin>/omp`, `zeughaus/omp`, then the two `shell` documents; a
-pane's shell `zeughaus/shell`. What the terminal's profile or the runner's
-own environment sets wins. A runner without credentials opens its
-terminals without them and says so once.
+pane's shell `zeughaus/shell`. What the spawn request or the shim's own
+environment sets wins, and a value over several lines is left out. A user
+without credentials gets terminals without them, and the shim logs why.
 
 **Releases and the updater.** zeughaus's own `.zeughaus-ci/` produces the
 releases its hosts follow. Per platform one build job,
-`build-<platform>`, builds the editor and the runner in a full build on its
+`build-<platform>`, builds `zeughaus`, `zeughausd`, `zeughaus-cli` and
+`zeughaus-ci` in a full build on its
 own platform, with no cross compilation of Rust code, and packs
 `zeughaus-<version>-<platform>.tar.gz` (`.zip` on
 Windows) into `CI_OUTPUT`, with the workspace version, `LICENSE-*` and a
@@ -1723,8 +1894,9 @@ Windows) into `CI_OUTPUT`, with the workspace version, `LICENSE-*` and a
 `share/` holds repository files under their repository paths, which `install`
 and the refresh after an update read instead of the checkout (`stage_share`
 in `build.sh`): on Linux `deploy/zeughausd.service`,
+`deploy/desktop/zeughausd.service`,
 `deploy/net.doodleshnookie.Zeughaus.desktop`,
-`zeughaus/assets/icon/zeughaus.svg`, `deploy/runner/zeughausd.service`,
+`zeughaus/assets/icon/zeughaus.svg`,
 `deploy/runner/ssh_config`, `deploy/ci/zeughaus-ci.service` and
 `vm/win11/{vm.sh,autounattend.xml,setup.ps1,firstboot.ps1,toolchain.ps1,prepare.ps1}`;
 on `darwin-arm64` `deploy/macos/net.doodleshnookie.zeughausd.plist`; on
@@ -1757,20 +1929,23 @@ platform whose build broke. Every command runs as a step that prints
 `== <command>: <s> s` (`step` in `build.sh`, `Run` in `windows.ps1`), which
 `ci_timing` reads. The toolchain is pinned in `rust-toolchain.toml` and the
 image's `FROM` tag, so all places build with one compiler. The jobs of a
-platform share their place and so their workspace. weida is a git
-dependency pinned to a commit of its public GitHub mirror (`rev` in the root
-`Cargo.toml`): cargo fetches it into the workspace's cargo home, no job needs
-a secret for it, and a manual run builds the same weida as the pipeline.
+platform share their place and so their workspace. weida is a crates.io
+release pinned exactly in the root `Cargo.toml` (`=0.1.0-alpha.21`): cargo
+fetches it into the workspace's cargo home and no job needs a secret for it.
+kraxn is a path dependency on the sibling checkout `../kraxn`: a manual run
+uploads it with the working tree, and `build.sh` (`link_siblings`) and
+`windows.ps1` link it beside the workspace, where `Cargo.toml` looks for it.
 
 |platform|build job and check job|where (`[platforms]` of the production `ci.toml`)|
 |---|---|---|
 | `linux-amd64` | `build-linux-amd64`, `check-linux-amd64` | `platform = "linux-amd64"`: tuco-pc, container `trixie` |
 | `linux-arm64` | `build-linux-arm64`, `check-linux-arm64` | `platform = "linux-arm64"`: atik, the same Containerfile in an Apple `container` |
 | `windows-amd64` | `build-windows-amd64`, `check-windows-amd64` | `machine = "wohnzimmer"`, the Windows runner's host (the `windows-amd64` platform stays on the `win11` VM, which griasdi's job needs) |
-| `darwin-arm64` | `build-darwin-arm64`, `check-darwin-arm64` | `platform = "darwin-arm64"`: atik's host; the editor as `Zeughaus.app` (`deploy/macos-app.sh`) and the runner |
+| `darwin-arm64` | `build-darwin-arm64`, `check-darwin-arm64` | `platform = "darwin-arm64"`: atik's host; the editor as `Zeughaus.app` (`deploy/macos-app.sh`) beside `zeughausd`, `zeughaus-cli` and `zeughaus-ci` |
 | `publish` | - | `machine = "sadala"`, needs all eight |
 
-The Linux archives also hold `zeughaus-ci`, which the CI's updater installs.
+Every archive holds the editor (`Zeughaus.app` on macOS), `zeughausd`,
+`zeughaus-cli` and `zeughaus-ci`; the CI's updater installs `zeughaus-ci`.
 `build.sh` (no header, so a helper) is sourced by the Unix build and check
 jobs and by `publish.sh`; `windows.ps1` is the Windows jobs' helper (the
 `Run` function, `CARGO_TARGET_DIR` under `<workspace>\.ci-cache` and
@@ -1802,7 +1977,7 @@ characters, the Ed25519 seed from `zeughaus-cli release keygen`) and
 `ZEUGHAUS_GITHUB_TOKEN`. `publish.sh` reaches GitHub through a header file,
 never through argv.
 
-**What a runner or CI trusts** is its own binary: the public key that signs
+**What a daemon or CI trusts** is its own binary: the public key that signs
 releases is compiled in (`TRUSTED_KEYS` in `zeughaus-update/src/manifest.rs`),
 so a server that answers cannot make a host install anything the CI's key did
 not sign. The signature is over the manifest, which binds the build number,
@@ -1813,7 +1988,7 @@ one, which trusts HTTPS to the update host and the archive's `SHA256SUMS`
 line.
 
 **The updater** (the `zeughaus-update` crate, which `zeughausd` and
-`zeughaus-ci` both use; `Product::Runner` or `Product::Ci`) starts with the
+`zeughaus-ci` both use; `Product::Daemon` or `Product::Ci`) starts with the
 process when `<state-dir>/update.toml` exists. Its keys are `channel` and
 `url` (default `https://zeughaus.doodleshnookie.net/updates`); an unknown key
 or a malformed file is logged as `[update] <path>: <error>` and means no
@@ -1832,28 +2007,30 @@ killed). A binary that cannot load or panics at once fails the attempt as
 `the new <binary> does not start: <status and the first 200 bytes of stderr,
 or timed out after 30 s>` and replaces nothing. The editor is not preflighted.
 
-Then the binary file is replaced, together with the editor installed beside
-it for the runner: `zeughaus` in the runner's directory on Linux,
-`zeughaus.exe` on Windows, `~/Applications/Zeughaus.app` on macOS (the bundle
-written as `.new`); where there is none, only the runner is replaced, and if
-one of the writes fails nothing is replaced. The CI replaces `zeughaus-ci`
-only. The replaced file stays as `<target>.previous` (`Zeughaus.app.previous`
-for the bundle): on Unix the old file is hard-linked (else copied) to
-`.previous` before the rename of the new copy over the target; on Windows,
-where a running executable cannot be overwritten but can be renamed, the
-target is renamed to `.previous` and the new file to the target, and a
-failure of the second rename puts the first back. Editors are then sent
-`SIGUSR1`, which reopens them as they were (Linux: every process whose
-`/proc/<pid>/exe` is that file, or `(deleted)`, and whose `SigCgt` shows the
-handler; macOS: the pids `pgrep -f <app>/Contents/MacOS/zeughaus` finds;
-Windows: none, a running editor keeps its build until it is reopened and
-`[update] running editors keep build <old> until they are reopened` is
-logged). The runner restarts itself through the same path as its own
-`SIGUSR1` (section 9) on Unix. On Windows the runner updates only while it is
-idle (not held, no live run: the predicate the maintenance tasks use) because
-a restart ends every terminal and run; it saves the graphs and the workspace, logs
-`[runner] restarting` and exits with 0, and the boot task's `runner.cmd` loop
-starts the new binary about 5 s later. The CI's restart is an `exec` of its
+Then the binary file is replaced, together with what is installed beside
+the daemon: the editor (`zeughaus` in the daemon's directory on Linux,
+`zeughaus.exe` on Windows, `~/Applications/Zeughaus.app` on macOS, the
+bundle written as `.new`) and `zeughaus-cli`, so every binary of a host runs
+one build; what is not there is left out, and if one of the writes fails
+nothing is replaced (`zeughaus-update/src/companion.rs`). The CI replaces
+`zeughaus-ci` only. The replaced file stays as `<target>.previous`
+(`Zeughaus.app.previous` for the bundle): on Unix the old file is
+hard-linked (else copied) to `.previous` before the rename of the new copy
+over the target; on Windows, where a running executable cannot be
+overwritten but can be renamed, the target is renamed to `.previous` and the
+new file to the target, and a failure of the second rename puts the first
+back. Editors are then sent `SIGUSR1`, which reopens them as they were
+(Linux: every process whose `/proc/<pid>/exe` is that file, or `(deleted)`,
+and whose `SigCgt` shows the handler; macOS: the pids `pgrep -f
+<app>/Contents/MacOS/zeughaus` finds; Windows: none, a running editor keeps
+its build until it is reopened and `[update] running editors keep build
+<old> until they are reopened` is logged); a running `zeughaus-cli` keeps
+its build until it ends. The daemon restarts itself through the same path as
+its own `SIGUSR1` (section 9) on Unix; on Windows it saves the workspaces,
+logs `[daemon] restarting` and exits with 0, and the boot task's
+`zeughausd.cmd` loop starts the new binary about 5 s later. Each worker of
+the old build is then asked to restart into the new one when it parks
+(`/worker/restart`). The CI's restart is an `exec` of its
 own path with the same arguments (`[ci] restarting`); its listeners are
 close-on-exec and its state is on disk, so the new image binds the same
 ports, and an `exec` that fails is logged and the CI carries on. Every other
@@ -1877,10 +2054,10 @@ The 4th start of an unconfirmed build is the rollback: each target's
 same with directories), the state becomes `refused = <n>`, `installed =
 <m>`, `previous = 0`, `confirmed = true`, `starts = 0`, `[update] build <n>
 did not come up 3 times; back to build <m>` is logged and the old binary is
-`exec`ed with the same arguments (Windows: the process exits and `runner.cmd`
+`exec`ed with the same arguments (Windows: the process exits and `zeughausd.cmd`
 starts it; a missing `.previous` logs that there is no previous build and
 carries on). Starts are counted across the supervisors' restarts (systemd's
-`Restart=`, launchd's `KeepAlive`, the `runner.cmd` loop); at a spacing of
+`Restart=`, launchd's `KeepAlive`, the `zeughausd.cmd` loop); at a spacing of
 about 3 to 5 s the 3 starts stay under systemd's default `StartLimitBurst`.
 A refused build is not installed again; a newer one is tried normally.
 
@@ -1892,8 +2069,8 @@ update.toml)`), `running build <own> (<version>)`, `installed <n>, previous
 restores the `.previous` files and records it as the automatic rollback does,
 but does not restart: it answers `rolled back to build <m>; restart the
 service to run it: <hint>`, the hint chosen by the `profile` in `install.toml`
-(`systemctl --user reload zeughausd` for desktop, `sudo systemctl
---user -M zeughaus@ reload zeughausd` for service, `launchctl kill
+(`systemctl --user reload zeughausd` for desktop, `sudo systemctl reload
+zeughausd` for system, `launchctl kill
 SIGUSR1 gui/$(id -u)/net.doodleshnookie.zeughausd` for macos,
 `schtasks /End /TN zeughausd && schtasks /Run /TN zeughausd` for
 windows, `sudo systemctl --user -M zeughaus-ci@ restart zeughaus-ci` for ci);
@@ -1902,33 +2079,39 @@ binaries also answer `version` with `<version> build <n>` without touching
 the state lock, which is what the preflight runs.
 
 **Install profiles and refresh.** `zeughausd install
-<desktop|macos|service|windows>` and `zeughaus-ci install ci` (`--channel`,
-`--from`, `--bin-dir`, `--feed-addr`, `--no-service`; the details are in
-`AGENTS.md`) write a host's binaries with the updater's own staged rename
-(`install_binary`, `install_bundle`), the files of the archive's `share/` with
-`@BINDIR@`, `@FEED_ADDR@` and `@LOGS@` replaced, and `update.toml` and
-`install.toml`; `write_if_changed` in `zeughaus_update::host` makes a
-repeated run write nothing. Service control (`systemctl --user` enable and
-reload or start, `launchctl`, SIGUSR1 to editors) belongs to `install`
-only. For every newly installed build whose first start finds `install.toml`,
-`state.installed` equal to its own build and `state.refreshed` different, the
-updater thread calls the product's refresh hook once with
+<system|desktop|macos|windows>` and `zeughaus-ci install ci` (`--channel`,
+`--from`, `--bin-dir`, `--no-service`; the details are in `AGENTS.md`)
+write a host's binaries with the updater's own staged rename (`install_all`
+in `zeughaus_update::host`), the files of the archive's `share/` with
+`@BINDIR@`, `@HOME@` and `@LOGS@` replaced, and `update.toml` and
+`install.toml` in the daemon's (or the CI's) state directory;
+`write_if_changed` makes a repeated run write nothing. Every daemon profile
+puts `zeughausd` and `zeughaus-cli` side by side, with the editor beside
+them (`Zeughaus.app` in `~/Applications` on macOS). Service control
+(`systemctl` enable and reload or start, `--user` for desktop, `loginctl
+enable-linger` for the users a `system` daemon maps, `launchctl`, SIGUSR1 to
+editors) belongs to `install` only. For every newly installed build whose
+first start finds `install.toml`, `state.installed` equal to its own build
+and `state.refreshed` different, the updater thread calls the product's
+refresh hook once with
 `<state-dir>/updates/<build>/staging/zeughaus-<version>-<platform>` and then
 records `refreshed = <build>`: it rewrites that profile's files (units,
 desktop entry, icon, VM scripts, `ssh_config`, `maintain.toml`) and, when a
-unit changed, runs `systemctl --user daemon-reload` and logs `[install] unit
-changed; it applies at the next start of the service`. The binaries and the
-service are left alone: the process is already the new build.
+unit changed, runs `systemctl daemon-reload` (`--user` for desktop) and logs
+`[install] unit changed; it applies at the next start of the service`. The
+binaries and the service are left alone: the process is already the new
+build.
 
-**Every host follows `dev`**, the CI's own hosts included (sadala: runner and
-CI; the `tuco-pc` service runner; `tuco-pc-hannes`, atik and wohnzimmer
-too), and those hosts own their binaries (`/var/lib/zeughaus/bin`,
-`/var/lib/zeughaus-ci/bin`), so an update needs no root. A broken `dev` build
-could in principle take down the CI that would publish its fix; the safety
-net is the preflight (a build that does not run is never installed), the
-trial (a build that does not stay up is replaced by the previous one after 3
-starts and refused until a newer one is published) and `update rollback`
-by hand. `release bundle` and `release verify` exist on every platform.
+**Every host follows `dev`**, the CI's own included (sadala: its daemon and
+the CI; tuco-pc, atik and wohnzimmer too). A root daemon replaces its
+binaries in `/usr/local/bin` itself, a user's daemon those in its own
+`--bin-dir`, and the CI owns its binary (`/var/lib/zeughaus-ci/bin`). A
+broken `dev` build could in principle take down the CI that would publish
+its fix; the safety net is the preflight (a build that does not run is never
+installed), the trial (a build that does not stay up is replaced by the
+previous one after 3 starts and refused until a newer one is published) and
+`update rollback` by hand. `release bundle` and `release verify` exist on
+every platform.
 
 **Tickets.** The CI also stores the work an agent workflow passes around as
 tickets: one number from proposal through plan to execution.
@@ -2083,8 +2266,8 @@ a notice; omp's plugin offers `/zeughaus claude [login]`.
 **Advice.** `[advice]` of `ci.toml` (a `model`, by default
 `claude-haiku-5-5`, and the `api` base) is the language model the CI asks
 with the Claude sign-in about a project that has not joined
-(`zeughaus-ci/src/advice.rs`). The
-editor asks its local runner on `/projects` for the facts
+(`zeughaus-ci/src/advice.rs`). The editor asks the worker of its own user on
+this machine's host on `/projects` for the facts
 (`ProjectsRequest::facts`, `zeughausd/src/projects/facts.rs`: the
 skills `omp skill list --json` finds there, its listing, the work checkout
 at `HEAD` with its top level, CI folders, manifests, README, remotes and
@@ -2134,16 +2317,19 @@ last ran on, `placement[0]`, comes first and may take it back while cooling
 down: it holds the ticket's clone and omp session), the others on distinct
 connected runners with `ssh`, reserved for that master. A runner's labels are
 `ci.toml`'s plus `runner=`, `os=` and `arch=` from its offer. The CI sends
-the host `ToRunner::OpenSession` with a `SessionSpec`; the runner's agents
-(`zeughausd/src/agents.rs`, Unix) open the session in a terminal of
-its mux and answer `SessionOpened` or `SessionFailed`, and a watcher per
-session reports `SessionEnded` from the terminal's end, which the mux
-remembers for closed terminals. A runner keeps its sessions in
-`<state-dir>/sessions.json` and reports them in `Hello`, so a reconnect
-settles sessions that ended meanwhile. A plan session without a ticket is
-opened on request (`CiRequest::OpenSession`); plan sessions never count as
-busy. The registry is `<state-dir>/ci/sessions.json`, every change
-announced as `CiSessions`.
+the runner `ToRunner::OpenSession` with a `SessionSpec`; the worker's agents
+(`zeughausd/src/agents.rs`) have the daemon start `zeughaus-cli plan` or
+`master` in a terminal of the user (a tab of the repository's project group,
+the session's secret documents, its log archived by the CI that opened it)
+and answer `SessionOpened { id, terminal }` or `SessionFailed`, and a watcher
+per session reports `SessionEnded` from the terminal's end (`/daemon/wait`,
+which the daemon answers for the 256 newest closed terminals too). The CI
+follows the session's terminal into its archive (**Logs stay on the CI**). A
+worker keeps its sessions in `<state-dir>/sessions.json` and reports them in
+`Hello`, so a reconnect settles sessions that ended meanwhile. A plan
+session without a ticket is opened on request (`CiRequest::OpenSession`);
+plan sessions never count as busy. The registry is
+`<state-dir>/ci/sessions.json`, every change announced as `CiSessions`.
 
 **Masters resume.** A master runs omp with the ticket's own session
 directory (`<state-dir>/agents/<repo>/master-<n>`) and records the ticket
@@ -2176,21 +2362,22 @@ stopped with its ticket still in progress. A new plan revision or a
 discarded plan drops the report. `doc_read` shows it after the plan, the
 ticket popout as a `Report` tab it opens on.
 
-**Runners by name.** A runner's `Hello` carries its endpoint and the
-addresses it answers at; the overview lists each runner's fingerprint,
-labels and addresses, and the editor dials a runner only a CI announces as
-`weida://<fp>@<name>.runner.zeughaus:<port>/`, which its own
-`weida::Resolver` (`zeughaus/src/directory.rs`) answers from those
-addresses.
+**Hosts by name.** The overview lists every host of `[hosts]`
+(`CiOverview.hosts`, `HostView`): its alias and fingerprint, the addresses
+it announced and the users it serves when it last parked, its build, and
+whether it is online (it holds a parked exchange, or parked within the last
+30 s); and every runner with its host and user, its host's fingerprint and
+addresses, and its labels. Editors and `zeughaus-cli` find hosts there
+(section 1, **Route choice**).
 
 ## 15. Not built
 
 Kept here so they are not mistaken for descriptions of the code:
 
 - Staged deployment of graph versions (draft / staged / deployed).
-- Placement of nodes across several runners within one graph: a graph runs
-  on the runner that holds it, whole. Edges between graphs of different runners
-  are not carried; routing between runners would go over the weida broker.
+- Placement of nodes across several workers within one graph: a graph runs
+  on the worker that holds it, whole. Edges between graphs of different
+  workers are not carried.
 - Opt-in per-node capture of results into a database; the recorder plugin
   writes datasets to disk instead.
 - Queue semantics on edges; every edge is last-value. For jobs that means
@@ -2198,7 +2385,9 @@ Kept here so they are not mistaken for descriptions of the code:
   instantiation of a pipeline subgraph for parallel branch builds, come when
   needed.
 - Rich per-type inspection widgets on edges; nodes show text or a frame.
-- A browser editor that reaches runners; the wasm build edits locally.
+- A browser editor that reaches hosts; the wasm build edits locally.
+- Signed certificates for hosts and clients (an anchor in `zeughausd.toml`,
+  principals in certificates): every key is pinned by its fingerprint.
 - Jobs of the graph (`job.run`), decided but not built; CI (section 14)
   has its own webhook intake, secrets and VM machines:
   - Reading run files in the editor; `/runs` is served, nothing calls it.
@@ -2209,5 +2398,5 @@ Kept here so they are not mistaken for descriptions of the code:
     run, child tokens per service ordered through it, everything invalidated
     when the run ends. Nothing secret-shaped in a graph document or in settings.
   - Workspace nodes (checkout, btrfs snapshot) producing the `cwd` a job
-    runs in; caches per runner under its state directory.
+    runs in; caches per worker under its state directory.
   - VM guests with their own runner; a runner drives its VM over ssh instead.

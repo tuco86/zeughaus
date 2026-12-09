@@ -2,8 +2,7 @@
 
 Checklist for cutting a release of the zeughaus workspace. Every crate of the
 workspace is versioned together from `[workspace.package]` and published in
-one go; the wezterm crates under `third_party/` have their own versions and are
-published only when they change.
+one go.
 
 `main` carries the next version with a `-dev` suffix (`0.1.0-dev`); a release
 replaces it with the release number (`0.1.0-alpha.1`, `0.1.0`, ...) and a new
@@ -23,7 +22,7 @@ are pre-releases: `0.1.0-alpha.N`, then `0.1.0-beta.N`, `0.1.0-rc.N`.
 
 The root `Cargo.toml` holds it in `[workspace.package] version` and in the
 `version` of every in-tree entry of `[workspace.dependencies]`
-(`zeughaus-*`, `iced_tabs`, `iced_terminal`): crates.io strips the `path` of a
+(`zeughaus-*`, `iced_tabs`): crates.io strips the `path` of a
 dependency on publish and keeps only its `version`. The crate manifests
 inherit with `version.workspace = true` and need no edit. Replace every
 occurrence of the old version string in the root manifest, then sync the lock
@@ -33,9 +32,12 @@ file:
 cargo update --workspace
 ```
 
-`weida` is a git dependency pinned to a commit of its GitHub mirror, with the
-version of a published weida release; a zeughaus release needs that weida
-version on crates.io first, and the published crates depend on it from there.
+`weida` and `weida-openbao` are crates.io releases pinned exactly
+(`=0.1.0-alpha.21`). The kraxn crates (`kraxn`, `kraxn-fs`, `kraxn-weida`,
+`iced_kraxn`) are path dependencies on the sibling checkout `../kraxn` with
+the version `0.1.0`; crates.io strips that path too, so a zeughaus release
+needs that kraxn version on crates.io first, and the published crates
+depend on it from there.
 
 ## 3. Update the CHANGELOG
 
@@ -56,8 +58,8 @@ The dry run packages every crate and builds it from the packaged sources
 against the other packaged crates, which catches a file a crate reaches outside
 its own directory and a dependency that only compiles through the workspace's
 feature unification. It resolves crates that are not part of this workspace
-from crates.io, so a changed `third_party` crate has to be published first
-(step 6).
+from crates.io, so the kraxn version the root manifest names has to be
+published first (step 6).
 
 Cargo unpacks the packaged crates of that local registry into
 `~/.cargo/registry/src/-<hash>/`, one directory per registry path, and never
@@ -96,12 +98,8 @@ Only once the tag's pipeline has succeeded (`ci_wait` with the tag's
 commit): it runs both test tiers and the doctests on every platform, and
 crates.io takes no version back.
 
-A `third_party` crate goes out only when it changed, with its own version
-bumped, before the zeughaus workspace:
-
-```bash
-(cd third_party && cargo publish -p zeughaus-<crate>)
-```
+When the kraxn version the root `Cargo.toml` names is not on crates.io yet,
+publish it from the kraxn repository first, before the zeughaus workspace.
 
 Then the workspace, in dependency order:
 

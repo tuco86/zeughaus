@@ -25,14 +25,14 @@ iced 0.14 (Rust)
 ## Product Purpose
 
 Zeughaus is a visual dataflow workbench and the place its users run and watch
-their work: node graphs executed by headless runners, terminals multiplexed
-by those runners, and a CI that schedules pipelines onto the same runners.
+their work: node graphs executed on their hosts, terminals those hosts keep
+for every editor, and a CI that schedules pipelines onto the same hosts.
 Success is that a user sees what runs where, what broke and why, and acts on
 it without leaving the editor or reaching for a shell on another host.
 
 ## Positioning
 
-One editor that is a remote view of every runner the user owns: graphs,
+One editor that is a remote view of every host the user owns: graphs,
 shells and CI live in the same tab tree, and a failed CI job is a terminal
 to debug in on the machine where it ran, not a log on a web page.
 

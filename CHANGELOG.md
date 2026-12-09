@@ -8,6 +8,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `zeughausd`, the host daemon (`zeughausd serve`). One per host, it holds
+  the host key, routes every exchange to the host's processes, keeps each
+  user's workspace and activity, and starts each user's worker
+  (`zeughausd worker`: graphs, jobs, maintenance, CI assignments, agent
+  sessions) and one shim per terminal (`zeughausd shim`) as that user. As
+  root it serves every user its `zeughausd.toml` maps (`[[allow]]` client
+  keys with `control` or `view` access, `[[ci]]` with the users a CI may
+  run as), on systemd each worker and shim in the user's own manager;
+  otherwise it serves the user it runs as. Clients on the machine find it
+  through `local.json` in its state directory.
+
+- Terminals record with kraxn. A shim holds the PTY and the terminal's log
+  in memory, outlives restarts of the daemon and the worker, and serves
+  viewers and replicas; the editor draws terminals with `iced_kraxn`. The
+  first viewer with control access holds the lease, `Ctrl+Shift+T` takes
+  it.
+
+- Routed exchanges (`zeughaus-route`). A host that cannot be dialled parks
+  exchanges at a CI, which forwards editors to it. The editor and
+  `zeughaus-cli` take this machine's socket, else a direct dial of the
+  host's announced addresses and `remotes`, else a CI, and try the direct
+  route again every 60 s.
+
+- CI: an archive of logs. The CI follows the terminal of every job and
+  agent session it starts into `log/` beside the job's record (sessions:
+  `ci/sessions/<id>/log/`) and shows them read-only to editors. A running
+  job's transcript follows its output; a copy the CI cannot replay for an
+  editor is joined at the job's terminal through its host.
+
+- `zeughaus-cli`, the command line beside the daemon: `mcp`, `ci`,
+  `claude`, `plan`, `master`, `work`, `trigger`, `hold`, `maintain`,
+  `tidy`, `release`, and `hosts` (every host with its route) and `term
+  list|dump|send|spawn`, which drive a host's terminals from a script.
+
+- `zeughausd install system`: a root daemon with the unit
+  `/etc/systemd/system/zeughausd.service`, the binaries in
+  `/usr/local/bin` and linger for every mapped user; a workstation is set
+  up by `deploy/setup-system.sh`.
+
+- `sim/`: the whole stack on podman machines behind NAT, checked by the
+  scenarios of `sim/run.sh <scenario>|all`.
+
 - Nightly repair. A repository with `nightly_repair = true` in `ci.toml`
   gets a round of tickets that run through when its nightly fails: one per
   platform the failed jobs ran on, placed there (`Runs on:
@@ -443,6 +485,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The runner is a user's worker: `zeughaus-runner` is `zeughausd`, and its
+  command-line half is `zeughaus-cli`. `trigger` and `hold` take `--host`
+  and `--user` instead of an endpoint URL.
+
+- CI: a runner is one user of a host. `ci.toml` pins hosts under
+  `[hosts.<alias>] fingerprint`, and `[runners.<name>]` names its `host`
+  and `user` instead of a `fingerprint`. `enlist.toml` has no `name` and
+  no `addresses`: the CI names the runner, and the host announces its
+  addresses. Workers enlist through their host's daemon. The enlist
+  protocol is major 15: runner and CI update together.
+
+- CI: `ci_log`, `ci_timing` and failure excerpts read the archived log, a
+  line being a run of wrapped rows; they read its last 200,000 rows.
+
+- A workspace belongs to the daemon, per user, in
+  `users/<user>/workspace.json` (version 3); a workspace file of an
+  earlier version is not read.
+
+- weida is the crates.io release `=0.1.0-alpha.21`.
+
+- The updater replaces `zeughaus-cli` beside the daemon together with the
+  editor.
+
 - CI: the nightly round skips a repository whose default branch is at the
   commit its newest nightly already passed (`[ci] <repo> nightly: <sha>
   already passed in #<n>; round skipped`): no pipeline, no status, no daily
@@ -686,6 +751,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- "Terminal / Reopen" and the archive of closed terminals on the host: a
+  terminal's log lives in its shim until the shim ends. A run keeps its
+  `exit` record and artifacts, and no `wal`.
+- The `service` install profile, `deploy/setup-service-runner.sh` and
+  `--feed-addr`: the `system` profile serves every user of a host.
+- The runner's own listener, `endpoint` file, `runner.pem` and `clients/`,
+  and the names `<name>.runner.zeughaus`: editors reach hosts through
+  their daemon.
+- The CI's `/mux` service, `zeughaus-mux` (its workspace half is
+  `zeughaus-workspace`), `zeughaus-terminal`, `iced_terminal` and the
+  wezterm crates under `third_party/`.
 - The `Job` node's `keep_on_failure` setting. A saved graph that still has
   it loads, and the row is ignored.
 - CI: the job header key `cache` has no effect any more. It still parses,

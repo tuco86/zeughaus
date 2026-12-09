@@ -5,33 +5,35 @@
 Zeughaus is a visual dataflow workbench built on iced and iced_nodegraph. A
 graph of nodes -- transforms, screen capture, SQLite schemas, LLM
 conversations, Keras models, recordings -- is edited collaboratively and
-executed by a headless runner that also multiplexes terminals for its editors.
+executed on the user's hosts: a worker per user executes the graphs, and
+each host's daemon keeps the terminals its editors share.
 
 **Architecture**: `DESIGN.md` is the one architecture document. Read it
 before changing how the processes talk to each other, how values travel, or
 how a node is configured. Everything above its "Not built" section describes
 the code as it is.
 
-**Status**: working. Editor and runner talk over weida; each runner holds and
-persists its own graphs, and editors edit them through it. Collaborative
+**Status**: working. Editors reach each host's daemon over weida; each
+user's worker holds and persists its own graphs, and editors edit them
+through it. Collaborative
 editing, live values, video feeds, subgraphs, drawn database
 schemas, Keras export, recordings and terminal panes are in use. The browser
-build of the editor compiles and edits locally (it reaches no runner yet).
+build of the editor compiles and edits locally (it reaches no host yet).
 
 ## Workspace Structure
 
 ```
 zeughaus/              # binary: the iced editor; edits the graph and views results, never executes
-zeughausd/             # binary: the host daemon; its `worker` executes the graph, owns the terminals, runs the CI jobs it is assigned and follows a release channel; `install` writes a host's profile, `update status|rollback` and `version` report and undo updates; `timeout` and `image-lock` wrap a CI job's programs
-zeughaus-cli/          # binary: the command line; `mcp` gives an agent the CI and manual job runs as tools, `ci` asks the CI from a script, `plan`/`master`/`work` are the agent sessions and work shells a worker opens, `trigger`/`hold` talk to a worker, `maintain`, `tidy`, `claude`, and `release` makes and checks signed bundles
-zeughaus-ci/           # binary: the CI service; schedules pipelines onto enlisted runners, webhook intake, manual-run uploads, stored transcripts; follows a release channel itself (`install ci`, `update`, `version`)
-zeughaus-blobs/        # artifact sets by content: manifests of files by BLAKE3 root, the CI's compressed blob store and the runners' raw caches, materialization, sweeping
-zeughaus-update/       # the self-updater both binaries share: signed manifest, fetch, preflight, install with `.previous`, trial and rollback, and the helpers of the `install` profiles (`host`)
+zeughausd/             # binary: `serve` is a host's daemon (host key, routing, the users' workspaces and activity; starts workers and shims as their users), `worker` a user's process (executes the graphs, runs jobs, maintenance, the CI jobs it is assigned and agent sessions), `shim` one terminal (PTY and kraxn recorder); `install` writes a host's profile, `update status|rollback` and `version` report and undo updates; `timeout` and `image-lock` wrap a CI job's programs
+zeughaus-cli/          # binary: the command line; `mcp` gives an agent the CI and manual job runs as tools, `ci` asks the CI from a script, `plan`/`master`/`work` are the agent sessions and work shells a worker opens, `trigger`/`hold` talk to a worker, `hosts` and `term` find hosts and drive their terminals, `maintain`, `tidy`, `claude`, and `release` makes and checks signed bundles
+zeughaus-ci/           # binary: the CI service; schedules pipelines onto enlisted runners, webhook intake, manual-run uploads, routes editors to the hosts parked at it, archives the logs of jobs and agent sessions; follows a release channel itself (`install ci`, `update`, `version`)
+zeughaus-blobs/        # artifact sets by content: manifests of files by BLAKE3 root, the CI's compressed blob store and the workers' raw caches, materialization, sweeping
+zeughaus-update/       # the self-updater zeughausd and zeughaus-ci share: signed manifest, fetch, preflight, install with `.previous`, trial and rollback, and the helpers of the `install` profiles (`host`)
 zeughaus-core/         # Ty/Typed/Value, pins, ExecutableNode/DomainPlugin, settings, scalar wire encoding, graph document types
 zeughaus-runtime/      # GraphExecutor: topology, node instances, edge cache, dirty set, async work, node errors
-zeughaus-link/         # the runner<->editor protocol over weida (graph, feed, events, snapshot, triggers, paths), the runner<->CI enlist protocol, the `/manual` upload of working-tree snapshots and the credentials both ends present
-zeughaus-mux/          # terminal mux wire model: stable ids, workspace topology, rows/deltas, bounded codec, client-side TerminalView (pure, wasm too)
-zeughaus-terminal/     # the terminal engine: PTYs over portable-pty and a pinned wezterm-term in the runner, byte-fed sessions for the CI's transcripts (native only)
+zeughaus-link/         # what travels over weida: the worker's paths (graph, feed, events, snapshot, triggers, runs, hold, projects), routing frames (`route`), the daemon's local API (`daemon`), activity, the CI view, the worker<->CI enlist protocol, the `/manual` upload of working-tree snapshots and the credentials every end presents
+zeughaus-route/        # routed exchanges: the pool of parked exchanges, the front, the parking side, splicing, kraxn dials through a route, and `client::Routes`, the route an editor or zeughaus-cli takes to a host
+zeughaus-workspace/    # a host's workspace on the wire: stable ids, tabs, groups and pane trees, the bounded codec of the `/workspace` control exchange (pure, wasm too)
 zeughaus-transform/    # plugin: 35 math/logic/string/trig nodes, constants, Display
 zeughaus-flow/         # plugin: Hold (event -> state), Button (manual event), Timer (the clock a source needs), All (fan-in)
 zeughaus-graph/        # plugin: Subgraph container and its Input/Output boundary nodes
@@ -40,63 +42,75 @@ zeughaus-llm/          # plugin: Conversation nodes against an LM Studio endpoin
 zeughaus-capture/      # plugin: Screen Capture (xdg-desktop-portal on Wayland, scrap otherwise)
 zeughaus-db/           # plugin: Database container, Table, Insert, Query, SQL; schemas drawn in the graph (SQLite)
 zeughaus-record/       # plugin: Recorder (frames + values to disk) and Player (the same dataset as a source)
-zeughaus-job/          # plugin: Job (a process in a runner-owned terminal, log per run under the state dir) and the ProcessHost trait the runner implements
-iced_terminal/         # the terminal widget: one wgpu primitive per pane, bundled ComicShannsMono Nerd Font Mono (the editor bundles the Propo variant as its UI and icon face)
-iced_tabs/             # the tab tree the workspace shell uses: runner sections, groups, drop markers; `scroll`, the thin self-hiding scrollable every editor view uses
-zeughaus-theme/        # the editor's theme: iced theme paired with a terminal colour scheme, catalogs for every widget, bundled pack, WezTerm scheme parser
-vm/win11/              # scripts: headless Windows 11 guest under QEMU/KVM, the service runner's `win11` machine (boot, toolchain, per-boot prepare.ps1); toolchain.ps1 also provisions a Windows runner host
-deploy/                # bootstrap.sh (downloads, checks and runs a build's `install <profile>`), setup-service-runner.sh, setup-sadala.sh, setup-windows.sh (the one-time part of a host); systemd user unit for the runner, desktop entry template, macos-app.sh and the bundle's Info.plist; runner/ (unit, ssh config, enlist.toml.example) and ci/ (CI unit, ci.toml.example, openbao.sh), macos/ (launchd agent), windows/ (host setup, bootstrap.ps1, maintain.toml)
-third_party/           # its own workspace: wezterm's terminal crates at the pinned revision, published as zeughaus-* packages
+zeughaus-job/          # plugin: Job (a process in a terminal of the worker's user, an exit record and artifacts per run under the state dir) and the ProcessHost trait the worker implements
+iced_tabs/             # the tab tree the workspace shell uses: host sections, groups, drop markers; `scroll`, the thin self-hiding scrollable every editor view uses
+zeughaus-theme/        # the editor's theme: iced theme paired with a terminal colour scheme, catalogs for every widget (iced_kraxn's too), bundled pack, WezTerm scheme parser
+vm/win11/              # scripts: headless Windows 11 guest under QEMU/KVM, the `win11` machine of tuco-pc's `zeughaus` runner (boot, toolchain, per-boot prepare.ps1); toolchain.ps1 also provisions a Windows runner host
+deploy/                # bootstrap.sh (downloads, checks and runs a build's `install <profile>`), setup-system.sh, setup-sadala.sh, setup-windows.sh (the one-time part of a host); zeughausd.service (the root daemon's unit), desktop/ (the user unit), the desktop entry template, macos-app.sh and the bundle's Info.plist; runner/ (ssh config, enlist.toml.example) and ci/ (CI unit, ci.toml.example, openbao.sh), macos/ (launchd agent), windows/ (host setup, bootstrap.ps1, maintain.toml)
+sim/                   # podman simulation of the stack: hosts behind NAT, a CI and a headless editor (`up.sh`, `run.sh <scenario>|all`, `down.sh`)
 omp-plugin/            # the zeughaus-ci omp plugin (skill + extension), published as the npm package @tuco86/zeughaus-omp; it asks the CI over the npm package weida (npmjs.org); fixtures/ holds the texts it shares with zeughaus-cli
 ```
 
-weida (the QUIC transport) is a git dependency on its public GitHub mirror,
-pinned to one commit (`rev` in the root `Cargo.toml`) next to the version of
-a published weida release; a newer weida is a change of that `rev`, never a
-local checkout. The node graph widget is `iced_nodegraph` from crates.io.
+weida (the QUIC transport) is a crates.io release pinned exactly in the root
+`Cargo.toml` (`=0.1.0-alpha.21`); a newer weida is a change of that pin.
+kraxn (`kraxn`, `kraxn-fs`, `kraxn-weida`, `iced_kraxn`: terminal
+recording, its stores, sessions over weida and the terminal widget) is a
+path dependency on the sibling checkout `../kraxn`, which every build needs
+beside this one. The node graph widget is `iced_nodegraph` from crates.io.
 
-Every crate of the workspace is on crates.io under the workspace version;
-`main` carries the next version with a `-dev` suffix. `RELEASING.md` is the
-release checklist, `CHANGELOG.md` the notes. `third_party/` keeps upstream
-code apart from this gate; its header in `third_party/Cargo.toml` lists the
-only changes made to it.
+Every crate of the workspace is published to crates.io under the workspace
+version; `main` carries the next version with a `-dev` suffix.
+`RELEASING.md` is the release checklist, `CHANGELOG.md` the notes.
 
 ## Running it
 
-The user's stack is installed, not run from the checkout, and updates itself:
-`sh deploy/bootstrap.sh desktop` downloads the newest `dev` build, checks the
-archive against its `SHA256SUMS` line, unpacks it and runs its
-`zeughausd install desktop`. That puts the editor and runner binaries
-into `~/.cargo/bin`, the systemd user unit `zeughausd`
-(`KillMode=process` so the shims and their shells outlive a stop, `reload` =
-SIGUSR1), a desktop entry and icon matching the editor's Wayland app id
-(icon cache and `kbuildsycoca6` refreshed) in place, writes
-`<state-dir>/update.toml` (`channel = "dev"`) and `install.toml`, then
-enables and starts or reloads the runner and restarts running editors. After
-that the runner follows `dev` by itself (see Updates below); the checkout is
-needed to run the bootstrap and to develop, not to deploy. The editor is
-started from the application menu (`Zeughaus`). Logs: `journalctl --user -u
-zeughausd`.
+The user's stack is installed, not run from the checkout, and updates itself.
+On a Linux workstation `deploy/setup-system.sh` does the root part once and
+ends in `deploy/bootstrap.sh system`, which downloads the newest `dev`
+build, checks the archive against its `SHA256SUMS` line, unpacks it and runs
+its `zeughausd install system`: `zeughausd`, `zeughaus-cli` and the editor
+into `/usr/local/bin`, the unit `/etc/systemd/system/zeughausd.service`
+(`KillMode=process`, so workers and shims outlive a stop; `reload` =
+SIGUSR1), a desktop entry and icon matching the editor's Wayland app id,
+linger for every user `/var/lib/zeughausd/zeughausd.toml` maps,
+`update.toml` (`channel = "dev"`) and `install.toml`; then it enables and
+starts or reloads the daemon. `sh deploy/bootstrap.sh desktop` is the same
+for one user without root: the binaries into `~/.cargo/bin` and the user
+unit `zeughausd`, a daemon that serves that user alone. After that the
+daemon follows `dev` by itself (see Updates below); the checkout is needed
+to run the bootstrap and to develop, not to deploy. The editor is started
+from the application menu (`Zeughaus`). Logs: `journalctl -u zeughausd`
+(`--user` for the desktop profile); a root daemon's workers and shims log to
+their user's journal.
 
 By hand, two processes, in this order:
 
 ```
-cargo run -p zeughausd -- worker # holds and executes the graphs, owns the terminals
-cargo run -p zeughaus            # editor; start as many as you like
+cargo run -p zeughausd -- serve # this user's daemon; it starts the worker (holds and executes the graphs) and the terminals' shims
+cargo run -p zeughaus           # editor; start as many as you like
 ```
 
-Never next to the installed unit: a second runner on the same state
-directory refuses to start (it holds `<state-dir>/runner.lock`).
+Never next to the installed unit: a second daemon on the same state
+directory refuses to start (`another zeughausd serves <dir>`), and so does a
+second worker on the same state directory (it holds
+`<state-dir>/runner.lock`).
 
-The runner keeps `runner.pem` and `client.pem` under the state directory
-(`--state-dir`, `ZEUGHAUS_STATE_DIR`, else `~/.local/state/zeughaus`), its
-graphs in `graphs/<id>.zgh` (one file per top-level graph) and its pinned URL
-in `endpoint`. An editor dials the runner of its own state directory through
-that file and every URL in `remotes = [..]` of `<state-dir>/zeughaus.toml`
-(CIs are listed next to them as `ci = [..]`);
-a remote editor also needs `client.pem` copied into the remote runner's
-`clients/` directory and its own state directory. An editor without a
-runner edits a local scratch graph and shows no values.
+A user's daemon keeps `host.pem`, `local.json`, its socket `sock`,
+`zeughausd.toml` and `users/<user>/workspace.json` in
+`<state-dir>/zeughausd/`; a root daemon keeps them in `/var/lib/zeughausd`
+and its socket in `/run/zeughausd/sock`. The user's state directory
+(`--state-dir`, `ZEUGHAUS_STATE_DIR`, else `~/.local/state/zeughaus`) holds
+the worker's graphs in `graphs/<id>.zgh` (one file per top-level graph), its
+runs and `enlist.toml`, and `client.pem`, the key the user's editor and
+`zeughaus-cli` present. An editor reaches this machine's daemon through its
+`local.json`, another host directly through `remotes = [..]` of
+`<state-dir>/zeughaus.toml` (`weida://<fingerprint>@<address>/` for one of
+the daemon's `listen` addresses) or through a CI of `ci = [..]` beside it,
+which lists the hosts parked at it. An editor on another machine gets in
+through an `[[allow]]` entry of the host's `zeughausd.toml` (`key`, the
+fingerprint of that editor's `client.pem`; `user`; `access`, `control` or
+`view`), read at the daemon's start and reload. An editor without a host
+edits a local scratch graph and shows no values.
 
 In the editor: `Ctrl+Space` (on macOS also `Cmd+Shift+P`) opens the command
 palette (spawn nodes into the
@@ -110,36 +124,38 @@ own titlebar; the button in its corner moves the tab bar between the top and
 the left edge. Theme, tab bar placement and the open projects persist in
 `<state-dir>/editor.toml`; WezTerm colour schemes dropped into
 `<state-dir>/themes/` appear as themes. The tab bar holds every connected
-runner's tabs and groups without section headers (plus `Local` without a
-runner, or `Not running` for graphs no runner's workspace shows); a tab or
-group of a runner other than this machine's carries its host's glyph (the
-`device=` label of `ci.toml`: laptop, desktop, media, server). The toolbar's
-terminal, graph and folder glyphs open a shell, a graph or a group on this
-machine's runner, the choice beside each on another runner. After them the
+host's tabs and groups without section headers (plus `Local` without a
+host, or `Not running` for graphs no host's workspace shows); a tab or
+group of a host other than this machine's carries its glyph (the
+`device=` label of a runner of it in `ci.toml`: laptop, desktop, media,
+server). The toolbar's terminal, graph and folder glyphs open a shell, a
+graph or a group on this machine's host, the choice beside each on another
+host. After them the
 `Projects` section has one locked group per project the user opened (the
 search glyph beside `Projects` searches the projects on the Overview) or
-that a runner has a project group for: its header shows a terminal glyph
+that a host has a project group for: its header shows a terminal glyph
 that brings its work shell in `~/work/<origin>` to the front (dim while
-there is none: then it opens one on this machine's runner, cloning the
+there is none: then it opens one on this machine's host, cloning the
 checkout first), then the dev, nightly and release channels in the colour
 of their newest pipeline (a press opens the channel as a tab of the
 group), and its tabs are the project's Board, its work shells, its
 masters, its plan sessions and the opened channels; closing the group
-hides it until it is opened again or a new tab of it appears. A runner
+hides it until it is opened again or a new tab of it appears. A worker
 lists the projects
-(`/projects`): what the forges of `[projects]` in its `zeughaus.toml` let
-the user push to
+(`/projects`): what the forges of `[projects]` in its user's
+`zeughaus.toml` let the user push to
 (`primary`, `[[projects.forge]]` with `kind = "forgejo"`/`"github"`, `url`
 for Forgejo and `token` as an argv such as `["get-secret", "..."]`) and the
-checkouts under its work root. A chip at the right end of the status bar
+checkouts under the work root. A chip at the right end of the status bar
 (`N need you`, `M working`, `CI`, or `Notices`, with the number of notices;
 also "CI / Open page" in the palette) opens the
 Overview: `Needs you` and `Working` (agents that wait or work, tickets
 awaiting review, failed channels and sessions, running channels and
 sessions; a row's terminal docks read-only beside the list and Enter or a
 click brings its tab to the front), the projects with a search and
-`Refresh`, and each CI's runners (a runner's activity with `Reopen` for
-closed runs). A project's Board shows its channels as a rail of pipeline
+`Refresh`, and each CI's runners (under the chosen one the activity of its
+user on its host, when this editor reaches it). A project's Board shows its
+channels as a rail of pipeline
 dots over the columns PROPOSALS, REVIEW, RUNNING (the queue below a
 `queued` separator) and DONE, with the
 lanes PLANNING and STARTING between them while a ticket is planned or a
@@ -159,7 +175,7 @@ ticket until it changes), and a side column with its state, `Runs on`, links (`d
 on`, `related`, added by `#n`), the tickets it includes, its sessions and
 who holds it. The Board of a project no CI builds
 shows the plan the first CI's `[advice]` model writes for it from the
-facts the local runner gathers (the skills installed there among them;
+facts this machine's worker gathers (the skills installed there among them;
 `Ask again` asks past the CI's kept answer): a small Markdown document
 whose `# ` title and text say what the project is and where it stands,
 and whose `## ` sections are cards. A press chooses or drops a card (a
@@ -186,7 +202,7 @@ on top or at the left, tabs are dragged into and
 out of groups, onto another tab's content to split it, and a pane of a split
 tab is dragged by its grip back into the bar; a tab dropped on a tab lands
 before or after it by the half under the pointer, and the bar's empty rest
-is the end of the last runner's tabs. "Pane / Split Horizontal|Vertical" in the palette splits
+is the end of the last host's tabs. "Pane / Split Horizontal|Vertical" in the palette splits
 the focused pane with a terminal, "Pane / Close" closes it and kills its
 child (a job's terminal is only detached); `Ctrl+Shift+T` takes control of a
 terminal someone else drives, `Ctrl+Shift+C`/`V` copy and paste,
@@ -195,34 +211,34 @@ terminal someone else drives, `Ctrl+Shift+C`/`V` copy and paste,
 `Ctrl`+click opens a terminal's hyperlink. A
 `Job` node runs its
 `command` line when its `run` pin fires or it is pressed; its terminal lives
-as long as the program (the run ends with the program's exit code), every run
-keeps a timestamped WAL in `<state-dir>/runs/<id>/wal`, and every shell one
-in its shim directory. A shell or agent session whose child exits closes by
-itself (`close_on_exit` in `<state-dir>/zeughaus.toml`: `always`, the
-default, `success` or `never`); a closed one's output is archived as a run
-of its own under `runs/`, and "Terminal / Reopen <runner> / <label>" in the
-palette opens it read-only in a tab. Every terminal the runner owns is
-reported on `/activity` and as `activity` events.
-`zeughaus-cli trigger <endpoint> <node-id> [payload]` and
-`zeughaus-cli hold <endpoint> on|off` do the same from a script, against
-the endpoint URL a runner prints at start; a triggered run's terminal lands
-in that runner's locked `Triggered` group, a plan session's, a master's and
-a project's work shell in the runner's locked group of its repository's
-origin; such a group exists only while it holds a tab, and closing a tab
-there ends its run or session. A CI job's terminal is detached; its
-transcript is read through the CI.
+as long as the program (the run ends with the program's exit code) and then
+holds the finished log until it is closed, and every run keeps its `exit`
+record and artifacts in `<state-dir>/runs/<id>/`. A terminal's log lives in
+its shim's memory only: what a closed terminal showed is gone, unless it was
+a CI job or an agent session, whose log the CI archives. A shell or agent
+session whose child exits closes by itself (`close_on_exit` in
+`<state-dir>/zeughaus.toml`: `always`, the default, `success` or `never`).
+Every terminal of a user is reported on its host's `/activity`.
+`zeughaus-cli trigger [--host H] [--user U] <node-id> [payload]` and
+`zeughaus-cli hold [--host H] [--user U] on|off` do the same from a script,
+against a user's worker (this machine's host and the own user by default);
+a triggered run's terminal lands in that user's locked `Triggered` group, a
+plan session's, a master's and a project's work shell in the user's locked
+group of its repository's origin; such a group exists only while it holds a
+tab, and closing a tab there ends its run or session. A CI job's terminal
+is detached; its transcript is read through the CI.
 
 Every omp in a zeughaus terminal (`ZEUGHAUS_TERMINAL` is its id) reports
 its state through the zeughaus omp plugin as the terminal user variable
 `zeughaus_agent` (idle, working, waiting, asking, review, failed); the
-runner reports it with the terminal's activity and drops it once the omp
+host's daemon reports it with the terminal's activity and drops it once the omp
 process is gone. The tab shows it as a glyph of its role (person: the
 user's own session, lightbulb: plan session, rocket: master) in the
 state's colour. The plugin also draws `#12` and `#weida-12` in an agent's
 replies as `zeughaus-ticket:` links (with omp's extension reply renderers
-on); picking one sets the user variable `zeughaus_show`, which the runner
-passes on as an ordered terminal event, and the editor that drives the
-terminal (or, without a driver, looks at it) opens that ticket's popout.
+on); picking one sets the user variable `zeughaus_show`, which the editor
+finds in the terminal's output: the editor that holds the terminal's lease
+(or a read-only view the user looks at) opens that ticket's popout.
 Commits of a session working on a ticket get `Ticket: <repo>#<n>` and
 `Omp-Session: <id>` trailers. Notices replace desktop notifications: the
 status bar's chip counts them in the colour of the worst, and the pointer
@@ -263,7 +279,7 @@ lines and the other jobs on its machine; the agent decides to wait on or
 a pipeline's time went (for each job when it was assigned, started and ended
 after the pipeline was created, its staging time and the inputs that moved
 to it) or, for one job, which lines of its output the longest pauses follow,
-from the time the terminal WAL keeps for every chunk. `run_jobs` snapshots
+from the time each row of the job's archived log got its text. `run_jobs` snapshots
 the checkout of the current directory (its commit, the changes to it and
 the untracked files that are not ignored) and the sibling checkouts its
 Cargo path dependencies point to, uploads them to the CI as git bundles
@@ -337,8 +353,8 @@ review by hand.
 
 Claims: the CI keeps who is responsible for a ticket or a pipeline as
 leased claims in `<state-dir>/ci/sessions.json` (`Book.claims`). A claim
-is held by an agent's terminal, `ZEUGHAUS_RUNNER` (the runner's enlist
-name, set in every terminal of an enlisted runner) and `ZEUGHAUS_TERMINAL`;
+is held by an agent's terminal, `ZEUGHAUS_RUNNER` (the runner's name the
+CI gave its worker, set in every terminal of that user) and `ZEUGHAUS_TERMINAL`;
 its holder's CI session names it. It lives while it is renewed within 300
 s (`ci renew`, the plugin's heartbeat every minute), and goes with its
 session's end, `ci release`, a later succeeded pipeline of its channel (a
@@ -425,7 +441,7 @@ one three days before, and while the CI is signed out; `zeughaus-cli
 claude status` says where it stands. `[advice]` (`model`, by
 default `claude-haiku-5-5`; `api`) is the
 model the CI asks with that sign-in for a bare project's advice (`CiRequest::Advise` with
-the facts an editor's runner gathered on `/projects`): it adds its
+the facts an editor's worker gathered on `/projects`): it adds its
 Forgejo, platforms, runners and repositories, keeps only settings it can
 file, and keeps the answer under `ci/advice/` until the facts or its
 configuration change; whether it can onboard the origin at all is its
@@ -485,20 +501,20 @@ which stores the plan on the ticket with `ci plan-write --ticket <n>
 --omp-session <file>` (the session file a Refine resumes) and ends the
 session. The user reviews it in the ticket's popout.
 
-A runner also runs the tasks of `<state-dir>/maintain.toml` (`[[task]]` with
+A worker also runs the tasks of `<state-dir>/maintain.toml` (`[[task]]` with
 `name`, `command` as an argv, `every_minutes` and `timeout_minutes`,
 default 30) by itself, one at a time and only while it is idle: each is a
-run without a tab (reopen it from the palette), and while it runs the runner counts as
-held, so a toolchain update never swaps files under a build. The file is read
-every minute, a symlink is fine, and without it nothing runs. A task that
-does not end with code 0 raises a notice in every connected
-editor; its log is `<state-dir>/runs/<id>/wal`.
+run in a detached terminal ("Terminal / Attach" shows it until it is
+closed), and while it runs the worker counts as held, so a toolchain update
+never swaps files under a build. The file is read every minute, a symlink is
+fine, and without it nothing runs. A task that does not end with code 0
+raises a notice in every connected editor.
 `zeughaus-cli [--state-dir D] maintain` prints each task with its last
 result and age from `<state-dir>/maintain/<name>.json`. The wohnzimmer
-runner's file is `deploy/windows/maintain.toml`, which the release's `share/`
+worker's file is `deploy/windows/maintain.toml`, which the release's `share/`
 carries and `install windows` and every update write to its state directory.
-A runner's maintenance task sees `ZEUGHAUS_STATE_DIR`, so a task
-`zeughaus-cli tidy` works on that runner's state directory. `tidy
+A maintenance task sees `ZEUGHAUS_STATE_DIR`, so a task
+`zeughaus-cli tidy` works on that worker's state directory. `tidy
 [--dry-run] [--list]` asks the CI for its repositories and keeps their
 checkouts on the host: the work checkout `~/work/<origin>` with its linked
 worktrees and the agent clones. It fetches them, fast-forwards the default
@@ -511,23 +527,24 @@ session holds and a `target/` cargo builds in are left alone. `--dry-run`
 prints `would ...` and changes nothing; `--list` prints the origins, one
 per line (exit 2 without an answer from the CI).
 
-Every terminal lives in a shim process (`zeughausd shim <dir>`, one
-per terminal under `<state-dir>/terminals/`), so shells and job runs
-survive the runner. Under a systemd user manager each shim runs in a
-transient scope of its own (`systemd-run --user --scope`): systemd-oomd
-kills whole cgroups, and then takes one terminal instead of the runner and
-every shell. `SIGUSR1` makes the runner save
-`<state-dir>/workspace.json` and `exec` its binary again; the new process
-reattaches every shim and restores tabs and splits. The editor answers
-`SIGUSR1` the same way: it saves its window size, tabs, cameras, selection,
-node sizes, palette, rename and terminal scroll-back to a restore file and
-reopens as it was (not where it was: Wayland does not let a client place
-its window).
+Every terminal lives in a shim process (`zeughausd shim`, one per terminal,
+running as its user) that holds the PTY and the terminal's kraxn recording
+in memory, so shells and job runs survive the daemon and the worker. A root
+daemon on systemd starts each shim and each worker as a transient unit of
+the user's own systemd manager (`zeughaus-shim-<n>`, `zeughaus-worker`):
+systemd-oomd kills whole cgroups, and then takes one terminal instead of the
+daemon and every shell. `SIGUSR1` makes the daemon save each user's
+`workspace.json` and `exec` its binary again; the shims and workers park at
+the new process, and tabs and splits come back with their ids. The editor
+answers `SIGUSR1` the same way: it saves its window size, tabs, cameras,
+selection, node sizes, palette, rename and terminal scroll-back to a restore
+file and reopens as it was (not where it was: Wayland does not let a client
+place its window).
 
 ### CI
 
-CI is its own process, `zeughaus-ci`, that runners enlist into; it executes
-nothing itself. On sadala (aarch64 Ubuntu) it runs as the Unix user
+CI is its own process, `zeughaus-ci`, that runners enlist into and hosts
+park at; it executes nothing itself. On sadala (aarch64 Ubuntu) it runs as the Unix user
 `zeughaus-ci` (home and state `/var/lib/zeughaus-ci`) in the user unit
 `zeughaus-ci` (`deploy/ci/zeughaus-ci.service`: `serve --listen 10.8.0.1:7444
 --hook 127.0.0.1:8686`; Caddy there forwards
@@ -539,10 +556,11 @@ secrets live in OpenBao (the CI's own in `secret/zeughaus/zeughaus`, read
 with the AppRole `zeughaus` that `deploy/ci/openbao.sh`, run on sadala,
 seals to the CI user; a job's in `secret/zeughaus/<origin>/shell`, then
 `secret/zeughaus/shell`, which the job's runner reads through a wrapped,
-single-use job token the CI hands it, and masks in the log the CI keeps).
-A runner's work shells and agent sessions start with the `shell` (and, for
-sessions, `omp`) documents of their project and the global ones in their
-environment, read with the runner user's own credentials. Its binary is
+single-use job token the CI hands it, and the job's terminal masks in its
+log). A user's pane shells start with the global `shell` document in their
+environment, its work shells and agent sessions with their project's and
+the global `shell` (and, for sessions, `omp`) documents, read with that
+user's own credentials. Its binary is
 `/var/lib/zeughaus-ci/bin/zeughaus-ci`, owned by that user, and it updates
 itself (see Updates). The wrapper
 `/usr/local/bin/zeughaus-ci` on sadala runs the binary as that user
@@ -553,33 +571,34 @@ token and every secret `ci.toml` names. `zeughaus-ci check [DIR]` and `plan
 [DIR] <push|tag> <ref>` validate a `.zeughaus-ci/` folder without a service;
 `check` also places every job when the state directory has a `ci.toml`.
 
-Five runners enlist, each with an `<state-dir>/enlist.toml`
+A runner is one user of a host. That user's worker enlists through the
+host's daemon, with an `<state-dir>/enlist.toml`
 (`deploy/runner/enlist.toml.example`: `ci` (the CI's pinned URL, the line in
-its `endpoint` file), `name`, `cpus`, `budget_gb`, `blob_cache_gb` (the
-artifact file cache, 8 by default), `addresses` (the `ip:port` pairs the
-CI announces to editors under the runner's name), and the optional tables
-`[containers]` (podman; Apple `container` on macOS, see below) and
-`[machines.<name>]` (a Windows VM)). The CI pins each one by the fingerprint
-in its own `endpoint` file:
+its `endpoint` file), `cpus`, `budget_gb`, `blob_cache_gb` (the artifact
+file cache, 8 by default), and the optional tables `[containers]` (podman;
+Apple `container` on macOS, see below) and `[machines.<name>]` (a Windows
+VM)); the daemon's `zeughausd.toml` names the CI in a `[[ci]]` entry whose
+`users` hold that user. The CI pins each host by the fingerprint in the
+host's `local.json` and names its runners by host and user:
 
-| host | runner | enlisted as | installed by |
+| host | daemon | runners (user) | installed by |
 |---|---|---|---|
-| sadala | Unix user `zeughaus`, `10.8.0.1:7443`, binary in `/var/lib/zeughaus/bin` | `sadala` | `deploy/setup-sadala.sh` (also the CI) |
-| tuco-pc | user `hannes`, `10.8.0.10:7443` (a local drop-in of its unit sets `--feed-addr`) | `tuco-pc-hannes` | `sh deploy/bootstrap.sh desktop` |
-| tuco-pc | user `zeughaus` (home `/var/lib/zeughaus`, binary in `/var/lib/zeughaus/bin`), `10.8.0.10:7444`; containers, the `win11` VM | `tuco-pc`, the default runner | `deploy/setup-service-runner.sh --feed-addr 10.8.0.10:7444` |
-| atik (macOS) | launchd agent `net.doodleshnookie.zeughausd`, `10.8.0.7:7443`, log `~/Library/Logs/zeughausd.log` | `atik` | `sh deploy/bootstrap.sh macos` |
-| wohnzimmer (Windows 10, LAN `10.0.0.13`) | user `zeughaus`, boot task `zeughausd` (S4U), `10.8.0.12:7443`, state and log `C:\zeughaus\state` (`runner.log`) | `wohnzimmer`, `os = "windows"`, builds `windows-amd64` | `deploy/setup-windows.sh [--setup] zeughaus@10.8.0.12` |
+| sadala | root, `10.8.0.1:7443` | `sadala` (`zeughaus`) | `deploy/setup-sadala.sh` (also the CI) |
+| tuco-pc | root, `system` profile | `tuco-pc` (`zeughaus`: containers, the `win11` VM; the default runner), `tuco-pc-hannes` (`hannes`) | `deploy/setup-system.sh` |
+| atik (macOS) | launchd agent `net.doodleshnookie.zeughausd`, log `~/Library/Logs/zeughausd.log` | `atik` | `sh deploy/bootstrap.sh macos` |
+| wohnzimmer (Windows 10, LAN `10.0.0.13`) | user `zeughaus`, boot task `zeughausd` (S4U), worker state `C:\zeughaus\state`, daemon state `C:\zeughaus\state\zeughausd`, log `C:\zeughaus\state\zeughausd.log` | `wohnzimmer` (`os = "windows"`, builds `windows-amd64`) | `deploy/setup-windows.sh [--setup] zeughaus@10.8.0.12` |
 
-In `ci.toml`, `default_runner` names the runner of every job without a
-`machine` or `platform`; `[runners.<name>]` has its `fingerprint`, its
-`os` (`unix` by default, or `windows`), its
+In `ci.toml`, `[hosts.<alias>]` holds a host's `fingerprint`;
+`default_runner` names the runner of every job without a `machine` or
+`platform`; `[runners.<name>]` has its `host` and `user` (one runner per
+host and user), its `os` (`unix` by default, or `windows`), its
 `machines` (VMs it boots), `wait_minutes` (15: a job whose runner is
 offline is skipped after that, not failed), `labels` (free `key` or
 `key=value` labels; the CI adds `runner=`, `os=` and `arch=`), `sessions`
 (it may host agent sessions) and `ssh` (the destination a session uses to
-reach it). The overview lists each runner with its fingerprint, labels and
-announced addresses, and editors label and dial runners by that name
-(`<name>.runner.zeughaus`). `[platforms]` maps a platform
+reach it). The overview lists each host with its fingerprint, the addresses
+it announces, its users and whether it is parked, and each runner with its
+host, user and labels; editors find hosts there. `[platforms]` maps a platform
 name (`linux-amd64`, `darwin-arm64`, ...) to the runner or VM that builds
 it. A job header places a job: `machine = "<runner>"` runs on that runner's
 host (`.sh`, `.ps1` on a Windows runner), `machine = "<vm>"` on the VM of
@@ -589,11 +608,11 @@ the runner that lists it
 neither on the default runner's host. `image` together with `platform` runs
 the container on the platform's runner, not on the default runner; a
 platform that names a VM cannot have an image. The job sees its platform as
-`CI_PLATFORM`. A runner that
-is not in `ci.toml`, or whose host is not the configured `os`, is refused.
+`CI_PLATFORM`. A host that is not in `[hosts]`, a user of it that no runner
+names, or a runner whose host is not the configured `os` is refused.
 The Windows VM scripts (`vm/win11/`) are
-installed under `/var/lib/zeughaus/lib/vm/win11` (written by `install
-service` and again by every update) and booted and stopped by the `tuco-pc`
+installed under `/usr/local/lib/zeughausd/vm/win11` (written by `install
+system` and again by every update) and booted and stopped by the `tuco-pc`
 runner.
 
 A repository's jobs at one place share one warm workspace on their runner:
@@ -631,18 +650,17 @@ lines as text (`Log`) and lists the `[platforms]`.
 
 The Windows runner `wohnzimmer` is the living-room PC, used by someone else
 at its console. Everything of zeughaus is under `C:\zeughaus`, readable by
-its account and SYSTEM only: `bin\` (binaries and the `runner.cmd` loop the
-boot task runs), `state\`, `src\` (the `bootstrap.ps1` that
-`setup-windows.sh` uploads), `cargo\`
+its account and SYSTEM only: `bin\` (binaries and the `zeughausd.cmd` loop
+the boot task runs, which sets `ZEUGHAUS_STATE_DIR=C:\zeughaus\state`),
+`state\` (the worker's; the daemon's is `state\zeughausd\`), `src\` (the
+`bootstrap.ps1` that `setup-windows.sh` uploads), `cargo\`
 and `rustup\`. Its WireGuard tunnel `sadala` (`C:\zeughaus\wg\sadala.conf`,
 the WireGuard for Windows service) gives it `10.8.0.12`; the firewall admits
-the runner from `10.8.0.0/24` only. It runs `.ps1` jobs on its host in
-`C:\zeughaus\state\ci\work\<repo>\host`, has no containers, machines or
-shims, and updates itself like the other hosts, but only while idle (not
-held, no live run): the restart ends every terminal and the job it runs, as
-the runner exits and the boot task's `runner.cmd` loop starts the new binary
-about 5 s later. A running editor there keeps its build until it is
-reopened.
+the daemon from `10.8.0.0/24` only. It runs `.ps1` jobs on its host in the
+worker's `ci\work\<repo>\host`, has no containers or machines, and updates
+itself like the other hosts: the daemon exits and the boot task's
+`zeughausd.cmd` loop starts the new binary about 5 s later. A running
+editor there keeps its build until it is reopened.
 
 On macOS the runner's container engine is Apple's `container` (Homebrew
 formula `container`), not podman. The runner starts its system on demand
@@ -658,47 +676,48 @@ The runner offers containers only where
 
 Updates: no script builds from a checkout or copies binaries. A host is
 bootstrapped once and then follows a release channel itself.
-`deploy/bootstrap.sh <profile> [--channel C] [--feed-addr A] [--url U]`
-(`desktop`, `macos`, `service` or `ci`; channel `dev` and url
+`deploy/bootstrap.sh <profile> [--channel C] [--url U]` (`system`,
+`desktop`, `macos` or `ci`; channel `dev` and url
 `https://zeughaus.doodleshnookie.net/updates` by default) downloads the
 channel's newest build, checks the archive against its `SHA256SUMS` line,
 unpacks it and runs its `install`. It is the only download that is not
 signature-checked (it trusts HTTPS to the update host); every later update
-is. `deploy/setup-service-runner.sh --feed-addr <a>` (tuco-pc),
+is. `deploy/setup-system.sh` (a Linux workstation),
 `deploy/setup-sadala.sh [--ci-toml <file>]` (from a workstation, last) and
-`deploy/setup-windows.sh [--setup] [--feed-addr A] <ssh-host>` do a host's
-root-only or remote one-time part (packages, users, trust, units, the old
-binary's migration) and then run the bootstrap on it;
-`deploy/windows/bootstrap.ps1 [-Channel dev] [-Url ...]` is the Windows
-bootstrap. Rollout order: tuco-pc user, atik, the tuco-pc service runner,
+`deploy/setup-windows.sh [--setup] <ssh-host>` do a host's root-only or
+remote one-time part (packages, users, trust, units) and then run the
+bootstrap on it; `deploy/windows/bootstrap.ps1 [-Channel dev] [-Url ...]`
+is the Windows bootstrap. Who a daemon serves is its `zeughausd.toml`,
+written by hand before the install. Rollout order: tuco-pc, atik,
 wohnzimmer, and sadala last, so the CI keeps publishing throughout.
 
-`zeughausd [--state-dir D] install <desktop|macos|service|windows>
-[--channel C] [--feed-addr A] [--bin-dir B] [--from DIR] [--no-service]`
-writes a profile from an unpacked release (`--from`, by default the
-directory of the running binary): `desktop` is the editor and runner into
+`zeughausd [--state-dir D] install <system|desktop|macos|windows>
+[--channel C] [--bin-dir B] [--from DIR] [--no-service]` writes a profile
+from an unpacked release (`--from`, by default the directory of the running
+binary), with `zeughausd`, `zeughaus-cli` and the editor side by side in
+every one: `system` (Linux, as root) into `/usr/local/bin`, the unit
+`/etc/systemd/system/zeughausd.service`, desktop entry and icon under
+`/usr/local/share`, the VM scripts into `/usr/local/lib/zeughausd/vm/win11/`,
+`deploy/runner/ssh_config` as `/etc/ssh/ssh_config.d/zeughaus-win11.conf`,
+`loginctl enable-linger` for every user its `zeughausd.toml` maps and
+`systemctl` enable and reload or start; `desktop` (not as root) into
 `--bin-dir` (`$CARGO_HOME/bin` or `~/.cargo/bin`), the user unit, desktop
-entry and icon, `systemctl --user` enable and reload or start, SIGUSR1 to
-editors of that binary; `macos` the runner into `--bin-dir` and
-`Zeughaus.app` into `~/Applications`, the launchd agent plist (`--feed-addr`
-defaults to `10.8.0.7:7443`), `launchctl kill SIGUSR1` or `bootstrap`;
-`service` (run as the service user; `--feed-addr` required) the runner into
-`~/bin`, the VM scripts into `~/lib/vm/win11/`, `deploy/runner/ssh_config`
-into `~/.ssh/config` and the unit with the feed address; `windows` both
-executables into `--bin-dir` (required, `C:\zeughaus\bin`) and
-`maintain.toml`, with no service control (the bootstrap script stops and
-starts the task). `desktop` and `windows` refuse `--feed-addr`. Every
-profile also writes `<state-dir>/update.toml` (`channel`) and
-`<state-dir>/install.toml` (`profile`, `bin_dir`, optional `feed_addr`) and
-prints `[install] <profile> from build <n>`. The non-binary files come from
-the archive's `share/`, which holds repository files at their repository
-paths; they are not compiled in. `zeughaus-ci [--state-dir D] install ci
-[--channel C] [--from DIR] [--no-service]` does the same for the CI:
-`zeughaus-ci` into `~/bin` (`/var/lib/zeughaus-ci/bin`), its unit, restart
-or start. `zeughausd version` and `zeughaus-ci version` print
-`<version> build <n>`.
+entry and icon, `systemctl --user` enable and reload or start; `macos` into
+`--bin-dir` and `Zeughaus.app` into `~/Applications`, the launchd agent
+plist, `launchctl kill SIGUSR1` or `bootstrap`; `windows` into `--bin-dir`
+(required, `C:\zeughaus\bin`) and `maintain.toml`, with no service control
+(the bootstrap script stops and starts the task). Running editors of the
+installed binary get SIGUSR1. Every profile also writes `update.toml`
+(`channel`) and `install.toml` (`profile`, `bin_dir`) into the daemon's
+state directory and prints `[install] <profile> from build <n>`. The
+non-binary files come from the archive's `share/`, which holds repository
+files at their repository paths; they are not compiled in. `zeughaus-ci
+[--state-dir D] install ci [--channel C] [--from DIR] [--no-service]` does
+the same for the CI: `zeughaus-ci` into `~/bin` (`/var/lib/zeughaus-ci/bin`),
+its unit, restart or start. `zeughausd version` and `zeughaus-ci version`
+print `<version> build <n>`.
 
-A runner or CI follows a release channel by itself when
+A daemon or CI follows a release channel by itself when
 `<state-dir>/update.toml` exists, and every host does: `channel = "dev"`
 (`dev`, `nightly` or `release`) and optionally `url`. The CI hosts too, so
 the safety net is the checks below, not a host left out. Once a minute it
@@ -715,16 +734,18 @@ binary must then answer `<binary> version` with exactly `<version> build
 <n>` within 30 s, else the attempt fails (`the new <binary> does not start:
 ...`) and nothing is replaced. Only then it replaces itself by a rename,
 keeping the replaced file as `<binary>.previous` (`Zeughaus.app.previous` on
-macOS), and the editor installed beside it (runner only): `zeughaus` in the
-runner's directory on Linux and Windows, `~/Applications/Zeughaus.app` on
-macOS, if there is one. The CI replaces `zeughaus-ci` only and restarts by
+macOS), and what is installed beside it (daemon only): the editor
+(`zeughaus` in the daemon's directory on Linux and Windows,
+`~/Applications/Zeughaus.app` on macOS) and `zeughaus-cli`, where they are.
+The CI replaces `zeughaus-ci` only and restarts by
 `exec` of its own path with the same arguments. Every running editor of that
 copy gets `SIGUSR1` (Linux: a process whose `exe` is that file or
 `(deleted)` and that catches it; macOS: `pgrep -f` on the app's binary;
-Windows: none, editors keep their build until reopened), and the runner
-restarts the way its own `SIGUSR1` does. On Windows the runner updates only
-while idle (not held, no live run) and restarts by exiting, which the boot
-task's `runner.cmd` loop answers by starting the new binary. A failed
+Windows: none, editors keep their build until reopened), and the daemon
+restarts the way its own `SIGUSR1` does and then has each worker of the old
+build restart into the new one. On Windows the daemon restarts by exiting,
+which the boot task's `zeughausd.cmd` loop answers by starting the new
+binary. A failed
 attempt is logged as `[update] build <n>: <error>` and not tried again by
 that process.
 
@@ -734,7 +755,7 @@ Each start of an installed, unconfirmed build counts; after 120 s of running
 it is confirmed (`[update] build <n> confirmed`). The 4th start of an
 unconfirmed build puts the `.previous` files back, refuses that build until a
 newer one is published, logs `[update] build <n> did not come up 3 times; back
-to build <m>` and `exec`s the old binary (Windows: exits, and `runner.cmd`
+to build <m>` and `exec`s the old binary (Windows: exits, and `zeughausd.cmd`
 restarts it). `zeughausd [--state-dir D] update status|rollback` and
 `zeughaus-ci [--state-dir D] update status|rollback` read and undo that:
 `status` prints `following <channel> at <url>` (or `not following a channel
@@ -748,8 +769,8 @@ rewrites that profile's files (units, desktop entry, icon, VM scripts,
 `maintain.toml`) from `<state-dir>/updates/<build>/staging/`, which the
 updater keeps for the installed and the previous build; a changed unit gets
 `daemon-reload` and applies at the next start of the service, and binaries
-and service are not touched. `tuco-pc-hannes`, atik, the `tuco-pc` service
-runner, sadala (runner and CI) and wohnzimmer all have `channel = "dev"`.
+and service are not touched. tuco-pc, atik, sadala (daemon and CI) and
+wohnzimmer all have `channel = "dev"`.
 
 `zeughaus-cli release keygen <file>|bundle|stamp <build> <file>...|verify <dir>`
 makes the signing key (seed in a 0600 file, public half printed for
@@ -760,7 +781,7 @@ into finished binaries and checks a release directory.
 
 This repository is one of its repos: a push to `main`, a `v*` tag and the
 CI's nightly round (`[nightly] at = "03:00"` in its `ci.toml`) run a build
-job and a check job per platform, against the weida commit the root
+job and a check job per platform, against the weida release the root
 `Cargo.toml` pins, and post `zeughaus/<job>`
 on the commit; pushes to other branches start nothing. `build-<platform>`
 packs `zeughaus-<version>-<platform>.tar.gz` (`.zip` on Windows) into its
@@ -804,11 +825,19 @@ control socket:
 
 ```
 CARGO_TARGET_DIR=target/agent cargo build -p zeughaus --features remote -p zeughausd -p zeughaus-cli -p zeughaus-ci
-ZEUGHAUS_STATE_DIR=/tmp/zh-agent target/agent/debug/zeughausd worker
+ZEUGHAUS_STATE_DIR=/tmp/zh-agent target/agent/debug/zeughausd serve
 ZEUGHAUS_STATE_DIR=/tmp/zh-agent target/agent/debug/zeughaus --headless --control /tmp/zh-agent.sock
 target/agent/debug/zeughaus ctl /tmp/zh-agent.sock key ctrl+space
 target/agent/debug/zeughaus ctl /tmp/zh-agent.sock screenshot /tmp/shot.png
 ```
+
+The daemon serves the agent's own user, keeps its state in
+`/tmp/zh-agent/zeughausd/`, and starts its worker on `/tmp/zh-agent` and
+the shims from `target/agent/debug/zeughausd`. The editor and
+`zeughaus-cli` take `/var/lib/zeughausd/local.json` as this machine's
+daemon before `$ZEUGHAUS_STATE_DIR/zeughausd/local.json`: on a host with a
+root daemon an agent's editor reaches the user's own workspace there, not
+the agent's daemon, so there an agent works in the simulation (below).
 
 The control commands are `size`, `move X Y [MS]`, `down`, `up`,
 `click X Y [BUTTON] [MODS]`, `dblclick`, `drag X1 Y1 X2 Y2 [STEPS] [MS]`,
@@ -823,11 +852,14 @@ Signals to the agent's processes go by PID, never by name; an agent signals
 only its own.
 
 To test CI, the agent runs its own `zeughaus-ci --state-dir /tmp/zh-ci serve
---listen 127.0.0.1:7999` with a `ci.toml` that pins its agent runner's
-fingerprint (from that runner's `endpoint` file), gives the runner an
-`enlist.toml` (`ci` = the CI's `endpoint`, `name`), and lists the CI as `ci =
-[..]` in the headless editor's `zeughaus.toml`. Never against the production
-CI or its Forgejo webhook.
+--listen 127.0.0.1:7999` with a `ci.toml` that pins its agent daemon as a
+host (`[hosts.<alias>] fingerprint`, from the daemon's `local.json`) and
+names a runner of it (`[runners.<name>]` with that `host` and the agent's
+`user`), copies the editor's `client.pem` into the CI's `clients/`, adds
+`[[ci]]` with the CI's `endpoint` URL and the agent's user to the agent
+daemon's `zeughausd.toml`, gives the worker an `enlist.toml` (`ci` = the
+same URL), and lists the CI as `ci = [..]` in the headless editor's
+`zeughaus.toml`. Never against the production CI or its Forgejo webhook.
 
 When a change is finished, its gate passed and it is committed, the agent
 integrates it into the user's running stack by pushing to `main`: the CI
@@ -838,6 +870,29 @@ confirms with `zeughausd update status` on the host it can reach:
 unconfirmed build that restarts three times is rolled back by the updater
 itself. The agent does not install binaries or signal the user's processes,
 and its own processes run from `target/agent`.
+
+### Simulation
+
+`sim/` runs the whole stack on podman machines from this checkout. `sim/up.sh`
+builds `zeughaus` (with `remote`), `zeughausd`, `zeughaus-cli` and
+`zeughaus-ci` in the `.zeughaus-ci/trixie.Containerfile` toolchain image
+with the parent directory mounted, so `../kraxn` is found (`CARGO_TARGET_DIR`
+defaults to `target/sim`), and starts the machines: `ci` (`10.77.0.2:7450`)
+on the wan; `home-gw` and `work-gw`, which masquerade their LANs (`work-gw`
+refuses connections from the wan); `home-a` (`10.77.1.10`, systemd,
+`install system`, users `hannes` and `zeughaus`, `listen` 7460); `home-b`
+(`10.77.1.11`, a root daemon without systemd); `work-a` (`10.77.2.10`, a
+daemon of the user `runner` without `listen`, reached through the CI); and
+`desk` (`10.77.1.20`, a headless editor on `/tmp/zh.sock` and
+`zeughaus-cli`). The runners are `home-a-zeughaus` (the default),
+`home-a-hannes` (sessions) and `work-a-runner` (`site=work`); sessions run
+a fake omp (`ZEUGHAUS_OMP`). `sim/run.sh <scenario>|all` runs
+`sim/scenarios/<name>.sh` (`topology`, `shell`, `nat`, `users`, `job`,
+`live-transcript`, `session`, `editor`), each printing `PASS <name>`.
+`sim/down.sh` removes the machines and their state (`ZH_SIM_STATE`, by
+default `target/sim-state`) and keeps the images and the build. It needs
+rootless podman that runs systemd containers (`--systemd=always`) and the
+kernel's netkit devices; no pipeline runs it.
 
 ## Development Workflow
 
@@ -887,12 +942,13 @@ invocation per workspace at a time; long runs get a generous timeout.
   refuses with `ZeughausError::InvalidParameter`. No process matches on a
   node's type id to interpret its parameters.
 - The editor never executes and does not depend on `zeughaus-runtime`; what
-  it shows is what the runner reported.
-- Runner and editor register the same plugin list in the same order; a
-  native-only plugin is gated in the editor, not omitted from the runner.
+  it shows is what a worker reported.
+- Worker and editor register the same plugin list in the same order; a
+  native-only plugin is gated in the editor, not omitted from the worker.
 - Anything that travels between processes has one definition: graph rows in
-  `zeughaus-core::document`, runtime traffic in `zeughaus-link`, terminals
-  in `zeughaus-mux`. Changing a wire type means changing both ends in one
-  commit.
+  `zeughaus-core::document`, runtime traffic, routing frames and the
+  daemon's local API in `zeughaus-link`, the workspace in
+  `zeughaus-workspace`, terminals in kraxn. Changing a wire type means
+  changing both ends in one commit.
 - The Rust toolchain is pinned in `rust-toolchain.toml`; bumping it also
   changes the `FROM` tag of `.zeughaus-ci/trixie.Containerfile`.
