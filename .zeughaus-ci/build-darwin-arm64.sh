@@ -6,8 +6,8 @@
 # timeout_minutes = 120
 # ///
 # The darwin-arm64 release archive, built on atik's host: the editor as
-# Zeughaus.app, the daemon and the command line. publish.sh bundles the
-# archive; the updater reads the app from it. All are signed with the
+# Zeughaus.app, the daemon, the command line and the CI. publish.sh bundles
+# the archive; the updater reads the app from it. All are signed with the
 # certificate from the job's secrets, or ad-hoc in a manual run, under fixed
 # identifiers.
 set -eu
@@ -21,6 +21,7 @@ stage_dir
 stage_share deploy/macos/net.doodleshnookie.zeughausd.plist
 step sh deploy/macos-app.sh "$stage" "$triple"
 step macos_sign net.doodleshnookie.Zeughaus "$stage/Zeughaus.app"
-cp "$CARGO_TARGET_DIR/$triple/release/zeughausd" "$CARGO_TARGET_DIR/$triple/release/zeughaus-cli" "$stage/"
-step stamp_build "$CARGO_TARGET_DIR/$triple/release/zeughaus-cli" "$stage/zeughausd" "$stage/zeughaus-cli"
+release=$CARGO_TARGET_DIR/$triple/release
+cp "$release/zeughausd" "$release/zeughaus-cli" "$release/zeughaus-ci" "$stage/"
+step stamp_build "$release/zeughaus-cli" "$stage/zeughausd" "$stage/zeughaus-cli" "$stage/zeughaus-ci"
 step pack_tar

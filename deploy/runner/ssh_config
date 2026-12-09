@@ -1,4 +1,6 @@
-# The Windows guest of the runner's VM: user-mode networking forwards 2222.
+# The Windows guest of a CI user's VM: user-mode networking forwards 2222.
+# `zeughausd install system` puts this in /etc/ssh/ssh_config.d, for every
+# user's worker.
 Host win11-ci
     HostName 127.0.0.1
     Port 2222

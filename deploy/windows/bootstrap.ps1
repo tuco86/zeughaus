@@ -1,16 +1,17 @@
-# Installs the latest build of a release channel on a Windows runner host,
-# once; every later update comes from the installed runner itself.
+# Installs the latest build of a release channel on a Windows host, once;
+# every later update comes from the installed daemon itself.
 # deploy/setup-windows.sh copies this into $Root\src and runs it over ssh as
-# the runner's account.
+# the daemon's account.
 #
 #   1. the build number from <Url>/<Channel>/latest, SHA256SUMS of that
 #      build, and the windows-amd64 archive checked against its line;
 #   2. the archive unpacked into a temporary directory (tar.exe reads zip);
-#   3. the runner's boot task, its wrapper and the runner stopped;
-#   4. `zeughausd.exe install windows` of the unpacked build: both
-#      binaries into $Root\bin, maintain.toml, update.toml and install.toml
-#      in $Root\state;
-#   5. the boot task started, and a wait for the runner's endpoint file.
+#   3. the boot task, its wrapper and the daemon stopped;
+#   4. `zeughausd.exe install windows` of the unpacked build: zeughausd,
+#      zeughaus-cli and the editor into $Root\bin, update.toml and
+#      install.toml in $Root\state, maintain.toml in the worker's state
+#      directory;
+#   5. the boot task started, and a wait for the daemon's local.json.
 #
 # This is the only download that is not checked against a signature: it
 # trusts HTTPS to our own host. Every later update is checked against the
@@ -91,12 +92,12 @@ try {
         throw "the archive has no $new"
     }
 
-    # The boot task's wrapper starts the runner again whenever it exits, so the
-    # wrapper goes first; then the runner, found by its path.
-    Write-Host '[deploy] stopping the runner'
+    # The boot task's wrapper starts the daemon again whenever it exits, so
+    # the wrapper goes first; then the daemon, found by its path.
+    Write-Host '[deploy] stopping the daemon'
     Stop-ScheduledTask -TaskName 'zeughausd'
     Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" |
-        Where-Object { $_.CommandLine -like '*\bin\runner.cmd*' } |
+        Where-Object { $_.CommandLine -like '*\bin\zeughausd.cmd*' } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Get-Process -Name 'zeughausd' -ErrorAction SilentlyContinue |
         Where-Object { $_.Path -eq $exe } |
@@ -105,19 +106,20 @@ try {
     Run $new @('--state-dir', (Join-Path $Root 'state'), 'install', 'windows',
         '--bin-dir', $bin, '--channel', $Channel)
 
-    Write-Host '[deploy] starting the runner'
-    $endpoint = Join-Path $Root 'state\endpoint'
-    $before = if (Test-Path $endpoint) { (Get-Item $endpoint).LastWriteTimeUtc } else { [DateTime]::MinValue }
+    # The daemon writes local.json anew at every start, once it is bound.
+    Write-Host '[deploy] starting the daemon'
+    $local = Join-Path $Root 'state\local.json'
+    $before = if (Test-Path $local) { (Get-Item $local).LastWriteTimeUtc } else { [DateTime]::MinValue }
     Start-ScheduledTask -TaskName 'zeughausd'
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
-        if ((Test-Path $endpoint) -and (Get-Item $endpoint).LastWriteTimeUtc -gt $before) {
-            Write-Host "[deploy] serving at $((Get-Content -Raw $endpoint).Trim())"
+        if ((Test-Path $local) -and (Get-Item $local).LastWriteTimeUtc -gt $before) {
+            Write-Host "[deploy] serving: $((Get-Content -Raw $local).Trim())"
             exit 0
         }
         Start-Sleep -Seconds 1
     }
-    Write-Host "[deploy] the runner did not come up; see $(Join-Path $Root 'state\runner.log')"
+    Write-Host "[deploy] the daemon did not come up; see $(Join-Path $Root 'state\zeughausd.log')"
     exit 1
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

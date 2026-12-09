@@ -1,10 +1,11 @@
 #!/bin/sh
-# Builds the editor and the runner and wraps the editor in Zeughaus.app (macOS).
+# Builds the editor, the daemon, the command line and the CI, and wraps the
+# editor in Zeughaus.app (macOS).
 #
 #   deploy/macos-app.sh [destination [target-triple]]
 #
-# destination defaults to ~/Applications. With a target triple both are
-# built for it (`--target`).
+# destination defaults to ~/Applications. With a target triple everything
+# is built for it (`--target`).
 #
 # A macOS app has its icon and its name in the Info.plist of the bundle it
 # runs in; a plain binary has neither, which is why `cargo run` shows the
@@ -12,10 +13,10 @@
 # deploy/macos/Info.plist plus an icns that render.py draws at the ten sizes
 # iconutil wants, around a release build of the editor.
 #
-# The runner is built in the same invocation, so both binaries share one
+# The other binaries are built in the same invocation, so all share one
 # feature resolution and compile their dependencies once, as the release
-# does. The bundle holds only the editor: `zeughausd install macos`
-# installs the runner as a launchd agent.
+# does. The bundle holds only the editor: `zeughausd install macos` installs
+# the daemon as a launchd agent and zeughaus-cli beside it.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -26,12 +27,12 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
 
 say() { printf '[deploy] %s\n' "$*"; }
 
-say "building the editor, the daemon and the command line"
+say "building the editor, the daemon, the command line and the CI"
 if [ -n "$triple" ]; then
-    cargo build --locked --release --manifest-path "$root/Cargo.toml" -p zeughaus -p zeughausd -p zeughaus-cli --target "$triple"
+    cargo build --locked --release --manifest-path "$root/Cargo.toml" -p zeughaus -p zeughausd -p zeughaus-cli -p zeughaus-ci --target "$triple"
     release=${CARGO_TARGET_DIR:-$root/target}/$triple/release
 else
-    cargo build --locked --release --manifest-path "$root/Cargo.toml" -p zeughaus -p zeughausd -p zeughaus-cli
+    cargo build --locked --release --manifest-path "$root/Cargo.toml" -p zeughaus -p zeughausd -p zeughaus-cli -p zeughaus-ci
     release=${CARGO_TARGET_DIR:-$root/target}/release
 fi
 

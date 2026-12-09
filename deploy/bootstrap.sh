@@ -1,12 +1,12 @@
 #!/bin/sh
 # Installs zeughaus on this host from a release channel, once; every later
-# update comes from the installed runner (or CI) itself.
+# update comes from the installed daemon (or CI) itself.
 #
-#   sh deploy/bootstrap.sh <desktop|macos|service|ci> [--channel C] [--feed-addr A] [--url U]
-#   sh -s -- service --feed-addr A < deploy/bootstrap.sh
+#   sh deploy/bootstrap.sh <system|desktop|macos|ci> [--channel C] [--url U]
+#   sh -s -- ci < deploy/bootstrap.sh
 #
 # It reads no file of the checkout, so it also runs from stdin, as the user
-# the install is for:
+# the install is for (root for `system`):
 #
 #   1. platform from `uname`, build number from `<url>/<channel>/latest`;
 #   2. SHA256SUMS of that build, and the archive for this platform, checked
@@ -20,26 +20,26 @@
 # trusts HTTPS to our own host. Every later update is checked against the
 # key compiled into the binary installed here.
 #
-# --channel defaults to dev, --url to https://zeughaus.doodleshnookie.net/updates;
-# --feed-addr is handed to `install` (required for `service`, see
-# `zeughausd install`). The profiles `service` and `ci` use ~/state as
-# the state directory, as their units do.
+# --channel defaults to dev, --url to https://zeughaus.doodleshnookie.net/updates.
+# The profile `ci` uses ~/state as the state directory, as its unit does;
+# the others use the daemon's default (/var/lib/zeughausd as root, else
+# ~/.local/state/zeughaus/zeughausd), where `zeughausd serve` reads
+# zeughausd.toml.
 set -eu
 
 url=https://zeughaus.doodleshnookie.net/updates
 channel=dev
-feed_addr=
 profile=
 
 say() { printf '[bootstrap] %s\n' "$*"; }
 usage() {
-    printf 'usage: sh bootstrap.sh <desktop|macos|service|ci> [--channel C] [--feed-addr A] [--url U]\n' >&2
+    printf 'usage: sh bootstrap.sh <system|desktop|macos|ci> [--channel C] [--url U]\n' >&2
     exit 2
 }
 
 [ $# -ge 1 ] || usage
 case "$1" in
-desktop | macos | service | ci) profile=$1 ;;
+system | desktop | macos | ci) profile=$1 ;;
 *) usage ;;
 esac
 shift
@@ -47,7 +47,6 @@ while [ $# -gt 0 ]; do
     [ $# -ge 2 ] || usage
     case "$1" in
     --channel) channel=$2 ;;
-    --feed-addr) feed_addr=$2 ;;
     --url) url=$2 ;;
     *) usage ;;
     esac
@@ -105,13 +104,10 @@ top=$tmp/unpacked/${file%.tar.gz}
     exit 1
 }
 
-# The units of the service runner and the CI keep their state in ~/state;
-# the other profiles use the default state directory.
+# The CI's unit keeps its state in ~/state; the daemon's profiles use its
+# default state directory.
 case "$profile" in
-service | ci) set -- --state-dir "$HOME/state" install "$profile" --channel "$channel" ;;
+ci) set -- --state-dir "$HOME/state" install ci --channel "$channel" ;;
 *) set -- install "$profile" --channel "$channel" ;;
 esac
-if [ -n "$feed_addr" ]; then
-    set -- "$@" --feed-addr "$feed_addr"
-fi
 "$top/$binary" "$@"

@@ -77,16 +77,18 @@ pub fn write_rendered(files: &[Rendered]) -> Result<Vec<PathBuf>, String> {
 /// Copies the binary `from` over `to` by a rename, keeping the one it
 /// replaces as `<to>.previous`.
 pub fn install_binary(from: &Path, to: &Path) -> Result<(), String> {
-    replace_all(&[Replacement::new(
-        from.to_path_buf(),
-        to.to_path_buf(),
-        false,
-    )])
+    install_all(&[(from.to_path_buf(), to.to_path_buf())])
 }
 
-/// The same for an app bundle (a directory, copied with `ditto`).
-pub fn install_bundle(from: &Path, to: &Path) -> Result<(), String> {
-    replace_all(&[Replacement::new(from.to_path_buf(), to.to_path_buf(), true)])
+/// [`install_binary`] for every `(from, to)`, a directory (an app bundle)
+/// copied whole with `ditto`. Every copy is written before any is put in
+/// place, so a release that lacks one of them changes nothing.
+pub fn install_all(items: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let replacements: Vec<Replacement> = items
+        .iter()
+        .map(|(from, to)| Replacement::new(from.clone(), to.clone(), from.is_dir()))
+        .collect();
+    replace_all(&replacements)
 }
 
 /// The build the release at `from` was published as, from what its binary
@@ -105,18 +107,28 @@ pub fn release_build(from: &Path, product: Product) -> Result<u64, String> {
         .ok_or_else(|| format!("{} version: {}", binary.display(), text.trim()))
 }
 
-/// `systemctl --user <args>`.
+/// `systemctl --user <args>`: the manager of the user this process runs as.
 pub fn systemctl(args: &[&str]) -> Result<(), String> {
+    run_systemctl(Some("--user"), args)
+}
+
+/// `systemctl <args>`: the system manager, for a process that runs as root.
+pub fn systemctl_system(args: &[&str]) -> Result<(), String> {
+    run_systemctl(None, args)
+}
+
+fn run_systemctl(scope: Option<&str>, args: &[&str]) -> Result<(), String> {
     let output = Command::new("systemctl")
-        .arg("--user")
+        .args(scope)
         .args(args)
         .output()
         .map_err(|e| format!("cannot run systemctl: {e}"))?;
     if output.status.success() {
         Ok(())
     } else {
+        let scope = scope.map_or(String::new(), |scope| format!(" {scope}"));
         Err(format!(
-            "systemctl --user {}: {}",
+            "systemctl{scope} {}: {}",
             args.join(" "),
             crate::stderr_of(&output)
         ))
@@ -126,6 +138,19 @@ pub fn systemctl(args: &[&str]) -> Result<(), String> {
 /// Enables `unit` of the user's manager and `verb`s it (`reload` or
 /// `restart`) when it runs, else starts it. Answers what it did.
 pub fn start_or(unit: &str, verb: &str) -> Result<&'static str, String> {
+    start_with(systemctl, unit, verb)
+}
+
+/// [`start_or`] in the system manager.
+pub fn start_system_or(unit: &str, verb: &str) -> Result<&'static str, String> {
+    start_with(systemctl_system, unit, verb)
+}
+
+fn start_with(
+    systemctl: fn(&[&str]) -> Result<(), String>,
+    unit: &str,
+    verb: &str,
+) -> Result<&'static str, String> {
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", unit])?;
     if systemctl(&["is-active", "--quiet", unit]).is_ok() {
@@ -174,11 +199,12 @@ pub const INSTALL_FILE: &str = "install.toml";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallConfig {
-    /// `desktop`, `macos`, `service`, `windows` or `ci`.
+    /// `desktop`, `system`, `macos`, `windows` or `ci`.
     pub profile: String,
     /// Where the binaries were put.
     pub bin_dir: PathBuf,
-    /// The runner's `--feed-addr`, where the profile has one.
+    /// What the runners of the old architecture were started with: read so
+    /// an `install.toml` that names it still loads, never written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_addr: Option<String>,
 }

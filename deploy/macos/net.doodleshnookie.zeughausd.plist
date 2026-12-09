@@ -4,12 +4,12 @@
 <dict>
     <key>Label</key>
     <string>net.doodleshnookie.zeughausd</string>
+    <!-- Run as the user, the daemon serves that user alone; where it
+         listens is zeughausd.toml's `listen`. -->
     <key>ProgramArguments</key>
     <array>
         <string>@BINDIR@/zeughausd</string>
-        <string>worker</string>
-        <string>--feed-addr</string>
-        <string>@FEED_ADDR@</string>
+        <string>serve</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

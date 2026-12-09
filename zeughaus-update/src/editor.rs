@@ -1,6 +1,6 @@
-//! The editor installed beside the runner. It is replaced with it so that the
-//! two ends of the link always run the same build, and its running copies
-//! are asked to restart into what was installed.
+//! The editor installed beside the daemon. It is replaced with it so that
+//! the two ends of the link always run the same build, and its running
+//! copies are asked to restart into what was installed.
 
 use std::path::{Path, PathBuf};
 
@@ -8,7 +8,7 @@ use crate::replace::Replacement;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Editor {
-    /// `zeughaus` in the runner's directory.
+    /// `zeughaus` in the daemon's directory.
     Binary(PathBuf),
     /// `~/Applications/Zeughaus.app`, where `deploy/macos-app.sh` puts it.
     App(PathBuf),

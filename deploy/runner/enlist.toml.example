@@ -22,10 +22,13 @@ cpus = 12
 memory = "24g"
 
 # A machine behind this runner, named in a job's `machine` key (and in the
-# CI's `runners.<name>.machines`).
+# CI's `runners.<name>.machines`). `zeughausd install system` puts the VM's
+# scripts in /usr/local/lib/zeughausd/vm/win11 and the ssh config of its
+# guest (`win11-ci`) in /etc/ssh/ssh_config.d; `dir` holds the disk images
+# and is the user's own.
 [machines.win11]
 kind = "windows-vm"
-script = "/var/lib/zeughaus/lib/vm/win11/vm.sh"
+script = "/usr/local/lib/zeughausd/vm/win11/vm.sh"
 dir = "/var/lib/zeughaus/vm/win11"
 ssh_host = "win11-ci"
 cpus = 8

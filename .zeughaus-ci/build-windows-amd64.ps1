@@ -3,8 +3,8 @@
 # machine = "wohnzimmer"
 # timeout_minutes = 180
 # ///
-# The windows-amd64 release archive: editor, daemon and command line built
-# on the Windows runner, zipped into the job's output for publish.sh.
+# The windows-amd64 release archive: editor, daemon, command line and CI
+# built on the Windows runner, zipped into the job's output for publish.sh.
 . (Join-Path $env:CI_WORKSPACE '.zeughaus-ci\windows.ps1')
 
 # The workspace version names the archive and its top directory.
@@ -17,13 +17,13 @@ if (-not $version) {
     exit 1
 }
 
-Run 'cargo' @('build', '--locked', '--release', '-p', 'zeughaus', '-p', 'zeughausd', '-p', 'zeughaus-cli')
+Run 'cargo' @('build', '--locked', '--release', '-p', 'zeughaus', '-p', 'zeughausd', '-p', 'zeughaus-cli', '-p', 'zeughaus-ci')
 
 $name = "zeughaus-$version-windows-amd64"
 $stage = Join-Path (Join-Path $cache 'stage') $name
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-foreach ($file in 'zeughaus.exe', 'zeughausd.exe', 'zeughaus-cli.exe') {
+foreach ($file in 'zeughaus.exe', 'zeughausd.exe', 'zeughaus-cli.exe', 'zeughaus-ci.exe') {
     Copy-Item (Join-Path $env:CARGO_TARGET_DIR "release\$file") $stage
 }
 Copy-Item 'LICENSE-MIT', 'LICENSE-APACHE' $stage
@@ -33,7 +33,8 @@ $share = Join-Path $stage 'share\deploy\windows'
 New-Item -ItemType Directory -Force -Path $share | Out-Null
 Copy-Item (Join-Path $env:CI_WORKSPACE 'deploy\windows\maintain.toml') $share
 # The pipeline number is written into the staged binaries, not compiled in.
-$stamped = @((Join-Path $stage 'zeughausd.exe'), (Join-Path $stage 'zeughaus-cli.exe'))
+# The editor has no build of its own to answer `version` with.
+$stamped = @('zeughausd.exe', 'zeughaus-cli.exe', 'zeughaus-ci.exe') | ForEach-Object { Join-Path $stage $_ }
 Run (Join-Path $env:CARGO_TARGET_DIR 'release\zeughaus-cli.exe') (@('release', 'stamp', $env:CI_PIPELINE) + $stamped)
 foreach ($binary in $stamped) {
     $answer = & $binary version

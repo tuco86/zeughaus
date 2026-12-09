@@ -9,8 +9,8 @@
 # UPDATES_DIR = "/var/www/zeughaus-updates"
 # ///
 # Collects the four platform archives into one signed release bundle and
-# publishes it: to the update channel the installed runners poll (Caddy
-# serves $UPDATES_DIR under /updates/), and for nightly and tag events also as a
+# publishes it: to the update channel the installed daemons and CIs poll
+# (Caddy serves $UPDATES_DIR under /updates/), and for nightly and tag events also as a
 # GitHub release. Runs no cargo: the bundling tool is the zeughaus-cli of
 # the linux-arm64 archive, which is why this job needs sadala (aarch64).
 set -euo pipefail

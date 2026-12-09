@@ -1,17 +1,35 @@
 //! `install <profile>`: puts an unpacked release on this host as one of the
-//! ways a runner is run, and leaves `install.toml` and `update.toml` so the
-//! runner updates itself from then on.
+//! ways `zeughausd serve` is run, and leaves `install.toml` and `update.toml`
+//! in the daemon's state directory so the daemon follows the release channel
+//! from then on.
 //!
 //! ```text
-//! zeughausd [--state-dir D] install <desktop|macos|service|windows>
-//!     [--channel C] [--feed-addr A] [--bin-dir B] [--from DIR] [--no-service]
+//! zeughausd [--state-dir D] install <system|desktop|macos|windows>
+//!     [--channel C] [--bin-dir B] [--from DIR] [--no-service]
 //! ```
 //!
+//! - `system` (Linux, as root): the daemon of every user `zeughausd.toml`
+//!   maps. Binaries in `/usr/local/bin`, the system unit
+//!   `/etc/systemd/system/zeughausd.service`, the menu entry and icon under
+//!   `/usr/local/share`, the scripts of the Windows VM a CI user's worker
+//!   boots under `/usr/local/lib/zeughausd/vm/win11/` (the `script` of an
+//!   `enlist.toml` machine) and the ssh config of that VM's guest in
+//!   `/etc/ssh/ssh_config.d/zeughaus-win11.conf`; linger for every mapped
+//!   user, whose worker runs in that user's systemd manager.
+//! - `desktop` (Linux): one user's own daemon as a systemd user unit,
+//!   binaries in `~/.cargo/bin`, the menu entry and icon.
+//! - `macos`: one user's daemon as a launchd agent, `Zeughaus.app`.
+//! - `windows`: binaries in `--bin-dir`, `maintain.toml` for the worker; the
+//!   boot task (`deploy/windows/setup.ps1`) starts `zeughausd serve`.
+//!
+//! Every profile puts `zeughausd` and `zeughaus-cli` side by side: the
+//! daemon's workers start the client from there, and the updater replaces
+//! both together.
+//!
 //! A profile is three kinds of steps: the binaries, copied from the release
-//! by a rename; the files of the release's `share/`,
-//! written where the profile wants them with `@BINDIR@`, `@HOME@`,
-//! `@FEED_ADDR@` and `@LOGS@` filled in;
-//! and the service, started or reloaded. Every build the updater installs
+//! by a rename; the files of the release's `share/`, written where the
+//! profile wants them with `@BINDIR@`, `@HOME@` and `@LOGS@` filled in; and
+//! the service, started or reloaded. Every build the updater installs
 //! writes the files again from its own release ([`refresh`]); binaries and
 //! service are the updater's own business then.
 
@@ -22,19 +40,25 @@ use zeughaus_update::Product;
 use zeughaus_update::host::{self, FileStep, InstallConfig};
 
 const USAGE: &str = "usage: zeughausd [--state-dir D] install \
-<desktop|macos|service|windows> [--channel C] [--feed-addr A] [--bin-dir B] [--from DIR] \
-[--no-service]";
+<system|desktop|macos|windows> [--channel C] [--bin-dir B] [--from DIR] [--no-service]";
 
-/// The systemd user unit of the desktop and the service profile.
+/// The systemd unit of the system and the desktop profile.
 const UNIT: &str = "zeughausd.service";
 
 /// The launchd agent of the macos profile.
 const LABEL: &str = "net.doodleshnookie.zeughausd";
 
-/// The address atik's runner serves on, which its editors and the CI name.
-const MACOS_FEED_ADDR: &str = "10.8.0.7:7443";
+/// The command line client, installed beside the daemon.
+const CLI: &str = "zeughaus-cli";
 
-/// The scripts of the Windows VM a service runner boots, and their modes.
+/// The editor's binary.
+const EDITOR: &str = "zeughaus";
+
+/// The configuration `zeughausd serve` reads from its state directory when
+/// no `--config` is given, as the system unit starts it.
+const CONFIG: &str = "zeughausd.toml";
+
+/// The scripts of the Windows VM a CI user's worker boots, and their modes.
 const VM_FILES: [(&str, u32); 6] = [
     ("vm/win11/vm.sh", 0o755),
     ("vm/win11/autounattend.xml", 0o644),
@@ -46,22 +70,23 @@ const VM_FILES: [(&str, u32); 6] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Profile {
-    /// A Linux user's runner and editor: systemd user unit, desktop entry.
+    /// The root daemon of a Linux host, for every mapped user.
+    System,
+    /// A Linux user's own daemon and editor: systemd user unit, desktop
+    /// entry.
     Desktop,
-    /// A macOS user's runner and `Zeughaus.app`: launchd agent.
+    /// A macOS user's daemon and `Zeughaus.app`: launchd agent.
     Macos,
-    /// The runner of a service user (CI jobs, containers, the VM).
-    Service,
-    /// The Windows runner, started by its boot task.
+    /// The Windows daemon, started by its boot task.
     Windows,
 }
 
 impl Profile {
     fn parse(name: &str) -> Option<Profile> {
         match name {
+            "system" => Some(Profile::System),
             "desktop" => Some(Profile::Desktop),
             "macos" => Some(Profile::Macos),
-            "service" => Some(Profile::Service),
             "windows" => Some(Profile::Windows),
             _ => None,
         }
@@ -69,9 +94,9 @@ impl Profile {
 
     fn name(self) -> &'static str {
         match self {
+            Profile::System => "system",
             Profile::Desktop => "desktop",
             Profile::Macos => "macos",
-            Profile::Service => "service",
             Profile::Windows => "windows",
         }
     }
@@ -79,7 +104,7 @@ impl Profile {
     /// Whether this host is one the profile is for.
     fn fits_host(self) -> bool {
         match self {
-            Profile::Desktop | Profile::Service => cfg!(target_os = "linux"),
+            Profile::System | Profile::Desktop => cfg!(target_os = "linux"),
             Profile::Macos => cfg!(target_os = "macos"),
             Profile::Windows => cfg!(windows),
         }
@@ -89,6 +114,8 @@ impl Profile {
 /// The directories the environment names, read once so a test can give its
 /// own.
 struct Env {
+    /// `/`: the system profile writes under it.
+    root: PathBuf,
     home: PathBuf,
     /// `$XDG_CONFIG_HOME` or `~/.config`.
     config: PathBuf,
@@ -96,17 +123,22 @@ struct Env {
     data: PathBuf,
     /// `$CARGO_HOME`, where the desktop and macos binaries go by default.
     cargo_home: Option<PathBuf>,
+    /// The state directory of this user's worker, which reads
+    /// `maintain.toml` from it.
+    worker_state: PathBuf,
 }
 
 impl Env {
     fn from_process() -> Result<Env, String> {
         let home = host::home_dir()?;
         Ok(Env {
+            root: PathBuf::from("/"),
             config: host::config_home(&home),
             data: host::data_home(&home),
             cargo_home: std::env::var_os("CARGO_HOME")
                 .map(PathBuf::from)
                 .filter(|dir| dir.is_absolute()),
+            worker_state: zeughaus_link::credentials::state_dir(),
             home,
         })
     }
@@ -114,14 +146,19 @@ impl Env {
 
 /// Where a profile's files go.
 struct Dirs<'a> {
+    profile: Profile,
     env: &'a Env,
-    state: &'a Path,
     bin: &'a Path,
 }
 
 impl Dirs<'_> {
-    fn unit(&self) -> PathBuf {
-        self.env.config.join("systemd/user").join(UNIT)
+    /// The systemd unit, for the profiles that have one.
+    fn unit(&self) -> Option<PathBuf> {
+        match self.profile {
+            Profile::System => Some(self.env.root.join("etc/systemd/system").join(UNIT)),
+            Profile::Desktop => Some(self.env.config.join("systemd/user").join(UNIT)),
+            Profile::Macos | Profile::Windows => None,
+        }
     }
 
     fn plist(&self) -> PathBuf {
@@ -135,92 +172,138 @@ impl Dirs<'_> {
         self.env.home.join("Library/Logs")
     }
 
+    /// Where the menu entry and its icon go: the user's own data directory,
+    /// or the one every user's menu reads.
+    fn data(&self) -> PathBuf {
+        match self.profile {
+            Profile::System => self.env.root.join("usr/local/share"),
+            _ => self.env.data.clone(),
+        }
+    }
+
     fn desktop_entry(&self) -> PathBuf {
-        self.env
-            .data
+        self.data()
             .join("applications/net.doodleshnookie.Zeughaus.desktop")
     }
 
     fn icon(&self) -> PathBuf {
-        self.env
-            .data
+        self.data()
             .join("icons/hicolor/scalable/apps/net.doodleshnookie.Zeughaus.svg")
     }
 
     fn app(&self) -> PathBuf {
         self.env.home.join("Applications/Zeughaus.app")
     }
+
+    /// A file of the VM's scripts, at its path in the repository. Root owns
+    /// them and every user reads them: the worker that boots the VM runs as
+    /// its CI user, and the files are rewritten by the root daemon's
+    /// updater.
+    fn vm(&self, share: &str) -> PathBuf {
+        self.env.root.join("usr/local/lib/zeughausd").join(share)
+    }
+
+    /// The ssh config of the VM's guest, for every user: the worker reaches
+    /// it as `win11-ci` without a config of its own that this would
+    /// overwrite.
+    fn ssh_config(&self) -> PathBuf {
+        self.env
+            .root
+            .join("etc/ssh/ssh_config.d/zeughaus-win11.conf")
+    }
 }
 
 /// The files of the release's `share/` a profile writes, and where.
-fn file_steps(profile: Profile, dirs: &Dirs) -> Vec<FileStep> {
+fn file_steps(dirs: &Dirs) -> Vec<FileStep> {
     let step = |share, to, mode| FileStep { share, to, mode };
-    match profile {
-        Profile::Desktop => vec![
-            step("deploy/zeughausd.service", dirs.unit(), 0o644),
+    let menu = || {
+        [
             step(
                 "deploy/net.doodleshnookie.Zeughaus.desktop",
                 dirs.desktop_entry(),
                 0o644,
             ),
             step("zeughaus/assets/icon/zeughaus.svg", dirs.icon(), 0o644),
-        ],
+        ]
+    };
+    match dirs.profile {
+        Profile::System => {
+            let mut steps = vec![step(
+                "deploy/zeughausd.service",
+                dirs.unit().expect("the system profile has a unit"),
+                0o644,
+            )];
+            steps.extend(menu());
+            steps.extend(
+                VM_FILES
+                    .iter()
+                    .map(|&(share, mode)| step(share, dirs.vm(share), mode)),
+            );
+            steps.push(step("deploy/runner/ssh_config", dirs.ssh_config(), 0o644));
+            steps
+        }
+        Profile::Desktop => {
+            let mut steps = vec![step(
+                "deploy/desktop/zeughausd.service",
+                dirs.unit().expect("the desktop profile has a unit"),
+                0o644,
+            )];
+            steps.extend(menu());
+            steps
+        }
         Profile::Macos => vec![step(
             "deploy/macos/net.doodleshnookie.zeughausd.plist",
             dirs.plist(),
             0o644,
         )],
-        Profile::Service => {
-            let mut steps: Vec<FileStep> = VM_FILES
-                .iter()
-                .map(|&(share, mode)| step(share, dirs.env.home.join("lib").join(share), mode))
-                .collect();
-            steps.push(step(
-                "deploy/runner/ssh_config",
-                dirs.env.home.join(".ssh/config"),
-                0o600,
-            ));
-            steps.push(step("deploy/runner/zeughausd.service", dirs.unit(), 0o644));
-            steps
-        }
         Profile::Windows => vec![step(
             "deploy/windows/maintain.toml",
-            dirs.state.join("maintain.toml"),
+            dirs.env.worker_state.join("maintain.toml"),
             0o644,
         )],
     }
 }
 
 /// What the placeholders in a profile's files stand for.
-fn values(dirs: &Dirs, feed_addr: Option<&str>) -> Vec<(&'static str, String)> {
-    let mut values = vec![
+fn values(dirs: &Dirs) -> [(&'static str, String); 3] {
+    [
         ("@BINDIR@", dirs.bin.display().to_string()),
         ("@HOME@", dirs.env.home.display().to_string()),
         ("@LOGS@", dirs.logs().display().to_string()),
-    ];
-    if let Some(addr) = feed_addr {
-        values.push(("@FEED_ADDR@", addr.to_owned()));
-    }
-    values
+    ]
 }
 
 /// Reads and renders a profile's files without writing them.
-fn render(
-    profile: Profile,
-    dirs: &Dirs,
-    feed_addr: Option<&str>,
-    from: &Path,
-) -> Result<Vec<host::Rendered>, String> {
-    let values = values(dirs, feed_addr);
+fn render(dirs: &Dirs, from: &Path) -> Result<Vec<host::Rendered>, String> {
+    let values = values(dirs);
     let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    host::render_files(from, &file_steps(profile, dirs), &pairs)
+    host::render_files(from, &file_steps(dirs), &pairs)
+}
+
+/// The binaries of a profile: from the release at `from`, to where they go.
+fn binaries(dirs: &Dirs, from: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let mut binaries: Vec<(PathBuf, PathBuf)> = [Product::Daemon.binary(), CLI]
+        .into_iter()
+        .map(|name| {
+            let file = format!("{name}{suffix}");
+            (from.join(&file), dirs.bin.join(file))
+        })
+        .collect();
+    binaries.push(match dirs.profile {
+        Profile::Macos => (from.join("Zeughaus.app"), dirs.app()),
+        Profile::System | Profile::Desktop | Profile::Windows => {
+            let file = format!("{EDITOR}{suffix}");
+            (from.join(&file), dirs.bin.join(file))
+        }
+    });
+    binaries
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Request {
     profile: Profile,
     channel: String,
-    feed_addr: Option<String>,
     bin_dir: Option<PathBuf>,
     from: Option<PathBuf>,
     /// Leaves the service alone: for a caller that controls it itself.
@@ -233,7 +316,6 @@ fn parse(args: &[String]) -> Result<Request, String> {
     let mut request = Request {
         profile,
         channel: "dev".to_owned(),
-        feed_addr: None,
         bin_dir: None,
         from: None,
         no_service: false,
@@ -249,7 +331,6 @@ fn parse(args: &[String]) -> Result<Request, String> {
             .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
         match flag.as_str() {
             "--channel" => request.channel = value.clone(),
-            "--feed-addr" => request.feed_addr = Some(value.clone()),
             "--bin-dir" => request.bin_dir = Some(PathBuf::from(value)),
             "--from" => request.from = Some(PathBuf::from(value)),
             _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
@@ -258,7 +339,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
     Ok(request)
 }
 
-/// `install`, from the command line: answers the line to print.
+/// `install`, from the command line: answers the line to print. `state_dir`
+/// is the daemon's.
 pub fn run(args: &[String], state_dir: &Path) -> Result<String, String> {
     let request = parse(args)?;
     if !request.profile.fits_host() {
@@ -267,6 +349,18 @@ pub fn run(args: &[String], state_dir: &Path) -> Result<String, String> {
             request.profile.name(),
             std::env::consts::OS
         ));
+    }
+    // A daemon started as root serves every mapped user from the system
+    // manager; one started as a user serves that user alone.
+    let root = crate::daemon::users::is_root();
+    match request.profile {
+        Profile::System if !root => return Err("install system runs as root".into()),
+        Profile::Desktop if root => {
+            return Err(
+                "install desktop runs as the user it is for; as root, install system".into(),
+            );
+        }
+        _ => {}
     }
     let from = match request.from.clone() {
         Some(from) => from,
@@ -281,76 +375,86 @@ pub fn run(args: &[String], state_dir: &Path) -> Result<String, String> {
 
 fn install(request: &Request, state_dir: &Path, from: &Path, env: &Env) -> Result<String, String> {
     let profile = request.profile;
-    let feed_addr = match (profile, &request.feed_addr) {
-        (Profile::Service, None) => {
-            return Err("install service needs --feed-addr <host:port>".into());
-        }
-        (Profile::Macos, None) => Some(MACOS_FEED_ADDR.to_owned()),
-        (Profile::Desktop | Profile::Windows, Some(_)) => {
-            return Err(format!("install {} takes no --feed-addr", profile.name()));
-        }
-        (_, addr) => addr.clone(),
-    };
     let bin = match &request.bin_dir {
         Some(bin) => bin.clone(),
         None => match profile {
+            Profile::System => env.root.join("usr/local/bin"),
             Profile::Desktop | Profile::Macos => env
                 .cargo_home
                 .clone()
                 .unwrap_or_else(|| env.home.join(".cargo"))
                 .join("bin"),
-            Profile::Service => env.home.join("bin"),
             Profile::Windows => return Err("install windows needs --bin-dir <dir>".into()),
         },
     };
     std::fs::create_dir_all(&bin).map_err(|e| format!("cannot create {}: {e}", bin.display()))?;
     let bin = std::path::absolute(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
     let dirs = Dirs {
+        profile,
         env,
-        state: state_dir,
         bin: &bin,
     };
 
     // Everything is read before anything is written: a release that lacks a
-    // file or a binary that does not run changes nothing.
-    let files = render(profile, &dirs, feed_addr.as_deref(), from)?;
+    // file or a binary that does not run, or a configuration the daemon
+    // would refuse, changes nothing.
+    let files = render(&dirs, from)?;
+    let users = match profile {
+        Profile::System => mapped_users(state_dir)?,
+        Profile::Desktop | Profile::Macos | Profile::Windows => Vec::new(),
+    };
     let build = host::release_build(from, Product::Daemon)?;
 
-    let editor = format!("zeughaus{}", std::env::consts::EXE_SUFFIX);
-    let runner = Product::Daemon.file_name();
-    host::install_binary(&from.join(&runner), &bin.join(&runner))?;
-    match profile {
-        Profile::Desktop | Profile::Windows => {
-            host::install_binary(&from.join(&editor), &bin.join(&editor))?;
-        }
-        Profile::Macos => host::install_bundle(&from.join("Zeughaus.app"), &dirs.app())?,
-        Profile::Service => {}
-    }
+    host::install_all(&binaries(&dirs, from))?;
     let changed = host::write_rendered(&files)?;
-    after_files(profile, &dirs, &changed, true);
+    after_files(&dirs, &changed, true);
     let config = InstallConfig {
         profile: profile.name().to_owned(),
         bin_dir: bin.clone(),
-        feed_addr,
+        feed_addr: None,
     };
     host::record(state_dir, &config, &request.channel)?;
     if !request.no_service {
-        service(profile, &dirs)?;
+        service(&dirs, &users)?;
     }
     Ok(format!("[install] {} from build {build}", profile.name()))
 }
 
+/// The users `zeughausd.toml` in the daemon's state directory maps, read as
+/// the root daemon reads it. A missing file maps nobody.
+fn mapped_users(state_dir: &Path) -> Result<Vec<String>, String> {
+    use crate::daemon::{config, users};
+
+    let config = config::load(&state_dir.join(CONFIG), &config::Mode::Root, |name| {
+        users::by_name(name).is_some()
+    })?;
+    Ok(config.users())
+}
+
 /// What a written file needs besides itself. `always` on an install, where
 /// it is cheap to make sure; a refresh only reacts to what changed.
-fn after_files(profile: Profile, dirs: &Dirs, changed: &[PathBuf], always: bool) {
-    match profile {
+fn after_files(dirs: &Dirs, changed: &[PathBuf], always: bool) {
+    let menu = || {
+        always
+            || changed
+                .iter()
+                .any(|path| *path == dirs.desktop_entry() || *path == dirs.icon())
+    };
+    match dirs.profile {
         Profile::Desktop => {
-            let menu = always
-                || changed
-                    .iter()
-                    .any(|path| *path == dirs.desktop_entry() || *path == dirs.icon());
-            if menu {
-                refresh_menu(&dirs.env.data);
+            if menu() {
+                refresh_icon_cache(&dirs.data());
+                quiet(
+                    &mut Command::new("kbuildsycoca6"),
+                    "kbuildsycoca6 failed; the menu updates on next login",
+                );
+            }
+        }
+        // Root's own KDE menu cache is nobody's: the users' menus pick the
+        // entry up from /usr/local/share themselves.
+        Profile::System => {
+            if menu() {
+                refresh_icon_cache(&dirs.data());
             }
         }
         Profile::Macos => {
@@ -359,15 +463,14 @@ fn after_files(profile: Profile, dirs: &Dirs, changed: &[PathBuf], always: bool)
                 eprintln!("[install] cannot create {}: {e}", logs.display());
             }
         }
-        Profile::Service | Profile::Windows => {}
+        Profile::Windows => {}
     }
 }
 
-/// A cache some other installer left in the user's hicolor theme is trusted
-/// by Qt as long as it is valid, and it does not list this icon: the menu and
-/// the task bar then show a blank one. It is refreshed, never created; KDE's
-/// menu is rebuilt where KDE is.
-fn refresh_menu(data: &Path) {
+/// A cache some other installer left in a hicolor theme is trusted by Qt as
+/// long as it is valid, and it does not list this icon: the menu and the
+/// task bar then show a blank one. It is refreshed, never created.
+fn refresh_icon_cache(data: &Path) {
     let hicolor = data.join("icons/hicolor");
     if hicolor.join("icon-theme.cache").is_file() {
         quiet(
@@ -377,10 +480,6 @@ fn refresh_menu(data: &Path) {
             "gtk-update-icon-cache failed",
         );
     }
-    quiet(
-        &mut Command::new("kbuildsycoca6"),
-        "kbuildsycoca6 failed; the menu updates on next login",
-    );
 }
 
 /// Runs `command` for its effect: a program that is not there is fine, one
@@ -395,16 +494,35 @@ fn quiet(command: &mut Command, failed: &str) {
 }
 
 /// Starts the profile's service, or reloads it into the binary just
-/// installed, and restarts the editors that run the old one.
+/// installed, and restarts the editors that run the old one. `users` are
+/// the system profile's mapped users.
 #[cfg(unix)]
-fn service(profile: Profile, dirs: &Dirs) -> Result<(), String> {
-    match profile {
-        Profile::Desktop | Profile::Service => {
+fn service(dirs: &Dirs, users: &[String]) -> Result<(), String> {
+    match dirs.profile {
+        Profile::System => {
+            // The daemon starts each mapped user's worker and shims in that
+            // user's systemd manager, which runs without a login only with
+            // linger.
+            for user in users {
+                let output = Command::new("loginctl")
+                    .args(["enable-linger", user])
+                    .output()
+                    .map_err(|e| format!("cannot run loginctl: {e}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "loginctl enable-linger {user}: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+            }
+            let done = host::start_system_or(UNIT, "reload")?;
+            eprintln!("[install] {done} {UNIT}");
+            zeughaus_update::editor::restart_binary_editors(&dirs.bin.join(EDITOR));
+        }
+        Profile::Desktop => {
             let done = host::start_or(UNIT, "reload")?;
             eprintln!("[install] {done} {UNIT}");
-            if profile == Profile::Desktop {
-                zeughaus_update::editor::restart_binary_editors(&dirs.bin.join("zeughaus"));
-            }
+            zeughaus_update::editor::restart_binary_editors(&dirs.bin.join(EDITOR));
         }
         Profile::Macos => {
             // SAFETY: getuid cannot fail.
@@ -444,14 +562,14 @@ fn service(profile: Profile, dirs: &Dirs) -> Result<(), String> {
 /// The Windows profile's boot task is stopped and started by the bootstrap
 /// script; the others are refused on this host before anything runs.
 #[cfg(not(unix))]
-fn service(_: Profile, _: &Dirs) -> Result<(), String> {
+fn service(_: &Dirs, _: &[String]) -> Result<(), String> {
     Ok(())
 }
 
 /// Writes the files of the profile `install.toml` names from the release at
 /// `from`: what a new build does once, through the updater's refresh hook.
-/// Binaries and service are left alone; a changed unit applies at the next
-/// start of the service.
+/// `state_dir` is the daemon's. Binaries and service are left alone; a
+/// changed unit applies at the next start of the service.
 pub fn refresh(state_dir: &Path, from: &Path) {
     match Env::from_process() {
         Ok(env) => refresh_with(state_dir, from, &env),
@@ -470,20 +588,18 @@ fn refresh_with(state_dir: &Path, from: &Path, env: &Env) {
     };
     let Some(profile) = Profile::parse(&config.profile) else {
         eprintln!(
-            "[install] {}: {:?} is no runner profile",
+            "[install] {}: {:?} is no profile of zeughausd",
             host::INSTALL_FILE,
             config.profile
         );
         return;
     };
     let dirs = Dirs {
+        profile,
         env,
-        state: state_dir,
         bin: &config.bin_dir,
     };
-    let changed = match render(profile, &dirs, config.feed_addr.as_deref(), from)
-        .and_then(|files| host::write_rendered(&files))
-    {
+    let changed = match render(&dirs, from).and_then(|files| host::write_rendered(&files)) {
         Ok(changed) => changed,
         Err(e) => {
             eprintln!("[install] {e}");
@@ -493,14 +609,17 @@ fn refresh_with(state_dir: &Path, from: &Path, env: &Env) {
     for path in &changed {
         eprintln!("[install] wrote {}", path.display());
     }
-    after_files(profile, &dirs, &changed, false);
+    after_files(&dirs, &changed, false);
     let unit_changed = changed
         .iter()
-        .any(|path| *path == dirs.unit() || *path == dirs.plist());
+        .any(|path| Some(path) == dirs.unit().as_ref() || *path == dirs.plist());
     if unit_changed {
-        if matches!(profile, Profile::Desktop | Profile::Service)
-            && let Err(e) = host::systemctl(&["daemon-reload"])
-        {
+        let reloaded = match profile {
+            Profile::System => host::systemctl_system(&["daemon-reload"]),
+            Profile::Desktop => host::systemctl(&["daemon-reload"]),
+            Profile::Macos | Profile::Windows => Ok(()),
+        };
+        if let Err(e) = reloaded {
             eprintln!("[install] {e}");
         }
         eprintln!("[install] unit changed; it applies at the next start of the service");
@@ -513,35 +632,98 @@ mod tests {
 
     fn env() -> Env {
         Env {
-            home: PathBuf::from("/var/lib/zeughaus"),
-            config: PathBuf::from("/var/lib/zeughaus/.config"),
-            data: PathBuf::from("/var/lib/zeughaus/.local/share"),
+            root: PathBuf::from("/"),
+            home: PathBuf::from("/home/u"),
+            config: PathBuf::from("/home/u/.config"),
+            data: PathBuf::from("/home/u/.local/share"),
             cargo_home: None,
+            worker_state: PathBuf::from("/home/u/.local/state/zeughaus"),
         }
     }
 
+    fn dirs<'a>(profile: Profile, env: &'a Env, bin: &'a Path) -> Dirs<'a> {
+        Dirs { profile, env, bin }
+    }
+
     #[test]
-    fn the_service_profile_puts_its_files_under_the_service_home() {
+    fn the_system_profile_puts_its_files_where_every_user_reads_them() {
         let env = env();
-        let dirs = Dirs {
-            env: &env,
-            state: Path::new("/var/lib/zeughaus/state"),
-            bin: Path::new("/var/lib/zeughaus/bin"),
-        };
-        let steps = file_steps(Profile::Service, &dirs);
+        let steps = file_steps(&dirs(Profile::System, &env, Path::new("/usr/local/bin")));
         let find = |share: &str| steps.iter().find(|step| step.share == share).unwrap();
+        assert_eq!(
+            find("deploy/zeughausd.service").to,
+            Path::new("/etc/systemd/system/zeughausd.service")
+        );
         let vm = find("vm/win11/vm.sh");
-        assert_eq!(vm.to, Path::new("/var/lib/zeughaus/lib/vm/win11/vm.sh"));
-        assert_eq!(vm.mode, 0o755);
+        assert_eq!(
+            (vm.to.as_path(), vm.mode),
+            (Path::new("/usr/local/lib/zeughausd/vm/win11/vm.sh"), 0o755)
+        );
         assert_eq!(find("vm/win11/setup.ps1").mode, 0o644);
+        // Every user's worker reads it, so it is not private to root.
         let ssh = find("deploy/runner/ssh_config");
         assert_eq!(
             (ssh.to.as_path(), ssh.mode),
-            (Path::new("/var/lib/zeughaus/.ssh/config"), 0o600)
+            (
+                Path::new("/etc/ssh/ssh_config.d/zeughaus-win11.conf"),
+                0o644
+            )
         );
         assert_eq!(
-            find("deploy/runner/zeughausd.service").to,
-            Path::new("/var/lib/zeughaus/.config/systemd/user/zeughausd.service")
+            find("deploy/net.doodleshnookie.Zeughaus.desktop").to,
+            Path::new("/usr/local/share/applications/net.doodleshnookie.Zeughaus.desktop")
+        );
+    }
+
+    #[test]
+    fn the_desktop_profile_puts_its_files_under_the_users_home() {
+        let env = env();
+        let steps = file_steps(&dirs(
+            Profile::Desktop,
+            &env,
+            Path::new("/home/u/.cargo/bin"),
+        ));
+        let find = |share: &str| steps.iter().find(|step| step.share == share).unwrap();
+        assert_eq!(
+            find("deploy/desktop/zeughausd.service").to,
+            Path::new("/home/u/.config/systemd/user/zeughausd.service")
+        );
+        assert_eq!(
+            find("zeughaus/assets/icon/zeughaus.svg").to,
+            Path::new(
+                "/home/u/.local/share/icons/hicolor/scalable/apps/net.doodleshnookie.Zeughaus.svg"
+            )
+        );
+        assert!(!steps.iter().any(|step| step.share.starts_with("vm/")));
+    }
+
+    #[test]
+    fn every_profile_puts_the_client_beside_the_daemon() {
+        let env = env();
+        let bin = Path::new("/b");
+        let from = Path::new("/r");
+        for profile in [
+            Profile::System,
+            Profile::Desktop,
+            Profile::Macos,
+            Profile::Windows,
+        ] {
+            let binaries = binaries(&dirs(profile, &env, bin), from);
+            let daemon = &binaries[0].1;
+            let cli = &binaries[1].1;
+            assert_eq!(daemon.parent(), cli.parent(), "{profile:?}");
+            assert_eq!(
+                cli.file_name().unwrap().to_string_lossy(),
+                format!("zeughaus-cli{}", std::env::consts::EXE_SUFFIX)
+            );
+        }
+        let macos = binaries(&dirs(Profile::Macos, &env, bin), from);
+        assert_eq!(
+            macos[2],
+            (
+                from.join("Zeughaus.app"),
+                env.home.join("Applications/Zeughaus.app")
+            )
         );
     }
 
@@ -553,40 +735,36 @@ mod tests {
             home: PathBuf::from("/Users/u"),
             ..env()
         };
-        let dirs = Dirs {
-            env: &env,
-            state: Path::new("/Users/u/.local/state/zeughaus"),
-            bin: Path::new("/Users/u/.cargo/bin"),
-        };
-        let values = values(&dirs, Some("10.8.0.7:7443"));
+        let values = values(&dirs(
+            Profile::Macos,
+            &env,
+            Path::new("/Users/u/.cargo/bin"),
+        ));
         let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let plist = "<string>@BINDIR@/zeughausd</string><string>@FEED_ADDR@</string>\
+        let plist = "<string>@BINDIR@/zeughausd</string><string>serve</string>\
                      <string>@LOGS@/zeughausd.log</string><string>@BINDIR@:/usr/bin</string>";
         assert_eq!(
             host::render(plist, &pairs),
-            "<string>/Users/u/.cargo/bin/zeughausd</string><string>10.8.0.7:7443</string>\
+            "<string>/Users/u/.cargo/bin/zeughausd</string><string>serve</string>\
              <string>/Users/u/Library/Logs/zeughausd.log</string>\
              <string>/Users/u/.cargo/bin:/usr/bin</string>"
         );
-        // Without a feed address its placeholder stays, visibly.
-        let values = super::values(&dirs, None);
-        let pairs: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        assert_eq!(host::render("@FEED_ADDR@", &pairs), "@FEED_ADDR@");
     }
 
     #[test]
     fn the_command_line_names_a_profile_and_its_flags() {
         let args = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
-        let request = parse(&args("service --feed-addr 10.8.0.1:7443 --channel nightly")).unwrap();
-        assert_eq!(request.profile, Profile::Service);
-        assert_eq!(request.feed_addr.as_deref(), Some("10.8.0.1:7443"));
+        let request = parse(&args("system --channel nightly --bin-dir /opt/zh")).unwrap();
+        assert_eq!(request.profile, Profile::System);
         assert_eq!(request.channel, "nightly");
+        assert_eq!(request.bin_dir.as_deref(), Some(Path::new("/opt/zh")));
         assert!(!request.no_service);
         assert_eq!(parse(&args("desktop")).unwrap().channel, "dev");
         assert!(parse(&args("desktop --no-service")).unwrap().no_service);
-        assert!(parse(&args("laptop")).is_err());
+        // The daemon listens where zeughausd.toml says.
+        assert!(parse(&args("desktop --feed-addr 10.8.0.1:7443")).is_err());
+        assert!(parse(&args("service")).is_err());
         assert!(parse(&args("desktop --channel")).is_err());
-        assert!(parse(&args("desktop --colour red")).is_err());
         assert!(parse(&[]).is_err());
     }
 
@@ -597,7 +775,8 @@ mod tests {
 
         use super::*;
 
-        /// An unpacked release and a home in one temporary directory.
+        /// An unpacked release, a root and a home in one temporary
+        /// directory.
         struct Fixture {
             root: PathBuf,
         }
@@ -609,22 +788,29 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&root);
                 let release = root.join("release");
                 std::fs::create_dir_all(&release).unwrap();
-                let runner = release.join("zeughausd");
+                let daemon = release.join("zeughausd");
                 std::fs::write(
-                    &runner,
+                    &daemon,
                     "#!/bin/sh\n[ \"$1\" = version ] && echo '1.2.3 build 42'\n",
                 )
                 .unwrap();
-                std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(release.join("zeughaus-cli"), "client").unwrap();
+                std::fs::write(release.join("zeughaus"), "editor").unwrap();
                 let fx = Fixture { root };
                 for (share, _) in VM_FILES {
                     fx.share(share, &format!("{share} body"));
                 }
-                fx.share("deploy/runner/ssh_config", "Host win11\n");
+                fx.share("deploy/runner/ssh_config", "Host win11-ci\n");
                 fx.share(
-                    "deploy/runner/zeughausd.service",
-                    "ExecStart=@BINDIR@/zeughausd --feed-addr @FEED_ADDR@\n",
+                    "deploy/zeughausd.service",
+                    "ExecStart=@BINDIR@/zeughausd serve\n",
                 );
+                fx.share(
+                    "deploy/net.doodleshnookie.Zeughaus.desktop",
+                    "Exec=@BINDIR@/zeughaus\n",
+                );
+                fx.share("zeughaus/assets/icon/zeughaus.svg", "<svg/>");
                 fx
             }
 
@@ -637,11 +823,17 @@ mod tests {
             fn env(&self) -> Env {
                 let home = self.root.join("home");
                 Env {
+                    root: self.root.join("sys"),
                     config: home.join(".config"),
                     data: home.join(".local/share"),
                     cargo_home: None,
+                    worker_state: home.join(".local/state/zeughaus"),
                     home,
                 }
+            }
+
+            fn state(&self) -> PathBuf {
+                self.root.join("sys/var/lib/zeughausd")
             }
 
             fn text(&self, relative: &str) -> String {
@@ -660,7 +852,7 @@ mod tests {
                 let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
                 install(
                     &parse(&args).unwrap(),
-                    &self.root.join("home/state"),
+                    &self.state(),
                     &self.root.join("release"),
                     &self.env(),
                 )
@@ -674,62 +866,98 @@ mod tests {
         }
 
         #[test]
-        fn the_service_profile_writes_every_file_with_its_mode() {
-            let fx = Fixture::new("service");
-            let answer = fx
-                .install("service --feed-addr 10.8.0.10:7444 --no-service")
-                .unwrap();
-            assert_eq!(answer, "[install] service from build 42");
+        fn the_system_profile_writes_every_file_with_its_mode() {
+            let fx = Fixture::new("system");
+            let answer = fx.install("system --no-service").unwrap();
+            assert_eq!(answer, "[install] system from build 42");
 
-            assert!(fx.text("home/bin/zeughausd").contains("build 42"));
-            assert_eq!(fx.mode("home/bin/zeughausd"), 0o755);
-            assert_eq!(fx.text("home/lib/vm/win11/vm.sh"), "vm/win11/vm.sh body");
-            assert_eq!(fx.mode("home/lib/vm/win11/vm.sh"), 0o755);
-            assert_eq!(fx.mode("home/lib/vm/win11/autounattend.xml"), 0o644);
-            assert_eq!(fx.text("home/.ssh/config"), "Host win11\n");
-            assert_eq!(fx.mode("home/.ssh/config"), 0o600);
-            let bin = fx.root.join("home/bin");
+            for binary in ["zeughausd", "zeughaus-cli", "zeughaus"] {
+                assert_eq!(fx.mode(&format!("sys/usr/local/bin/{binary}")), 0o755);
+            }
+            assert!(fx.text("sys/usr/local/bin/zeughausd").contains("build 42"));
+            assert_eq!(fx.text("sys/usr/local/bin/zeughaus-cli"), "client");
             assert_eq!(
-                fx.text("home/.config/systemd/user/zeughausd.service"),
-                format!(
-                    "ExecStart={}/zeughausd --feed-addr 10.8.0.10:7444\n",
-                    bin.display()
-                )
+                fx.text("sys/usr/local/lib/zeughausd/vm/win11/vm.sh"),
+                "vm/win11/vm.sh body"
             );
-            assert_eq!(fx.text("home/state/update.toml"), "channel = \"dev\"\n");
-            let config = host::load(&fx.root.join("home/state")).unwrap().unwrap();
-            assert_eq!(config.profile, "service");
+            assert_eq!(fx.mode("sys/usr/local/lib/zeughausd/vm/win11/vm.sh"), 0o755);
+            assert_eq!(
+                fx.mode("sys/usr/local/lib/zeughausd/vm/win11/autounattend.xml"),
+                0o644
+            );
+            assert_eq!(
+                fx.text("sys/etc/ssh/ssh_config.d/zeughaus-win11.conf"),
+                "Host win11-ci\n"
+            );
+            assert_eq!(
+                fx.mode("sys/etc/ssh/ssh_config.d/zeughaus-win11.conf"),
+                0o644
+            );
+            let bin = fx.root.join("sys/usr/local/bin");
+            assert_eq!(
+                fx.text("sys/etc/systemd/system/zeughausd.service"),
+                format!("ExecStart={}/zeughausd serve\n", bin.display())
+            );
+            assert_eq!(
+                fx.text("sys/usr/local/share/applications/net.doodleshnookie.Zeughaus.desktop"),
+                format!("Exec={}/zeughaus\n", bin.display())
+            );
+            assert_eq!(
+                fx.text("sys/var/lib/zeughausd/update.toml"),
+                "channel = \"dev\"\n"
+            );
+            let config = host::load(&fx.state()).unwrap().unwrap();
+            assert_eq!(config.profile, "system");
             assert_eq!(config.bin_dir, bin);
-            assert_eq!(config.feed_addr.as_deref(), Some("10.8.0.10:7444"));
+            assert_eq!(config.feed_addr, None);
         }
 
         #[test]
-        fn a_release_without_a_file_installs_nothing() {
+        fn a_release_without_a_file_or_the_client_installs_nothing() {
             let fx = Fixture::new("incomplete");
             std::fs::remove_file(fx.root.join("release/share/deploy/runner/ssh_config")).unwrap();
-            let err = fx
-                .install("service --feed-addr 10.8.0.10:7444 --no-service")
-                .unwrap_err();
+            let err = fx.install("system --no-service").unwrap_err();
             assert_eq!(err, "the release has no share/deploy/runner/ssh_config");
-            assert!(!fx.root.join("home/bin/zeughausd").exists());
-            assert!(!fx.root.join("home/state/install.toml").exists());
+            assert!(!fx.root.join("sys/usr/local/bin/zeughausd").exists());
+            assert!(!fx.state().join("install.toml").exists());
 
-            assert!(fx.install("service --no-service").is_err());
+            // The daemon is not put in place without its client.
+            fx.share("deploy/runner/ssh_config", "Host win11-ci\n");
+            std::fs::remove_file(fx.root.join("release/zeughaus-cli")).unwrap();
+            let err = fx.install("system --no-service").unwrap_err();
+            assert!(err.contains("zeughaus-cli"), "{err}");
+            assert!(!fx.root.join("sys/usr/local/bin/zeughausd").exists());
+            assert!(
+                !fx.root
+                    .join("sys/etc/systemd/system/zeughausd.service")
+                    .exists()
+            );
+        }
+
+        #[test]
+        fn a_configuration_the_daemon_would_refuse_installs_nothing() {
+            let fx = Fixture::new("config");
+            std::fs::create_dir_all(fx.state()).unwrap();
+            std::fs::write(fx.state().join(CONFIG), "listen = [\"nowhere\"]\n").unwrap();
+            let err = fx.install("system --no-service").unwrap_err();
+            assert!(err.contains("zeughausd.toml"), "{err}");
+            assert!(!fx.root.join("sys/usr/local/bin/zeughausd").exists());
         }
 
         #[test]
         fn a_new_build_rewrites_the_files_of_the_installed_profile() {
             let fx = Fixture::new("refresh");
-            fx.install("service --feed-addr 10.8.0.10:7444 --no-service")
-                .unwrap();
-            fx.share("deploy/runner/ssh_config", "Host win11\n    Port 2222\n");
-            refresh_with(
-                &fx.root.join("home/state"),
-                &fx.root.join("release"),
-                &fx.env(),
+            fx.install("system --no-service").unwrap();
+            fx.share("deploy/runner/ssh_config", "Host win11-ci\n    Port 2222\n");
+            refresh_with(&fx.state(), &fx.root.join("release"), &fx.env());
+            assert_eq!(
+                fx.text("sys/etc/ssh/ssh_config.d/zeughaus-win11.conf"),
+                "Host win11-ci\n    Port 2222\n"
             );
-            assert_eq!(fx.text("home/.ssh/config"), "Host win11\n    Port 2222\n");
-            assert_eq!(fx.mode("home/.ssh/config"), 0o600);
+            assert_eq!(
+                fx.mode("sys/etc/ssh/ssh_config.d/zeughaus-win11.conf"),
+                0o644
+            );
         }
     }
 }

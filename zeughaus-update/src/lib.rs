@@ -1,6 +1,6 @@
 //! The self-updater: a process that follows a release channel and installs
-//! what the CI publishes there. The runner and `zeughaus-ci` both use it,
-//! each for its own binary ([`Product`]).
+//! what the CI publishes there. `zeughausd serve` and `zeughaus-ci` both use
+//! it, each for its own binary ([`Product`]).
 //!
 //! `<state-dir>/update.toml` turns it on; without the file nothing is
 //! downloaded:
@@ -19,11 +19,11 @@
 //! `version` with the build it was published as, which catches one that
 //! cannot load or panics at once. Only then the binary is replaced by a
 //! rename of a file written next to it, the replaced one kept as
-//! `<binary>.previous`. A runner also replaces the editor installed beside it
-//! (`zeughaus` in the runner's directory, or `~/Applications/Zeughaus.app`
-//! on macOS), so the two always run one build, and asks running editors to
-//! restart by `SIGUSR1`. The process then restarts the way the caller's
-//! `request_restart` makes it.
+//! `<binary>.previous`. A daemon also replaces what is installed beside it
+//! ([`companion`]): the editor (`zeughaus` in the daemon's directory, or
+//! `~/Applications/Zeughaus.app` on macOS) and `zeughaus-cli`, so they all
+//! run one build, and asks running editors to restart by `SIGUSR1`. The
+//! process then restarts the way the caller's `request_restart` makes it.
 //!
 //! A build that was installed is on trial (`updates/state.json`): [`boot`]
 //! counts its starts, it is confirmed once it has run [`CONFIRM_AFTER`], and
@@ -31,6 +31,7 @@
 //! the build until a newer one is published. `update rollback` ([`command`])
 //! does the same by hand.
 
+mod companion;
 pub mod editor;
 pub mod host;
 pub mod manifest;
@@ -43,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::editor::Editor;
+use crate::companion::Companions;
 use crate::replace::{Replacement, previous_of, replace_all};
 use crate::state::{BootAction, STARTS};
 
@@ -341,9 +342,7 @@ fn boot_restore(
                 "[update] build {} did not come up {STARTS} times; back to build {}",
                 back.from, back.to
             );
-            if let Some(editor) = &back.editor {
-                editor.restart(back.from);
-            }
+            back.companions.restart(back.from);
             Ok(true)
         }
     }
@@ -355,8 +354,8 @@ struct RolledBack {
     from: u64,
     /// The build that is in place again.
     to: u64,
-    /// The editor that went back with the runner, to be restarted.
-    editor: Option<Editor>,
+    /// What went back with the daemon, its editor to be restarted.
+    companions: Companions,
 }
 
 /// Puts every `<target>.previous` back and records it: the build that was
@@ -372,15 +371,8 @@ fn roll_back(
         return Err("no previous build to go back to".into());
     }
     replace::restore(exe, false)?;
-    let editor = match product {
-        Product::Daemon => Editor::find(exe, home),
-        Product::Ci => None,
-    };
-    if let Some(editor) = &editor
-        && let Err(e) = replace::restore(editor.target(), editor.is_bundle())
-    {
-        eprintln!("[update] {e}");
-    }
+    let companions = Companions::find(product, exe, home);
+    companions.restore();
     state::modify(state_dir, |state| {
         let from = if state.installed != 0 {
             state.installed
@@ -393,7 +385,14 @@ fn roll_back(
         state.previous = 0;
         state.confirmed = true;
         state.starts = 0;
-        (true, RolledBack { from, to, editor })
+        (
+            true,
+            RolledBack {
+                from,
+                to,
+                companions,
+            },
+        )
     })
 }
 
@@ -428,9 +427,7 @@ pub fn command(
                 home().as_deref(),
                 manifest::own_build(),
             )?;
-            if let Some(editor) = &back.editor {
-                editor.restart(back.from);
-            }
+            back.companions.restart(back.from);
             let profile = host::load(state_dir).ok().flatten().map(|c| c.profile);
             Ok(format!(
                 "rolled back to build {}; restart the service to run it: {}",
@@ -574,9 +571,7 @@ impl Updater {
                     "[update] installed build {build} ({}); restarting",
                     installed.version
                 );
-                if let Some(editor) = &installed.editor {
-                    editor.restart(own);
-                }
+                installed.companions.restart(own);
                 (self.request_restart)();
             }
             Err(e) => {
@@ -642,18 +637,13 @@ impl Updater {
             &dir,
         )?;
 
-        let editor = match self.product {
-            Product::Daemon => Editor::find(&self.exe, self.home.as_deref()),
-            Product::Ci => None,
-        };
+        let companions = Companions::find(self.product, &self.exe, self.home.as_deref());
         let mut replacements = vec![Replacement::new(binary, self.exe.clone(), false)];
-        if let Some(editor) = &editor {
-            replacements.push(editor.replacement(&top));
-        }
+        replacements.extend(companions.replacements(&top));
         replace_all(&replacements)?;
         Ok(Installed {
             version: manifest.version,
-            editor,
+            companions,
         })
     }
 
@@ -677,8 +667,8 @@ impl Updater {
 /// What an update put on disk.
 struct Installed {
     version: String,
-    /// The editor that was replaced along with the runner, to be restarted.
-    editor: Option<Editor>,
+    /// What was replaced along with the daemon, its editor to be restarted.
+    companions: Companions,
 }
 
 /// The build number a `latest` file holds.
@@ -847,6 +837,7 @@ mod tests {
 
         use super::*;
 
+        use crate::editor::Editor;
         use crate::manifest::{Artifact, Manifest};
         use crate::replace::{replace_aside, restore_aside};
         use crate::state::State;
@@ -861,8 +852,8 @@ mod tests {
 
         const VERSION: &str = "1.2.3";
 
-        /// A site, a runner, an editor and a state directory in one temporary
-        /// directory that removes itself.
+        /// A site, a daemon with its editor and client, and a state
+        /// directory in one temporary directory that removes itself.
         struct Fixture {
             root: PathBuf,
         }
@@ -875,6 +866,7 @@ mod tests {
                 std::fs::create_dir_all(root.join("bin")).unwrap();
                 std::fs::write(root.join("bin/zeughausd"), "old runner").unwrap();
                 std::fs::write(root.join("bin/zeughaus"), "old editor").unwrap();
+                std::fs::write(root.join("bin/zeughaus-cli"), "old cli").unwrap();
                 let root = std::fs::canonicalize(&root).unwrap();
                 Fixture { root }
             }
@@ -896,8 +888,8 @@ mod tests {
             }
 
             /// What a platform job outputs: `zeughaus-<v>-<platform>/` with a
-            /// runner that says it is build `reports`, an editor and a
-            /// licence, packed.
+            /// daemon that says it is build `reports`, an editor, a client
+            /// and a licence, packed.
             fn archive(&self, reports: u64) -> PathBuf {
                 let stem = manifest::stem(VERSION, PLATFORM);
                 let pack = self.path("pack");
@@ -913,6 +905,7 @@ mod tests {
                 .unwrap();
                 std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
                 std::fs::write(top.join("zeughaus"), "new editor").unwrap();
+                std::fs::write(top.join("zeughaus-cli"), "new cli").unwrap();
                 std::fs::write(top.join("LICENSE-MIT"), "licence").unwrap();
                 let archive = self.path(&manifest::archive_name(VERSION, PLATFORM));
                 let packed = Command::new("tar")
@@ -988,8 +981,10 @@ mod tests {
             fn assert_untouched(&self) {
                 assert_eq!(self.text("bin/zeughausd"), "old runner");
                 assert_eq!(self.text("bin/zeughaus"), "old editor");
+                assert_eq!(self.text("bin/zeughaus-cli"), "old cli");
                 assert!(!self.path("bin/zeughausd.new").exists());
                 assert!(!self.path("bin/zeughaus.new").exists());
+                assert!(!self.path("bin/zeughaus-cli.new").exists());
             }
         }
 
@@ -1038,27 +1033,32 @@ mod tests {
 
         #[cfg(not(target_os = "macos"))]
         #[test]
-        fn the_editor_beside_the_runner_is_replaced_with_it() {
+        fn the_editor_and_client_beside_the_daemon_are_replaced_with_it() {
             let fx = Fixture::new("editor");
             fx.publish_build(7);
             let installed = fx.updater().install(7).unwrap();
             assert_eq!(fx.text("bin/zeughaus"), "new editor");
             assert_eq!(fx.text("bin/zeughaus.previous"), "old editor");
+            assert_eq!(fx.text("bin/zeughaus-cli"), "new cli");
+            assert_eq!(fx.text("bin/zeughaus-cli.previous"), "old cli");
             assert!(fx.runner_is_new());
             assert_eq!(
-                installed.editor,
+                installed.companions.editor,
                 Some(Editor::Binary(fx.path("bin/zeughaus")))
             );
             assert!(!fx.path("bin/zeughaus.new").exists());
+            assert!(!fx.path("bin/zeughaus-cli.new").exists());
 
-            // Without an editor beside it only the runner is installed.
+            // Without them beside it only the daemon is installed.
             let fx = Fixture::new("no-editor");
             std::fs::remove_file(fx.path("bin/zeughaus")).unwrap();
+            std::fs::remove_file(fx.path("bin/zeughaus-cli")).unwrap();
             fx.publish_build(7);
             let installed = fx.updater().install(7).unwrap();
-            assert_eq!(installed.editor, None);
+            assert_eq!(installed.companions, Companions::default());
             assert!(fx.runner_is_new());
             assert!(!fx.path("bin/zeughaus").exists());
+            assert!(!fx.path("bin/zeughaus-cli").exists());
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -1094,8 +1094,10 @@ mod tests {
         fn assert_untouched_after_rollback(fx: &Fixture) {
             assert_eq!(fx.text("bin/zeughausd"), "old runner");
             assert_eq!(fx.text("bin/zeughaus"), "old editor");
+            assert_eq!(fx.text("bin/zeughaus-cli"), "old cli");
             assert!(!fx.path("bin/zeughausd.previous").exists());
             assert!(!fx.path("bin/zeughaus.previous").exists());
+            assert!(!fx.path("bin/zeughaus-cli.previous").exists());
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -1156,10 +1158,7 @@ mod tests {
             let archive = fx.archive(6);
             fx.publish(7, &fx.manifest(7, &archive), &SEED, &archive);
             let err = fx.updater().install(7).err().unwrap();
-            assert!(
-                err.contains("the new zeughausd does not start"),
-                "{err}"
-            );
+            assert!(err.contains("the new zeughausd does not start"), "{err}");
             assert!(err.contains("build 6"), "{err}");
             fx.assert_untouched();
         }

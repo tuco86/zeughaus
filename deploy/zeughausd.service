@@ -1,30 +1,31 @@
 [Unit]
-Description=Zeughaus runner (executes graphs, owns the terminals)
-Documentation=file://%h/work/git.doodleshnookie.net/tuco86/zeughaus/DESIGN.md
+Description=Zeughaus host daemon (shims, workers and workspaces of every mapped user)
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-# The binary directory is filled in by `zeughausd install desktop`.
-ExecStart=@BINDIR@/zeughausd worker
-# SIGUSR1 saves the workspace and execs the binary at the same path: an
-# update the runner installed over it is picked up without touching a
-# terminal.
+# `zeughausd install system` fills in the binary directory (/usr/local/bin).
+# As root the daemon serves every user /var/lib/zeughausd/zeughausd.toml
+# maps, with its state in /var/lib/zeughausd and its socket in
+# /run/zeughausd/sock.
+ExecStart=@BINDIR@/zeughausd serve
+# SIGUSR1 saves the workspaces and execs the binary at the same path: an
+# installed update is picked up without touching a terminal or a running job.
 ExecReload=/bin/kill -USR1 $MAINPID
-# Every terminal lives in a shim this process starts, each in a transient
-# scope of its own (`systemd-run --user --scope`), so systemd-oomd takes one
-# terminal instead of the unit. Shims from before that, or started where
-# the scope could not be had, share the unit's cgroup, and the default
-# KillMode would take them down with a stop or restart; the next runner
-# reattaches them instead.
+# Workers and shims run in their users' systemd managers (`systemd-run
+# --user`); where that manager is unavailable the daemon starts them directly,
+# in this unit's cgroup. The default KillMode would take those down with a
+# stop or restart; they re-park at the next daemon instead.
 KillMode=process
-# A start that fails (the state directory held by another runner, a bind
-# error) is retried.
 Restart=on-failure
 RestartSec=3s
-
-# Shells are spawned as login shells and build their own PATH. This one only
-# has to find what the runner itself runs (sh).
-Environment=PATH=%h/.local/bin:@BINDIR@:/usr/local/bin:/usr/bin:/bin
+# /run/zeughausd holds the local socket every user's processes dial. It is
+# kept across a restart, so a shim or worker that outlives the daemon finds
+# the path again.
+RuntimeDirectory=zeughausd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

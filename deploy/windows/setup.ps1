@@ -1,16 +1,14 @@
-# One-time setup of a Windows host for a zeughaus runner, run elevated over
-# ssh as the account the runner will run as (deploy/setup-windows.sh
-# --setup). Idempotent. The toolchain is vm/win11/toolchain.ps1, run next to
-# it with -CacheRoot set to the same root.
+# One-time setup of a Windows host for zeughausd, run elevated over ssh as
+# the account the daemon will run as (deploy/setup-windows.sh --setup).
+# Idempotent. The toolchain is vm/win11/toolchain.ps1, run next to it with
+# -CacheRoot set to the same root.
 #
 # Everything lives under $Root, readable by this account and SYSTEM only:
-# bin\ (the installed binaries), state\ (the runner's state directory), src\
-# (deploy\windows\bootstrap.ps1, copied there by setup-windows.sh), cargo\
-# and rustup\.
+# bin\ (the installed binaries), state\ (the daemon's state directory, with
+# zeughausd.toml), src\ (deploy\windows\bootstrap.ps1, copied there by
+# setup-windows.sh), cargo\ and rustup\.
 param(
-    [string]$Root = 'C:\zeughaus',
-    # The runner's weida endpoint, an address on the WireGuard interface.
-    [Parameter(Mandatory = $true)][string]$FeedAddr
+    [string]$Root = 'C:\zeughaus'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -33,25 +31,26 @@ New-Item -Path HKLM:\SOFTWARE\OpenSSH -Force | Out-Null
 New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -PropertyType String -Force `
     -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" | Out-Null
 
-# Editors and the CI's relay reach the runner over WireGuard only.
+# Editors reach the daemon's listener (`listen` in zeughausd.toml) over
+# WireGuard only.
 $exe = Join-Path $Root 'bin\zeughausd.exe'
 Get-NetFirewallRule -DisplayName 'zeughausd' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 New-NetFirewallRule -DisplayName 'zeughausd' -Direction Inbound -Action Allow -Program $exe `
     -RemoteAddress 10.8.0.0/24 -Profile Any | Out-Null
 
-# The runner as a task at boot, under this account without a stored password
-# (S4U: no network credentials, which the runner does not use). Task
+# The daemon as a task at boot, under this account without a stored password
+# (S4U: no network credentials, which the daemon does not use). Task
 # Scheduler restarts a task that failed to launch, not one whose program
-# exited, and the runner exits when the WireGuard address is not up yet: the
+# exited, and the daemon exits when its listen address is not up yet: the
 # wrapper loops. It keeps one previous log beyond 10 MB.
 $state = Join-Path $Root 'state'
-$log = Join-Path $state 'runner.log'
-$wrapper = Join-Path $Root 'bin\runner.cmd'
+$log = Join-Path $state 'zeughausd.log'
+$wrapper = Join-Path $Root 'bin\zeughausd.cmd'
 Set-Content -Path $wrapper -Encoding ascii -Value @(
     '@echo off',
     ':loop',
     "for %%F in (`"$log`") do if %%~zF GTR 10485760 move /y `"$log`" `"$log.1`" >nul",
-    "`"$exe`" worker --state-dir `"$state`" --feed-addr $FeedAddr >> `"$log`" 2>&1",
+    "`"$exe`" serve --state-dir `"$state`" >> `"$log`" 2>&1",
     'ping -n 6 127.0.0.1 >nul',
     'goto loop'
 )
@@ -63,4 +62,4 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName 'zeughausd' -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings -Force | Out-Null
 
-Write-Output "set up $Root for $account, endpoint $FeedAddr"
+Write-Output "set up $Root for $account; the daemon reads $state\zeughausd.toml"

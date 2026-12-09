@@ -1,0 +1,30 @@
+[Unit]
+Description=Zeughaus daemon of this user (shims, worker, workspace)
+Documentation=file://%h/work/git.doodleshnookie.net/tuco86/zeughaus/DESIGN.md
+
+[Service]
+Type=simple
+# The binary directory is filled in by `zeughausd install desktop`. Run as a
+# user, the daemon serves that user alone, with its state in
+# ~/.local/state/zeughaus/zeughausd.
+ExecStart=@BINDIR@/zeughausd serve
+# SIGUSR1 saves the workspaces and execs the binary at the same path: an
+# update the daemon installed over it is picked up without touching a
+# terminal.
+ExecReload=/bin/kill -USR1 $MAINPID
+# The daemon starts the user's worker and every terminal's shim as processes
+# of their own, in this unit's cgroup. The default KillMode would take them
+# down with a stop or restart; they re-park at the next daemon instead.
+KillMode=process
+# A start that fails (the state directory held by another daemon, a bind
+# error) is retried.
+Restart=on-failure
+RestartSec=3s
+
+# Shells are spawned as login shells and build their own PATH. This one only
+# has to find what the daemon and its worker run themselves (sh,
+# zeughaus-cli beside the daemon).
+Environment=PATH=%h/.local/bin:@BINDIR@:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

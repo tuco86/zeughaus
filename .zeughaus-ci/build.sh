@@ -190,15 +190,16 @@ stage_share() {
     done
 }
 
-# What a Linux host installs besides the binaries: the desktop profile's
-# unit, menu entry and icon, the service runner's unit, ssh config and VM
-# scripts, and the CI's unit.
+# What a Linux host installs besides the binaries: the system profile's
+# unit, the VM scripts and the ssh config of the VM's guest, the desktop
+# profile's user unit, the menu entry and icon both profiles write, and the
+# CI's unit.
 stage_linux_share() {
     stage_share \
         deploy/zeughausd.service \
+        deploy/desktop/zeughausd.service \
         deploy/net.doodleshnookie.Zeughaus.desktop \
         zeughaus/assets/icon/zeughaus.svg \
-        deploy/runner/zeughausd.service \
         deploy/runner/ssh_config \
         deploy/ci/zeughaus-ci.service \
         vm/win11/vm.sh \
