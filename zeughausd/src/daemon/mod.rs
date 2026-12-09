@@ -149,6 +149,9 @@ fn serve(root: bool, state_dir: &Path, config_path: &Path) -> Result<(), String>
     create_state_dir(state_dir, root)?;
     let _lock = lock(state_dir)?;
     let identity = credentials::host_identity(state_dir)?;
+    // Writing the key makes the directory owner-only; a root daemon's has to
+    // stay readable, since its `local.json` is every user's way to the socket.
+    create_state_dir(state_dir, root)?;
     let fingerprint = identity
         .fingerprint()
         .map_err(|e| format!("cannot fingerprint the host identity: {e}"))?
