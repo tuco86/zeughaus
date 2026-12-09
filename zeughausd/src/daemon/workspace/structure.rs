@@ -1,21 +1,19 @@
-//! The shared workspace's structure, as the runner owns it.
+//! The structure of a user's workspace, as the daemon owns it.
 //!
-//! Pure: no sessions, no sockets. A [`TopologyCommand`] is applied to the
+//! Pure: no terminals, no sockets. A [`TopologyCommand`] is applied to the
 //! tree, the caller is told which terminals to create (through the `spawn`
 //! callback, because a split needs its terminal's id before the tree can
-//! hold it) and which to kill (returned, because the tree is updated first
-//! and the kill must not fail it), and every applied command is one
+//! hold it) and which to close (returned, because the tree is updated first
+//! and the close must not fail it), and every applied command is one
 //! revision, as is a terminal title the snapshot shows changing. The
 //! invariants live here and nowhere else: never an empty tab, groups one
-//! level deep, a locked group filled and emptied by the runner alone and
+//! level deep, a locked group filled and emptied by the host alone and
 //! present only while it holds a tab, split ratios kept away from the edges.
 //! A workspace may hold no tab at all.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::persist::{self, SavedGroup, SavedItem, SavedTab, SavedTerminal, SavedWorkspace};
-use super::{GraphSync, OwnedPlacement};
-
+use zeughaus_link::daemon::{GraphSync, Placement};
 use zeughaus_mux::codec::{MAX_GROUPS, MAX_LEAVES, MAX_TABS};
 use zeughaus_mux::workspace::{MAX_TITLE_BYTES, MAX_TREE_DEPTH, MIN_RATIO, ProfileId};
 use zeughaus_mux::{
@@ -23,6 +21,8 @@ use zeughaus_mux::{
     RunnerIncarnation, SplitId, SurfaceRef, TabId, TabSnapshot, TerminalId, TopologyCommand,
     WorkspaceItem, WorkspaceSnapshot, project_color,
 };
+
+use super::persist::{self, SavedGroup, SavedItem, SavedTab, SavedTerminal, SavedWorkspace};
 
 /// Why a tab or pane does not cross the boundary of a locked group: its
 /// tabs are the runs the runner put there, one terminal each.
@@ -84,7 +84,7 @@ struct TabPos {
 /// snapshot.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Applied {
-    /// Terminals whose panes are gone: kill their sessions.
+    /// Terminals whose panes are gone: close their shims.
     pub killed: Vec<TerminalId>,
 }
 
@@ -97,18 +97,18 @@ pub struct Workspace {
     next_group: u64,
     next_split: u64,
     next_pane: u64,
-    /// Terminals the runner started for itself (a job's process). Their
-    /// lifetime is the runner's, not a pane's: closing the pane that shows
-    /// one detaches it, only `CloseTerminal`, closing its tab in the locked
-    /// group and the runner end it.
+    /// Terminals started for the user's worker (a job's run, an agent
+    /// session) or a project's work shell. Their lifetime is not a pane's:
+    /// closing the pane that shows one detaches it, only `CloseTerminal`,
+    /// closing its tab in a locked group and whoever started it end it.
     owned: BTreeSet<TerminalId>,
     /// The subset of `owned` no pane currently shows.
     detached: BTreeSet<TerminalId>,
 }
 
 impl Workspace {
-    /// The workspace every runner starts with: no tabs. The graphs it
-    /// executes get theirs from [`Workspace::sync_graphs`].
+    /// A user's first workspace: no tabs. The worker's graphs get theirs
+    /// from [`Workspace::sync_graphs`].
     pub fn new(incarnation: RunnerIncarnation) -> Workspace {
         Workspace {
             incarnation,
@@ -123,14 +123,14 @@ impl Workspace {
         }
     }
 
-    /// Takes ownership of a terminal the runner started itself, placed as
+    /// Takes a terminal started for the worker or a project, placed as
     /// `placement` says.
-    pub fn add_owned(&mut self, terminal: TerminalId, placement: OwnedPlacement) {
+    pub fn add_owned(&mut self, terminal: TerminalId, placement: Placement) {
         self.owned.insert(terminal);
         let project = match &placement {
-            OwnedPlacement::Detached => None,
-            OwnedPlacement::Triggered => Some(None),
-            OwnedPlacement::Project(project) => Some(Some(project.as_str())),
+            Placement::Detached => None,
+            Placement::Triggered => Some(None),
+            Placement::Project(project) => Some(Some(project.as_str())),
         };
         // A run the snapshot has no room for waits detached, where a client
         // can attach it once other tabs are gone.
@@ -151,22 +151,6 @@ impl Workspace {
             self.detached.insert(terminal);
         }
         self.revision += 1;
-    }
-
-    /// Whether the runner started `terminal` for itself.
-    pub fn owns(&self, terminal: TerminalId) -> bool {
-        self.owned.contains(&terminal)
-    }
-
-    /// A tab of its own at the end of the top level, showing `terminal`
-    /// under `title`: a closed terminal's output opened for reading.
-    pub fn add_tab(&mut self, terminal: TerminalId, title: String) -> Result<(), String> {
-        self.room_for(1, 1)?;
-        let mut tab = self.new_tab(SurfaceRef::Terminal(terminal));
-        tab.title = Some(title);
-        self.items.push(Item::Tab(tab));
-        self.revision += 1;
-        Ok(())
     }
 
     /// The runner's locked group of the project at origin `project`
@@ -216,8 +200,8 @@ impl Workspace {
         }
     }
 
-    /// The structure as a restarted runner reads it back. The terminal
-    /// counter and the per-terminal records are the service's.
+    /// The structure as a restarted daemon reads it back. The terminal
+    /// counter and the per-terminal records are the registry's.
     pub fn to_saved(&self, next_terminal: u64, terminals: Vec<SavedTerminal>) -> SavedWorkspace {
         let tab = |tab: &Tab| SavedTab {
             id: tab.id,
@@ -261,9 +245,7 @@ impl Workspace {
     /// tab is not restored, the next triggered run creates it again. Graph
     /// panes stay: whether their graph still exists is the next
     /// [`Workspace::sync_graphs`]'s to say. Every owned terminal ends up
-    /// shown or detached. Only terminals in shims outlive a runner, and
-    /// shims are unix-only.
-    #[cfg(any(unix, test))]
+    /// shown or detached.
     pub fn restore(
         incarnation: RunnerIncarnation,
         saved: &SavedWorkspace,
@@ -330,9 +312,8 @@ impl Workspace {
         workspace
     }
 
-    /// Whether `terminal` belongs to this workspace: a pane shows it, or
-    /// the runner owns it.
-    #[cfg(any(unix, test))]
+    /// Whether `terminal` belongs to this workspace: a pane shows it, or it
+    /// is owned.
     pub fn knows(&self, terminal: TerminalId) -> bool {
         self.owned.contains(&terminal)
             || self
@@ -371,7 +352,7 @@ impl Workspace {
     pub fn sync_graphs(
         &mut self,
         update: &GraphSync,
-        old_names: &HashMap<u64, String>,
+        old_names: &BTreeMap<u64, String>,
         seen: &mut BTreeSet<u64>,
     ) -> bool {
         let mut changed = false;
@@ -486,9 +467,9 @@ impl Workspace {
 
     /// Applies a structural command. `spawn` creates the terminal a command
     /// needs; a failure there refuses the command and changes nothing, as
-    /// does every other refusal. `TakeControl`/`ReleaseControl` are not
-    /// structural and are refused here: the service answers them from its
-    /// lease table.
+    /// does every other refusal. `TakeControl`, `ReleaseControl`,
+    /// `ReplayRun` and `OpenProject` are not structural and are refused
+    /// here: the daemon answers them itself.
     pub fn apply(
         &mut self,
         command: &TopologyCommand,
@@ -568,7 +549,7 @@ impl Workspace {
                 return Err("not a structural command".to_owned());
             }
             TopologyCommand::OpenProject { .. } => {
-                return Err("opening a project is the mux service's".to_owned());
+                return Err("opening a project is the daemon's".to_owned());
             }
             TopologyCommand::AttachTerminal { terminal, target } => {
                 if !self.owned.contains(terminal) {
@@ -897,6 +878,24 @@ impl Workspace {
         })
     }
 
+    /// Lets go of `terminal`, whose shim is closing or gone: its pane goes
+    /// like a closed one, and it is no longer owned. Returns whether that is
+    /// a new revision.
+    pub fn remove_terminal(&mut self, terminal: TerminalId) -> bool {
+        let owned = self.owned.remove(&terminal);
+        self.detached.remove(&terminal);
+        let shown = match self.pane_of(terminal) {
+            Some(pane) => self.remove_pane(pane).is_ok(),
+            None => false,
+        };
+        if !owned && !shown {
+            return false;
+        }
+        self.drop_empty_owned();
+        self.revision += 1;
+        true
+    }
+
     /// Takes the leaf `pane` out of its tab, dropping the tab with it when
     /// it was the tab's last, and returns what the pane showed.
     fn remove_pane(&mut self, pane: PaneId) -> Result<SurfaceRef, String> {
@@ -1113,7 +1112,7 @@ fn split_leaf(
 
 /// Removes the leaf `pane`; its parent split collapses into the sibling.
 /// `None` when the node itself is the leaf and has no sibling.
-pub(super) fn remove_leaf(node: PaneNode, pane: PaneId) -> Option<PaneNode> {
+fn remove_leaf(node: PaneNode, pane: PaneId) -> Option<PaneNode> {
     match node {
         PaneNode::Leaf { pane_id, .. } if pane_id == pane => None,
         PaneNode::Leaf { .. } => Some(node),
@@ -1167,8 +1166,6 @@ fn set_ratio(node: &mut PaneNode, split: SplitId, ratio: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use zeughaus_mux::{Side, TabSlot};
 
     use super::*;
@@ -1476,7 +1473,7 @@ mod tests {
     fn an_owned_terminal_outlives_the_pane_that_showed_it() {
         let (mut ws, mut spawn) = with_tabs(1);
         let job = TerminalId(500);
-        ws.add_owned(job, OwnedPlacement::Detached);
+        ws.add_owned(job, Placement::Detached);
         assert_eq!(
             snap(&ws).detached,
             vec![DetachedTerminal {
@@ -1518,8 +1515,8 @@ mod tests {
         let mut spawn = spawner();
         let shown = TerminalId(500);
         let unshown = TerminalId(501);
-        ws.add_owned(shown, OwnedPlacement::Detached);
-        ws.add_owned(unshown, OwnedPlacement::Detached);
+        ws.add_owned(shown, Placement::Detached);
+        ws.add_owned(unshown, Placement::Detached);
         apply(
             &mut ws,
             &mut spawn,
@@ -1573,7 +1570,7 @@ mod tests {
         );
 
         let job = TerminalId(500);
-        ws.add_owned(job, OwnedPlacement::Detached);
+        ws.add_owned(job, Placement::Detached);
         apply(
             &mut ws,
             &mut spawn,
@@ -1794,8 +1791,8 @@ mod tests {
     #[test]
     fn triggered_runs_share_one_locked_group_that_nothing_moves_across() {
         let (mut ws, mut spawn) = with_tabs(1);
-        ws.add_owned(TerminalId(500), OwnedPlacement::Triggered);
-        ws.add_owned(TerminalId(501), OwnedPlacement::Triggered);
+        ws.add_owned(TerminalId(500), Placement::Triggered);
+        ws.add_owned(TerminalId(501), Placement::Triggered);
         assert_eq!(layout(&ws), ["T101", "G[T500 T501]"]);
         let locked = snap(&ws).groups().next().unwrap().clone();
         assert_eq!(
@@ -1879,7 +1876,7 @@ mod tests {
     #[test]
     fn the_locked_group_goes_with_its_last_run_and_returns_with_the_next() {
         let (mut ws, mut spawn) = with_tabs(1);
-        ws.add_owned(TerminalId(500), OwnedPlacement::Triggered);
+        ws.add_owned(TerminalId(500), Placement::Triggered);
         assert_eq!(layout(&ws), ["T101", "G[T500]"]);
 
         let before = ws.revision();
@@ -1894,7 +1891,7 @@ mod tests {
         assert_eq!(layout(&ws), ["T101"]);
         assert_eq!(snap(&ws).groups().count(), 0);
 
-        ws.add_owned(TerminalId(501), OwnedPlacement::Triggered);
+        ws.add_owned(TerminalId(501), Placement::Triggered);
         assert_eq!(layout(&ws), ["T101", "G[T501]"]);
         assert!(snap(&ws).groups().next().unwrap().locked);
     }
@@ -1902,11 +1899,11 @@ mod tests {
     #[test]
     fn project_runs_get_a_locked_group_per_repository() {
         let (mut ws, mut spawn) = with_tabs(1);
-        let project = |name: &str| OwnedPlacement::Project(name.to_owned());
+        let project = |name: &str| Placement::Project(name.to_owned());
         ws.add_owned(TerminalId(500), project("h/o/zeughaus"));
         ws.add_owned(TerminalId(501), project("h/o/zeughaus"));
         ws.add_owned(TerminalId(502), project("h/o/weida"));
-        ws.add_owned(TerminalId(503), OwnedPlacement::Triggered);
+        ws.add_owned(TerminalId(503), Placement::Triggered);
         assert_eq!(layout(&ws), ["T101", "G[T500 T501]", "G[T502]", "G[T503]"]);
         let groups: Vec<(String, bool, Option<String>)> = snap(&ws)
             .groups()
@@ -1949,7 +1946,7 @@ mod tests {
                 color_rgba: [1, 2, 3, 4],
             },
         );
-        ws.add_owned(TerminalId(500), OwnedPlacement::Triggered);
+        ws.add_owned(TerminalId(500), Placement::Triggered);
         let groups: Vec<(String, Option<String>)> = snap(&ws)
             .groups()
             .map(|g| (g.name.clone(), g.project.clone()))
@@ -1973,10 +1970,7 @@ mod tests {
                 },
             );
         }
-        ws.add_owned(
-            TerminalId(500),
-            OwnedPlacement::Project("h/o/zeughaus".into()),
-        );
+        ws.add_owned(TerminalId(500), Placement::Project("h/o/zeughaus".into()));
         let last = snap(&ws).groups().last().unwrap().clone();
         assert_eq!((last.name.as_str(), last.locked), ("Triggered", true));
         assert_eq!(layout(&ws).last().unwrap(), "G[T500]");
@@ -1986,8 +1980,8 @@ mod tests {
     #[test]
     fn a_locked_group_takes_no_new_panes() {
         let mut ws = fresh();
-        ws.add_owned(TerminalId(500), OwnedPlacement::Triggered);
-        ws.add_owned(TerminalId(600), OwnedPlacement::Detached);
+        ws.add_owned(TerminalId(500), Placement::Triggered);
+        ws.add_owned(TerminalId(600), Placement::Detached);
         let run_pane = pane_showing(&ws, TerminalId(500)).unwrap();
         let split = || TopologyCommand::SplitWithTerminal {
             pane: run_pane,
@@ -2042,7 +2036,7 @@ mod tests {
         );
 
         // A triggered run without room waits detached.
-        ws.add_owned(TerminalId(900), OwnedPlacement::Triggered);
+        ws.add_owned(TerminalId(900), Placement::Triggered);
         assert_eq!(detached_ids(&ws), [TerminalId(900)]);
         assert_eq!(snap(&ws).tabs().count(), MAX_TABS);
 
@@ -2050,13 +2044,13 @@ mod tests {
         // first sync with room shows it.
         let mut seen = BTreeSet::new();
         let update = sync(&[7], &[7], &[]);
-        assert!(!ws.sync_graphs(&update, &HashMap::new(), &mut seen));
+        assert!(!ws.sync_graphs(&update, &BTreeMap::new(), &mut seen));
         assert!(graphs_shown(&ws).is_empty());
         assert!(!seen.contains(&7));
 
         let tab = tab_showing(&ws, TerminalId(101));
         apply(&mut ws, &mut spawn, TopologyCommand::CloseTab { tab });
-        assert!(ws.sync_graphs(&update, &HashMap::new(), &mut seen));
+        assert!(ws.sync_graphs(&update, &BTreeMap::new(), &mut seen));
         assert_eq!(graphs_shown(&ws), [7]);
         assert!(seen.contains(&7));
         assert_eq!(refusal(&mut ws, new_tab()), tabs_full);
@@ -2066,7 +2060,7 @@ mod tests {
         GraphSync {
             owned: owned.to_vec(),
             names: names.iter().map(|(id, n)| (*id, n.to_string())).collect(),
-            exists: exists.iter().copied().collect::<HashSet<_>>(),
+            exists: exists.iter().copied().collect(),
         }
     }
 
@@ -2085,7 +2079,7 @@ mod tests {
     fn graph_panes_follow_the_document() {
         let mut ws = fresh();
         let mut seen = BTreeSet::new();
-        let mut names = HashMap::new();
+        let mut names = BTreeMap::new();
         let mut spawn = spawner();
         // A container opened for viewing before the first sync.
         apply(&mut ws, &mut spawn, TopologyCommand::OpenGraph { graph: 9 });
@@ -2145,8 +2139,8 @@ mod tests {
                 profile: ProfileId::DEFAULT,
             },
         );
-        ws.add_owned(TerminalId(200), OwnedPlacement::Detached);
-        ws.add_owned(TerminalId(201), OwnedPlacement::Detached);
+        ws.add_owned(TerminalId(200), Placement::Detached);
+        ws.add_owned(TerminalId(201), Placement::Detached);
         apply(
             &mut ws,
             &mut spawn,
@@ -2157,7 +2151,7 @@ mod tests {
         );
         let group = new_group(&mut ws);
         move_tab(&mut ws, 201, Some(group), 0);
-        ws.add_owned(TerminalId(202), OwnedPlacement::Triggered);
+        ws.add_owned(TerminalId(202), Placement::Triggered);
         let saved = ws.to_saved(300, Vec::new());
         (ws, saved)
     }
@@ -2221,5 +2215,30 @@ mod tests {
         assert_eq!(snap(&ws).groups().count(), 0, "the locked group is gone");
         assert!(detached_ids(&ws).is_empty());
         assert!(!ws.knows(TerminalId(200)));
+    }
+
+    #[test]
+    fn a_removed_terminal_leaves_no_pane_and_no_empty_locked_group() {
+        let (mut ws, _) = with_tabs(1);
+        ws.add_owned(TerminalId(500), Placement::Triggered);
+        ws.add_owned(TerminalId(600), Placement::Detached);
+        assert_eq!(layout(&ws), ["T101", "G[T500]"]);
+        let before = ws.revision();
+        assert!(ws.remove_terminal(TerminalId(500)));
+        assert!(ws.remove_terminal(TerminalId(600)));
+        assert!(ws.remove_terminal(TerminalId(101)));
+        assert_eq!(ws.revision(), before + 3);
+        assert_eq!(
+            snap(&ws).items,
+            Vec::new(),
+            "the locked group went with its last tab"
+        );
+        assert!(detached_ids(&ws).is_empty());
+        assert!(!ws.knows(TerminalId(500)) && !ws.knows(TerminalId(600)));
+        assert!(
+            !ws.remove_terminal(TerminalId(500)),
+            "nothing left to remove is no revision"
+        );
+        assert_eq!(ws.revision(), before + 3);
     }
 }

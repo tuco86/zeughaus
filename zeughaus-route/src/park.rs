@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 use weida::{IncomingTransfer, PeerEvent, Requester, TransferMeta};
 use zeughaus_link::route::{self, Answer, Forward, Park, Parked, Refusal};
 
-use crate::{AbortOnDrop, Duplex};
+use crate::{AbortOnDrop, Duplex, Relink};
 
 /// The shortest and longest wait before a failed park is tried again.
 const RETRY_MIN: Duration = Duration::from_millis(250);
@@ -49,12 +49,14 @@ pub struct Parker {
 /// router's `ROUTE_PARK_PATH` at `url`, each opened with `park`. Every
 /// forwarded one goes to `serve` with its `Forward`, and a new one is parked
 /// in its place. A park that fails is tried again, at once when the
-/// requester connects again.
+/// requester connects again; one whose link failed on a local socket dials
+/// it anew first ([`Relink`]).
 pub fn park<F>(requester: Requester, url: String, park: Park, count: usize, serve: F) -> Parker
 where
     F: Fn(Forward, Pending) + Send + Sync + 'static,
 {
     let requester = Arc::new(requester);
+    let relink = Arc::new(Relink::new(url.clone()));
     let serve = Arc::new(serve);
     let connected = Arc::new(Notify::new());
     let mut tasks = Vec::with_capacity(count + 1);
@@ -76,8 +78,9 @@ where
         })));
     }
     for _ in 0..count {
-        let (requester, park, serve, connected) = (
+        let (requester, relink, park, serve, connected) = (
             Arc::clone(&requester),
+            Arc::clone(&relink),
             park.clone(),
             Arc::clone(&serve),
             Arc::clone(&connected),
@@ -85,32 +88,56 @@ where
         tasks.push(AbortOnDrop(tokio::spawn(async move {
             let mut delay = RETRY_MIN;
             loop {
-                match park_once(&requester, &park).await {
-                    Some((forward, pending)) => {
+                let seen = relink.generation();
+                let failed = match park_once(&requester, &park).await {
+                    Parking::Forwarded(forwarded) => {
+                        let (forward, pending) = *forwarded;
                         serve(forward, pending);
                         delay = RETRY_MIN;
+                        continue;
                     }
-                    None => {
-                        let woken = connected.notified();
-                        let _ = tokio::time::timeout(delay, woken).await;
-                        delay = (delay * 2).min(RETRY_MAX);
-                    }
+                    Parking::Refused => false,
+                    Parking::Failed => true,
+                };
+                if failed {
+                    relink.relink(&requester, seen).await;
                 }
+                let woken = connected.notified();
+                let _ = tokio::time::timeout(delay, woken).await;
+                delay = (delay * 2).min(RETRY_MAX);
             }
         })));
     }
     Parker { _tasks: tasks }
 }
 
-/// Parks one exchange and waits until it is used: the `Forward` and the
-/// pending exchange, or `None` when it failed or was refused.
-async fn park_once(requester: &Requester, park: &Park) -> Option<(Forward, Pending)> {
-    let (to, reply) = requester.open(TransferMeta::default()).await.ok()?;
+/// How one park ended.
+enum Parking {
+    /// A caller uses it.
+    Forwarded(Box<(Forward, Pending)>),
+    /// The router did not take it.
+    Refused,
+    /// The link to the router failed under it.
+    Failed,
+}
+
+/// Parks one exchange and waits until it is used.
+async fn park_once(requester: &Requester, park: &Park) -> Parking {
+    let Ok((to, reply)) = requester.open(TransferMeta::default()).await else {
+        return Parking::Failed;
+    };
     let mut to = Finishing(Some(to));
-    route::write(&mut to, park).await.ok()?;
-    let mut from = reply.recv().await.ok()?;
+    if route::write(&mut to, park).await.is_err() {
+        return Parking::Failed;
+    }
+    let Ok(mut from) = reply.recv().await else {
+        return Parking::Failed;
+    };
     match route::read::<_, Parked>(&mut from).await {
-        Ok(Some(Parked::Forward(forward))) => Some((forward, Pending { to, from })),
-        _ => None,
+        Ok(Some(Parked::Forward(forward))) => {
+            Parking::Forwarded(Box::new((forward, Pending { to, from })))
+        }
+        Ok(Some(Parked::Refused { .. })) => Parking::Refused,
+        Ok(None) | Err(_) => Parking::Failed,
     }
 }

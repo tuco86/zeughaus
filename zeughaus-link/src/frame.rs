@@ -1,38 +1,37 @@
-//! Frames on a stream: a 4-byte little-endian length, then the message in
-//! postcard. Every exchange that carries several messages on one stream
-//! (enlisting, artifacts, routed exchanges, the daemon's local API) frames
-//! them this way, each with its own bound on a body.
+//! Frames on a stream: a 4-byte little-endian length, then the body. Every
+//! exchange that carries several messages on one stream (enlisting,
+//! artifacts, routed exchanges, the daemon's local API) frames them this
+//! way, each with its own bound on a body. The body is postcard, or JSON
+//! where a field added later must read as its default on older peers
+//! (activity, runtime events).
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Writes one frame. A body above `max` bytes is refused.
-pub async fn write_frame_max<W, T>(w: &mut W, msg: &T, max: usize) -> Result<(), String>
+/// Writes one frame of raw bytes. A body above `max` bytes is refused.
+pub async fn write_bytes_frame<W>(w: &mut W, body: &[u8], max: usize) -> Result<(), String>
 where
     W: tokio::io::AsyncWrite + Unpin,
-    T: Serialize,
 {
     use tokio::io::AsyncWriteExt;
 
-    let body = postcard::to_stdvec(msg).map_err(|e| format!("encode frame: {e}"))?;
     if body.len() > max {
         return Err(format!("frame of {} bytes exceeds {max}", body.len()));
     }
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&body);
+    frame.extend_from_slice(body);
     w.write_all(&frame)
         .await
         .map_err(|e| format!("write frame: {e}"))?;
     w.flush().await.map_err(|e| format!("write frame: {e}"))
 }
 
-/// Reads one frame. `None` is a clean end at a frame boundary; a length above
-/// `max` is an error raised before the body is read.
-pub async fn read_frame_max<R, T>(r: &mut R, max: usize) -> Result<Option<T>, String>
+/// Reads one frame of raw bytes. `None` is a clean end at a frame boundary;
+/// a length above `max` is an error raised before the body is read.
+pub async fn read_bytes_frame<R>(r: &mut R, max: usize) -> Result<Option<Vec<u8>>, String>
 where
     R: tokio::io::AsyncRead + Unpin,
-    T: DeserializeOwned,
 {
     use tokio::io::{AsyncReadExt, ErrorKind};
 
@@ -55,7 +54,54 @@ where
     r.read_exact(&mut body)
         .await
         .map_err(|e| format!("read frame: {e}"))?;
+    Ok(Some(body))
+}
+
+/// Writes one postcard frame. A body above `max` bytes is refused.
+pub async fn write_frame_max<W, T>(w: &mut W, msg: &T, max: usize) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let body = postcard::to_stdvec(msg).map_err(|e| format!("encode frame: {e}"))?;
+    write_bytes_frame(w, &body, max).await
+}
+
+/// Reads one postcard frame. `None` is a clean end at a frame boundary; a
+/// length above `max` is an error raised before the body is read.
+pub async fn read_frame_max<R, T>(r: &mut R, max: usize) -> Result<Option<T>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let Some(body) = read_bytes_frame(r, max).await? else {
+        return Ok(None);
+    };
     postcard::from_bytes(&body)
+        .map(Some)
+        .map_err(|e| format!("decode frame: {e}"))
+}
+
+/// Writes one JSON frame. A body above `max` bytes is refused.
+pub async fn write_json_frame<W, T>(w: &mut W, msg: &T, max: usize) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let body = serde_json::to_vec(msg).map_err(|e| format!("encode frame: {e}"))?;
+    write_bytes_frame(w, &body, max).await
+}
+
+/// Reads one JSON frame. `None` is a clean end at a frame boundary.
+pub async fn read_json_frame<R, T>(r: &mut R, max: usize) -> Result<Option<T>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let Some(body) = read_bytes_frame(r, max).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&body)
         .map(Some)
         .map_err(|e| format!("decode frame: {e}"))
 }

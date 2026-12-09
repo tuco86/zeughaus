@@ -39,6 +39,9 @@ const RUNNER_PEM: &str = "runner.pem";
 /// The local editor's client identity, bootstrapped next to the runner's.
 const CLIENT_PEM: &str = "client.pem";
 
+/// A host daemon's identity.
+const HOST_PEM: &str = "host.pem";
+
 /// Certificates of clients provisioned by hand (remote machines).
 const CLIENTS_DIR: &str = "clients";
 
@@ -109,6 +112,12 @@ pub fn runner_identity(dir: &Path) -> Result<Identity, String> {
 /// security in it.
 pub fn client_identity(dir: &Path) -> Result<Identity, String> {
     load_or_create(&dir.join(CLIENT_PEM))
+}
+
+/// A host daemon's identity, created on first use: the fingerprint CIs pin
+/// for the host and editors pin when they dial it directly.
+pub fn host_identity(dir: &Path) -> Result<Identity, String> {
+    load_or_create(&dir.join(HOST_PEM))
 }
 
 /// The local client identity if one was bootstrapped, without creating it.

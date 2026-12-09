@@ -152,13 +152,6 @@ impl EnlistConfig {
         }
         Ok(())
     }
-
-    /// The CI's URL for `path`.
-    pub fn ci_url(&self, path: &str) -> Result<String, String> {
-        let mut addr = weida::EndpointAddr::parse(&self.ci).map_err(|e| e.to_string())?;
-        addr.path = path.to_owned();
-        Ok(addr.to_string())
-    }
 }
 
 /// `Ok(None)` when there is no `enlist.toml`: this runner does not enlist.
@@ -189,10 +182,6 @@ mod tests {
         assert_eq!(config.blob_cache_gb, 8);
         assert!(config.containers.is_none());
         assert!(config.machines.is_empty());
-        assert_eq!(
-            config.ci_url("/enlist").unwrap(),
-            format!("weida://{FP}@10.8.0.1:7444/enlist")
-        );
     }
 
     // Containers and machines are offered by unix runners only.

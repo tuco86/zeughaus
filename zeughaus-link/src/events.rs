@@ -227,6 +227,34 @@ pub const TOPIC_ACTIVITY: &str = "activity";
 /// allocate on its behalf.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
+/// What a caller of a worker's `/events` asks for, as the first JSON frame
+/// of the routed exchange: the topics it follows. The worker then writes
+/// every [`RuntimeEvent`] of those topics as a JSON frame of at most
+/// [`MAX_EVENT_BYTES`] until the caller ends the exchange. A slow caller
+/// misses events rather than holding the worker: it reads the snapshot again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsRequest {
+    pub topics: Vec<String>,
+}
+
+/// The topic a worker publishes a [`RuntimeEvent`] on; the CI publishes its
+/// own alerts on [`TOPIC_CI`].
+pub fn topic_of(event: &RuntimeEvent) -> &'static str {
+    match event {
+        RuntimeEvent::Output { .. } | RuntimeEvent::OutputCleared { .. } => TOPIC_OUTPUT,
+        RuntimeEvent::Edge { .. } => TOPIC_EDGE,
+        RuntimeEvent::NodeError { .. }
+        | RuntimeEvent::NodeErrorCleared { .. }
+        | RuntimeEvent::SettingRejected { .. }
+        | RuntimeEvent::SettingAccepted { .. } => TOPIC_ERROR,
+        RuntimeEvent::Alert { .. } => TOPIC_MACHINE,
+        RuntimeEvent::CiPipeline { .. }
+        | RuntimeEvent::CiDocs { .. }
+        | RuntimeEvent::CiSessions { .. } => TOPIC_CI,
+        RuntimeEvent::Activity { .. } => TOPIC_ACTIVITY,
+    }
+}
+
 /// Largest snapshot a viewer reads. Generous because it scales with the graph
 /// (one row per producing pin), bounded because it is still one allocation.
 pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;

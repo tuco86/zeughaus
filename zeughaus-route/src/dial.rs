@@ -7,29 +7,50 @@ use zeughaus_link::route::{self, Answer, Forward, Open, Refusal};
 
 use crate::{ANSWER_WAIT, Duplex, PARK_WAIT, Pool, Refused};
 
+/// Why an exchange was not made.
+pub(crate) enum Failure {
+    /// The node answered with a refusal, or did not answer in time.
+    Refused(Refused),
+    /// The link to the node failed under the exchange.
+    Link(String),
+}
+
+impl Failure {
+    pub(crate) fn refused(self) -> Refused {
+        match self {
+            Failure::Refused(refused) => refused,
+            Failure::Link(message) => (Refusal::Unreachable, message),
+        }
+    }
+}
+
 /// Opens a routed exchange through `requester`, connected to a node's
 /// `ROUTE_OPEN_PATH`: the stream to the backend once the node answered
 /// `Accepted`.
 pub async fn open(requester: &Requester, open: &Open) -> Result<Duplex, Refused> {
-    let unreachable = |e: String| (Refusal::Unreachable, e);
+    try_open(requester, open).await.map_err(Failure::refused)
+}
+
+pub(crate) async fn try_open(requester: &Requester, open: &Open) -> Result<Duplex, Failure> {
+    let silent = |_| Failure::Refused((Refusal::Unreachable, "the node did not answer".to_owned()));
     let (to, reply) = requester
         .open(TransferMeta::default())
         .await
-        .map_err(|e| unreachable(e.to_string()))?;
+        .map_err(|e| Failure::Link(e.to_string()))?;
     let mut to = Finishing(Some(to));
-    route::write(&mut to, open).await.map_err(unreachable)?;
+    route::write(&mut to, open).await.map_err(Failure::Link)?;
     let mut from = tokio::time::timeout(ANSWER_WAIT, reply.recv())
         .await
-        .map_err(|_| unreachable("the node did not answer".to_owned()))?
-        .map_err(|e| unreachable(e.to_string()))?;
+        .map_err(silent)?
+        .map_err(|e| Failure::Link(e.to_string()))?;
     let answer = tokio::time::timeout(ANSWER_WAIT, route::read::<_, Answer>(&mut from))
         .await
-        .map_err(|_| unreachable("the node did not answer".to_owned()))?
-        .map_err(unreachable)?;
+        .map_err(silent)?
+        .map_err(Failure::Link)?;
     match answer {
         Some(Answer::Accepted) => Ok(Duplex::new(to, from)),
-        Some(Answer::Refused { reason, message }) => Err((reason, message)),
-        None => Err(unreachable("the node ended the exchange".to_owned())),
+        Some(Answer::Refused { reason, message }) => Err(Failure::Refused((reason, message))),
+        None => Err(Failure::Link("the node ended the exchange".to_owned())),
     }
 }
 

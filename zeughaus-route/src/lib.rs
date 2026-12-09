@@ -12,6 +12,7 @@
 //! - [`park`] is the backend's side: it keeps exchanges parked at a router
 //!   and hands each forwarded one to the backend.
 //! - [`splice`] copies two streams into each other.
+//! - [`Relink`] dials a local socket anew once its link went stale.
 //! - [`PoolDial`] and [`OpenDial`] open routed streams for a kraxn viewer or
 //!   replica.
 //! - [`client::Routes`] picks the route an editor takes to a host: its own
@@ -24,6 +25,7 @@ mod dial;
 mod front;
 mod park;
 mod pool;
+mod relink;
 mod splice;
 #[cfg(test)]
 mod tests;
@@ -33,6 +35,7 @@ pub use front::{front, parks};
 pub use kraxn_weida::Duplex;
 pub use park::{Parker, Pending, park};
 pub use pool::{Listed, MAX_PARKED, Pool, refuse_park};
+pub use relink::Relink;
 pub use splice::splice;
 
 use zeughaus_link::route::Refusal;

@@ -14,8 +14,8 @@
 //!   is `Arc`-backed and the registry holds a refcount, not a buffer.
 //! * [`ScaleCache`] -- one scaled result per (pin, tier, source frame), shared
 //!   by every viewer. That sharing is the whole reason the tier ladder exists.
-//! * [`accept_feeds`] -- the `/samples` accept loop: one long-lived exchange
-//!   per viewer, a [`FeedRequest`] in and headed frames out until the viewer
+//! * [`FeedServer`] -- the `/samples` exchanges: one long-lived exchange per
+//!   viewer, a [`FeedRequest`] in and headed frames out until the viewer
 //!   stops.
 //!
 //! The registry is deliberately *authoritative* rather than additive. Each pass
@@ -29,10 +29,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
-use weida::{IncomingRequest, OutgoingTransfer, Replier, TransferMeta};
 use zeughaus_core::{Image, NodeId};
+use zeughaus_link::frame::read_bytes_frame;
 use zeughaus_link::{FeedRequest, FrameHeader, MAX_DIMENSION, ladder, scale_to_fit};
+
+use crate::parked::Exchange;
 
 /// Largest [`FeedRequest`] this server will read.
 ///
@@ -371,61 +374,52 @@ impl Drop for FeedSlot {
     }
 }
 
-/// How a peer is named in the log: the identity it proved in the handshake, or
-/// that it proved none.
-///
-/// The fingerprint is the only trustworthy name a peer has -- it comes from
-/// the TLS handshake rather than from anything the peer wrote. Viewers dial
-/// anonymously today, so this is usually the same name for all of them; that
-/// is also why the limit is global and not per peer. A per-peer share needs an
-/// identity to divide by, and this is where it would come from.
-fn peer_name(meta: &weida::IncomingMeta) -> String {
-    match &meta.peer {
-        Some(fingerprint) => fingerprint.to_string(),
-        None => "an anonymous viewer".to_string(),
-    }
+/// Serves feeds: one routed exchange per viewer, admitted while fewer than
+/// [`MAX_FEEDS`] are served.
+pub struct FeedServer {
+    frames: Arc<FrameRegistry>,
+    cache: Arc<ScaleCache>,
+    serving: Arc<std::sync::atomic::AtomicUsize>,
+    capacity: Mutex<Capacity>,
 }
 
-/// Accepts feeds until the replier goes away, which for this process means
-/// never: it owns the replier for the life of the program.
-///
-/// A request beyond [`MAX_FEEDS`] is dropped without a reply, which is what
-/// tells the viewer no reply is coming (weida has no public typed refusal on a
-/// reply half). Its `frames` loop then backs off and redials, so a viewer that
-/// arrives during a burst gets its feed a moment later instead of being told
-/// nothing at all.
-pub async fn accept_feeds(replier: Replier, frames: Arc<FrameRegistry>) {
-    let cache = Arc::new(ScaleCache::new());
-    let serving = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut capacity = Capacity::default();
-    loop {
-        match replier.accept().await {
-            Ok(request) => {
-                let in_flight = serving.load(std::sync::atomic::Ordering::Relaxed);
-                match capacity.offer(in_flight, &peer_name(request.meta())) {
-                    Admission::Serve => {
-                        serving.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        tokio::spawn(serve_feed(
-                            request,
-                            Arc::clone(&frames),
-                            Arc::clone(&cache),
-                            FeedSlot(Arc::clone(&serving)),
-                        ));
-                    }
-                    Admission::Refuse { report } => {
-                        if report {
-                            eprintln!(
-                                "[feed] serving {in_flight} feeds already, refusing {}",
-                                peer_name(request.meta())
-                            );
-                        }
-                        drop(request);
-                    }
-                }
+impl FeedServer {
+    pub fn new(frames: Arc<FrameRegistry>) -> Arc<FeedServer> {
+        Arc::new(FeedServer {
+            frames,
+            cache: Arc::new(ScaleCache::new()),
+            serving: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            capacity: Mutex::new(Capacity::default()),
+        })
+    }
+
+    /// One viewer's exchange. Beyond [`MAX_FEEDS`] it is ended without a
+    /// frame: the viewer's `frames` loop backs off and asks again, so one
+    /// that arrives during a burst gets its feed a moment later.
+    pub async fn serve(self: Arc<Self>, exchange: Exchange) {
+        let peer = exchange.principal();
+        let in_flight = self.serving.load(std::sync::atomic::Ordering::Relaxed);
+        let admission = self
+            .capacity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offer(in_flight, &peer);
+        match admission {
+            Admission::Serve => {
+                self.serving
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                serve_feed(
+                    exchange,
+                    Arc::clone(&self.frames),
+                    Arc::clone(&self.cache),
+                    FeedSlot(Arc::clone(&self.serving)),
+                )
+                .await;
             }
-            Err(e) => {
-                eprintln!("[feed] stopped accepting: {e}");
-                return;
+            Admission::Refuse { report } => {
+                if report {
+                    eprintln!("[feed] serving {in_flight} feeds already, refusing {peer}");
+                }
             }
         }
     }
@@ -453,30 +447,30 @@ impl std::fmt::Display for FeedEnd {
 ///
 /// `_slot` is this feed's claim on [`MAX_FEEDS`]: it is released when this
 /// task ends, however it ends, which is why it is owned here rather than
-/// counted down by the accept loop.
+/// counted down by the admission.
 async fn serve_feed(
-    mut request: IncomingRequest,
+    exchange: Exchange,
     frames: Arc<FrameRegistry>,
     cache: Arc<ScaleCache>,
     _slot: FeedSlot,
 ) {
-    let mut body = request.take_body();
-    // Taken before `reply` consumes the request. This is the only prompt signal
-    // that a viewer walked away, and it has to sit beside a `write_all` that
-    // may be parked on flow control -- and beside the wait of a feed whose
-    // source has not moved for minutes, which would otherwise hold a task and a
-    // frame alive forever.
-    let canceled: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(request.canceled());
-
-    let encoded = match body.read_capped(MAX_REQUEST_BYTES).await {
-        Ok(bytes) => bytes,
+    let Exchange {
+        mut from, mut to, ..
+    } = exchange;
+    // The request is one frame, and the viewer then keeps its half open: its
+    // end is the prompt signal that it walked away, which has to sit beside a
+    // write parked on flow control and beside the wait of a feed whose source
+    // has not moved for minutes.
+    let encoded = match read_bytes_frame(&mut from, MAX_REQUEST_BYTES).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return,
         Err(e) => {
             eprintln!("[feed] refused a request: {e}");
             return;
         }
     };
-    // Dropping the request without replying tells the viewer no reply is
-    // coming, which is the honest answer to bytes that are not a request.
+    // Ending the exchange without a frame is the honest answer to bytes
+    // that are not a request.
     let Some(feed) = FeedRequest::decode(&encoded) else {
         eprintln!(
             "[feed] refused a malformed request ({} bytes)",
@@ -484,31 +478,24 @@ async fn serve_feed(
         );
         return;
     };
+    let canceled: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(Exchange::gone(from));
 
     let node = NodeId(feed.node_id);
     let tier = ladder::tier_for(feed.height);
     let label = format!("{node} {} at {}", feed.pin, describe_tier(tier));
 
-    let mut reply = match request.reply(TransferMeta::default()).await {
-        Ok(reply) => reply,
-        Err(e) => {
-            eprintln!("[feed] {label}: cannot open the reply half: {e}");
-            return;
-        }
-    };
-
     eprintln!("[feed] {label}: started");
-    let (sent, end) = stream_frames(&mut reply, canceled, &frames, &cache, &feed, tier).await;
-    // `finish` on a feed the viewer abandoned fails, and that is not worth
+    let (sent, end) = stream_frames(&mut to, canceled, &frames, &cache, &feed, tier).await;
+    // A shutdown on a feed the viewer abandoned fails, and that is not worth
     // reporting: the reason it ended is already the line below.
-    let _ = reply.finish();
+    let _ = to.shutdown().await;
     eprintln!("[feed] {label}: ended after {sent} frame(s), {end}");
 }
 
 /// Writes frames until the feed ends. Returns how many went out and why it
 /// stopped.
 async fn stream_frames(
-    reply: &mut OutgoingTransfer,
+    reply: &mut (dyn AsyncWrite + Send + Unpin),
     mut canceled: Pin<Box<dyn Future<Output = ()> + Send>>,
     frames: &FrameRegistry,
     cache: &ScaleCache,

@@ -265,6 +265,34 @@ impl ActivityReply {
     }
 }
 
+/// One frame of a host daemon's [`ACTIVITY_PATH`] stream: the full list
+/// first (live terminals, then the newest closed ones), then every change of
+/// one entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityUpdate {
+    Full(Vec<ActivityEntry>),
+    Entry(ActivityEntry),
+}
+
+/// Writes one [`ActivityUpdate`] as a JSON frame.
+#[cfg(feature = "tokio")]
+pub async fn write_update<W>(w: &mut W, update: &ActivityUpdate) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    crate::frame::write_json_frame(w, update, MAX_ACTIVITY_REPLY_BYTES).await
+}
+
+/// Reads one [`ActivityUpdate`]; `None` at a clean end.
+#[cfg(feature = "tokio")]
+pub async fn read_update<R>(r: &mut R) -> Result<Option<ActivityUpdate>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    crate::frame::read_json_frame(r, MAX_ACTIVITY_REPLY_BYTES).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

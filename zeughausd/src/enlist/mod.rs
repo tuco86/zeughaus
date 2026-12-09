@@ -1,11 +1,12 @@
 //! A runner enlisted into a CI: the executor half of the enlist protocol.
 //!
-//! The CI (`zeughaus-ci`) decides which job runs where; this runner runs what
-//! it is assigned, as jobs of its own [`JobHost`](crate::jobs::JobHost), and
-//! streams each run's log to the CI as it is written. Everything a run needs
-//! to survive a restart of this process or of the connection is on disk
-//! under `<state-dir>/ci/`: the assignment of every started run
-//! (`assigned/<run>.json`), its artifacts, the mirrors and the workspaces.
+//! The CI (`zeughaus-ci`) decides which job runs where; this worker runs what
+//! it is assigned, as jobs of its own [`JobHost`](crate::jobs::JobHost), in
+//! terminals the host's daemon starts and the CI follows and archives.
+//! Everything a run needs to survive a restart of this process or of the
+//! connection is on disk under `<state-dir>/ci/`: the assignment of every
+//! started run (`assigned/<run>.json`), its artifacts, the mirrors and the
+//! workspaces.
 //!
 //! Artifacts are kept on the runner that produced them (`artifacts/<run>`,
 //! moved out of the run's directory) until the CI sends `DropArtifacts`; a
@@ -15,20 +16,19 @@
 //! never fetched again. A consumer's copy of its inputs (`inputs/` in the run
 //! directory, the guest's copy on a VM) goes with its run.
 //!
-//! The connection is the runner's to keep: it dials the CI, says who it is and
-//! which runs it still knows, and redials with a growing delay when it is
-//! lost. What was not delivered meanwhile is delivered after the next
-//! welcome, from the offsets the CI reports it holds.
+//! The connection is the worker's to keep: it opens `/enlist` at the CI
+//! through its host's daemon, which presents the host key and names this
+//! user, says which runs it still knows, and opens again with a growing
+//! delay when it is lost.
 //!
 //! * `config`: `enlist.toml`.
 //! * `link`: the connection and the dispatch of what the CI sends.
-//! * `run`: one assignment from staging to its end, the log delivery and
-//!   the restart of runs a previous process left.
+//! * `run`: one assignment from staging to its end, and the restart of runs
+//!   a previous process left.
 //! * `control`: the clock of this runner: machine status and the VM timeout.
 //! * `artifacts`: the artifact sets that cross to and from the CI, by content.
 //! * `prefetch`: the sets fetched before their job is assigned.
-//! * `handoff`: the redemption of a job's secret hand-off; `mask`: those
-//!   secrets masked in the log the CI stores.
+//! * `handoff`: the redemption of a job's secret hand-off.
 //! * `launch`, `machine`, `git`, `cleanup`, `stage`: what a run is rendered
 //!   from and housekeeping.
 
@@ -42,7 +42,6 @@ mod handoff;
 mod launch;
 mod link;
 mod machine;
-mod mask;
 mod prefetch;
 mod run;
 mod sessions;
@@ -55,15 +54,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
-use weida::{ClientTls, ReconnectPolicy, Runtime, RuntimeConfig, Trust};
-use zeughaus_link::credentials;
 use zeughaus_link::enlist::{Assignment, FromRunner, Offer, RunEnd};
+use zeughaus_link::route::{Address, Service};
+use zeughaus_route::Duplex;
 
 use crate::jobs::JobHost;
+use crate::local::Daemon;
 
 use self::config::{EnlistConfig, MachineConfig};
 use self::machine::Vm;
+
+/// The half of an exchange this worker writes.
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+/// The half of an exchange this worker reads.
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
 
 /// The folder of a repository that holds its CI jobs.
 pub const CI_DIR: &str = ".zeughaus-ci";
@@ -149,10 +155,9 @@ pub struct RunCtl {
     pub end: Mutex<Option<RunEnd>>,
     /// The run's hold on its workspace, from staging to its end.
     pub workspace: Mutex<Option<cleanup::WorkspaceClaim>>,
-    /// The granted secret values, longest first, masked in the log the CI
-    /// stores. Set once the hand-off is redeemed; never persisted, so a run
-    /// recovered by a restarted runner is delivered unmasked.
-    pub masks: OnceLock<Vec<Vec<u8>>>,
+    /// The granted secret values, longest first, which the run's terminal
+    /// never shows. Set once the hand-off is redeemed; never persisted.
+    pub masks: OnceLock<Vec<String>>,
 }
 
 impl RunCtl {
@@ -195,8 +200,10 @@ pub struct Executor {
     /// answers.
     containers: bool,
     machines: BTreeMap<String, Arc<Vm>>,
-    runtime: Runtime,
-    tls: ClientTls,
+    /// The host's daemon: the relay to the CI and the terminals of runs.
+    daemon: Arc<Daemon>,
+    /// The CI's fingerprint, which the daemon's relay is opened to.
+    ci_node: String,
     /// Runs the async parts (artifact transfers) for the threads that
     /// execute a run.
     handle: tokio::runtime::Handle,
@@ -219,27 +226,25 @@ pub struct Executor {
 }
 
 /// Starts enlisting: the executor's threads and the connection task. Called
-/// inside the runner's tokio runtime.
+/// inside the worker's tokio runtime.
 pub fn start(
     host: Arc<JobHost>,
+    daemon: Arc<Daemon>,
     agents: Option<Arc<dyn SessionHost>>,
     config: EnlistConfig,
     state_dir: &Path,
     exe: PathBuf,
 ) -> Result<(), String> {
-    let identity = credentials::runner_identity(state_dir)?;
     let handle = tokio::runtime::Handle::try_current()
-        .map_err(|e| format!("enlist needs the runner's async runtime: {e}"))?;
-    let runtime = Runtime::new(RuntimeConfig {
-        reconnect: ReconnectPolicy {
-            initial: std::time::Duration::from_secs(1),
-            max: std::time::Duration::from_secs(30),
-            ..ReconnectPolicy::default()
-        },
-        ..RuntimeConfig::default()
-    })
-    .map_err(|e| format!("enlist: weida: {e}"))?;
-    let tls = ClientTls::new(Trust::by_address()).with_identity(identity);
+        .map_err(|e| format!("enlist needs the worker's async runtime: {e}"))?;
+    let ci_node = zeughaus_route::client::url_fingerprint(&config.ci)
+        .ok_or_else(|| {
+            format!(
+                "enlist.toml: ci {:?} names no sha256 fingerprint",
+                config.ci
+            )
+        })?
+        .to_owned();
 
     let engine = stage::Engine::host();
     let containers = config.containers.is_some() && stage::engine(engine, &["--version"]).is_ok();
@@ -272,8 +277,8 @@ pub fn start(
         cpus,
         containers,
         machines,
-        runtime,
-        tls,
+        daemon,
+        ci_node,
         handle,
         runs: Mutex::new(HashMap::new()),
         link: Mutex::new(Link::default()),
@@ -300,6 +305,24 @@ pub fn start(
 }
 
 impl Executor {
+    /// Opens `path` at the CI through the host's daemon, which presents the
+    /// host key and names this user.
+    async fn ci_exchange(&self, path: &str) -> Result<Duplex, String> {
+        let to = Address {
+            user: None,
+            service: Service::Daemon,
+        };
+        self.daemon
+            .open(Some(self.ci_node.clone()), to, path)
+            .await
+            .map_err(|(reason, message)| format!("{path} at the CI: {reason}: {message}"))
+    }
+
+    /// The CI's fingerprint, which archives the terminals of its jobs.
+    fn archive(&self) -> String {
+        self.ci_node.clone()
+    }
+
     fn offer(&self) -> Offer {
         Offer {
             os: std::env::consts::OS.to_owned(),

@@ -1,61 +1,97 @@
-//! Jobs on this runner: the [`ProcessHost`] the `job` plugin executes through,
-//! and the `/hold` service that stops it starting new ones.
+//! Jobs of this worker: the [`ProcessHost`] the `job` plugin executes
+//! through, and the `/hold` service that stops it starting new ones.
 //!
-//! A run is a terminal this process owns. It has no pane until an editor
-//! attaches one while the run is going, its PTY bytes are teed to
-//! `<state-dir>/runs/<id>/wal` as they are parsed, each chunk with the time it
-//! was read, and its exit record is written beside them. The terminal ends
-//! with the program, whatever its exit code: what the run said is read from
-//! its WAL.
+//! A run is a terminal the host's daemon starts for this user. It has no
+//! pane until an editor opens one while the run goes, its log lives in the
+//! terminal's shim (and, for a CI job, in the CI's archive), and its exit
+//! record and artifacts are written to `<state-dir>/runs/<id>/` here. The
+//! terminal ends with the program, whatever its exit code.
 //!
 //! Run ids come from [`RunDirs`], numbered past what the state directory
-//! holds, so a restarted runner cannot hand out an id whose directory
-//! already holds someone else's output.
+//! holds, so a restarted worker cannot hand out an id whose directory
+//! already holds someone else's run.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
-use weida::{Replier, TransferMeta};
 use zeughaus_job::{JobSpec, ProcessHost, RunExit, RunHandle, RunKind, record_run_end};
-use zeughaus_link::{ActivityKind, HoldReply, HoldRequest, MAX_HOLD_BYTES};
-use zeughaus_mux::{Dimensions, ExitState, TerminalId};
-use zeughaus_terminal::Profile;
-use zeughaus_terminal::wal::{Wal, WalWriter};
-
-use crate::mux::{MuxService, OwnedPlacement, SavedRun};
-use crate::runs::{RunActivity, RunDirs, write_activity};
-
-/// How often a waiting run looks at its terminal. A job is measured in
-/// seconds at best, so this is latency nobody can perceive and a thread that
-/// costs nothing while it sleeps.
-const POLL: Duration = Duration::from_millis(50);
-
-/// Scrollback a run's terminal keeps: a failed build is read from its end,
-/// and the last ten thousand rows is where the error is.
-pub(crate) const RUN_SCROLLBACK_ROWS: usize = 10_000;
-
-/// A run's grid until a pane resizes it. ConPTY renders the screen and
-/// hard-wraps every line at this width in the bytes it emits, so the WAL,
-/// `ci_log` and excerpts keep a line whole only up to it; a Unix PTY passes
-/// the bytes through either way. Programs that size their output to the
-/// terminal (rustc diagnostics through cargo) get the width too.
-pub(crate) const RUN_DIMENSIONS: Dimensions = Dimensions {
-    cols: 500,
-    rows: 24,
+use zeughaus_link::daemon::{
+    CloseRequest, DAEMON_CLOSE_PATH, DAEMON_SPAWN_PATH, DAEMON_WAIT_PATH, Placement, SecretDocs,
+    SizePolicy, SpawnReply, SpawnRequest, WaitRequest,
 };
+use zeughaus_link::{ActivityKind, HoldReply, HoldRequest, MAX_HOLD_BYTES};
 
-/// Prunable runs (successful ones, and closed shells' and sessions'
-/// output) kept on disk beyond which older ones are deleted when a new run
-/// starts. Failed runs, and runs that never wrote an exit record (still
-/// live, or cut short with the runner), are never pruned: those are the
+use crate::local::Daemon;
+use crate::parked::Exchange;
+use crate::runs::{RunActivity, RunDirs, read_activity, write_activity};
+
+/// A run's grid. ConPTY renders the screen and hard-wraps every line at this
+/// width in the bytes it emits, so a log keeps a line whole only up to it; a
+/// Unix PTY passes the bytes through either way. Programs that size their
+/// output to the terminal (rustc diagnostics through cargo) get the width
+/// too.
+const RUN_COLS: u16 = 500;
+const RUN_ROWS: u16 = 24;
+
+/// Prunable runs (successful ones) kept on disk beyond which older ones are
+/// deleted when a new run starts. Failed runs, and runs that never wrote an
+/// exit record (still live, or cut short), are never pruned: those are the
 /// ones someone comes back to.
 pub const DEFAULT_KEEP_RUNS: usize = 50;
 
-/// The runner's side of the job plugin's host trait.
+/// The terminals runs go in: what the host's daemon does for this user.
+pub trait Terminals: Send + Sync {
+    /// Starts one; answers its id.
+    fn spawn(&self, request: SpawnRequest) -> Result<u64, String>;
+    /// Waits until its child ended.
+    fn wait(&self, terminal: u64) -> Result<zeughaus_link::daemon::RunExit, String>;
+    /// Ends it.
+    fn close(&self, terminal: u64) -> Result<(), String>;
+}
+
+/// [`Terminals`] through the daemon's local API, for the threads that run
+/// jobs: each call runs on the worker's async runtime and is waited for.
+pub struct DaemonTerminals {
+    pub daemon: Arc<Daemon>,
+    pub handle: tokio::runtime::Handle,
+}
+
+impl DaemonTerminals {
+    fn call<Req, Resp>(&self, path: &'static str, request: Req) -> Result<Resp, String>
+    where
+        Req: serde::Serialize + Send + Sync + 'static,
+        Resp: serde::de::DeserializeOwned + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let daemon = Arc::clone(&self.daemon);
+        self.handle.spawn(async move {
+            let _ = tx.send(daemon.call(path, &request).await);
+        });
+        rx.recv()
+            .map_err(|_| format!("{path}: the worker is shutting down"))?
+    }
+}
+
+impl Terminals for DaemonTerminals {
+    fn spawn(&self, request: SpawnRequest) -> Result<u64, String> {
+        self.call::<_, SpawnReply>(DAEMON_SPAWN_PATH, request)
+            .map(|reply| reply.terminal)
+    }
+
+    fn wait(&self, terminal: u64) -> Result<zeughaus_link::daemon::RunExit, String> {
+        self.call(DAEMON_WAIT_PATH, WaitRequest { terminal })
+    }
+
+    fn close(&self, terminal: u64) -> Result<(), String> {
+        self.call(DAEMON_CLOSE_PATH, CloseRequest { terminal })
+    }
+}
+
+/// The worker's side of the job plugin's host trait.
 pub struct JobHost {
-    mux: MuxService,
+    terminals: Arc<dyn Terminals>,
     runs: Arc<RunDirs>,
     /// Held: start nothing new, let the live runs finish.
     held: AtomicBool,
@@ -68,16 +104,19 @@ pub struct JobHost {
     /// handle is what observes the end of a run, and stopping waits on this
     /// count.
     live: Arc<AtomicU32>,
+    /// The terminal of every live run, by run directory.
+    running: Arc<Mutex<HashMap<PathBuf, u64>>>,
 }
 
 impl JobHost {
-    pub fn new(mux: MuxService, runs: Arc<RunDirs>) -> JobHost {
+    pub fn new(terminals: Arc<dyn Terminals>, runs: Arc<RunDirs>) -> JobHost {
         JobHost {
-            mux,
+            terminals,
             runs,
             held: AtomicBool::new(false),
             maintaining: AtomicBool::new(false),
             live: Arc::new(AtomicU32::new(0)),
+            running: Arc::default(),
         }
     }
 
@@ -93,38 +132,32 @@ impl JobHost {
         self.live.load(Ordering::SeqCst)
     }
 
-    /// Takes over the runs a previous runner started and did not see end:
-    /// their terminals came back with the mux, and when they end, their
+    /// Takes over the runs a previous worker started and did not see end:
+    /// their terminals outlived it in their shims, and when they end, their
     /// exit record and artifacts are written here. The node that started
-    /// them is gone with that runner, so its `ok`/`failed` pins do not fire
+    /// them is gone with that worker, so its `ok`/`failed` pins do not fire
     /// for them. They count as live, so a draining stop waits for them too.
     pub fn adopt_runs(&self) {
-        for (terminal, run) in self.mux.restored_runs() {
-            // Recorded already: the run is over, and its terminal shows
-            // nothing its WAL does not hold.
-            if run.run_dir.join("exit").exists() {
-                if let Err(e) = self.mux.close_terminal(terminal) {
-                    eprintln!("[runner] cannot close an ended run's terminal: {e}");
-                }
+        for run_dir in self.run_dirs() {
+            if run_dir.join("exit").exists() {
                 continue;
             }
-            self.live.fetch_add(1, Ordering::SeqCst);
-            let handle = Box::new(Run {
-                mux: self.mux.clone(),
-                terminal,
-                live: Arc::clone(&self.live),
-            });
-            eprintln!("[runner] adopted run {}", run.run_dir.display());
+            let Some(activity) = read_activity(&run_dir) else {
+                continue;
+            };
+            let handle = self.handle(run_dir.clone(), activity.terminal);
+            eprintln!("[worker] adopted run {}", run_dir.display());
             std::thread::spawn(move || {
                 let exit = handle.wait();
-                if let Err(e) = record_run_end(
-                    &run.run_dir,
-                    exit,
-                    run.started,
-                    run.cwd.as_deref(),
-                    &run.artifacts,
+                let record = |started, cwd: Option<&Path>, artifacts: &[String]| {
+                    record_run_end(&run_dir, exit, started, cwd, artifacts)
+                };
+                if let Err(e) = record(
+                    activity.started,
+                    activity.cwd.as_deref(),
+                    &activity.artifacts,
                 ) {
-                    eprintln!("[runner] adopted run {}: {e}", run.run_dir.display());
+                    eprintln!("[worker] adopted run {}: {e}", run_dir.display());
                 }
             });
         }
@@ -134,17 +167,22 @@ impl JobHost {
     /// child; the run's wait then reports it as killed.
     pub fn kill_run(&self, run_dir: &Path) -> Result<(), String> {
         let terminal = self
-            .mux
-            .terminal_of_run(run_dir)
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_dir)
+            .copied()
             .ok_or_else(|| format!("no live terminal for {}", run_dir.display()))?;
-        self.mux.close_terminal(terminal)
+        self.terminals.close(terminal)
     }
 
-    /// Whether a terminal of this process holds the run in `run_dir`: one
-    /// it started, or one reattached from a shim. A previous process's run
-    /// without either went with that process.
+    /// Whether a terminal of this worker holds the run in `run_dir`: one it
+    /// started or adopted.
     pub fn has_run(&self, run_dir: &Path) -> bool {
-        self.mux.terminal_of_run(run_dir).is_some()
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(run_dir)
     }
 
     /// Every numeric directory under `<state-dir>/runs`.
@@ -154,6 +192,94 @@ impl JobHost {
             .into_iter()
             .map(|id| self.runs.dir(id))
             .collect()
+    }
+
+    /// Starts a run of the CI: its terminal never shows `masks`, and the CI
+    /// whose fingerprint `archive` is keeps its log. Answers the run and its
+    /// terminal, which the CI follows.
+    pub fn spawn_ci(
+        &self,
+        spec: JobSpec,
+        masks: Vec<String>,
+        archive: String,
+    ) -> Result<(Box<dyn RunHandle>, u64), String> {
+        self.start(spec, masks, Some(archive))
+    }
+
+    fn start(
+        &self,
+        spec: JobSpec,
+        masks: Vec<String>,
+        archive: Option<String>,
+    ) -> Result<(Box<dyn RunHandle>, u64), String> {
+        let request = spawn_request(&spec, masks, archive);
+        let terminal = self.terminals.spawn(request)?;
+        let activity = RunActivity {
+            kind: activity_kind(spec.kind),
+            label: spec.label.clone(),
+            terminal,
+            started: spec.started,
+            cwd: spec.cwd.clone(),
+            artifacts: spec.artifacts.clone(),
+        };
+        if let Err(e) = write_activity(&spec.run_dir, &activity) {
+            eprintln!("[worker] {e}");
+        }
+        Ok((self.handle(spec.run_dir, terminal), terminal))
+    }
+
+    /// The handle of a live run; it counts as live until waited for.
+    fn handle(&self, run_dir: PathBuf, terminal: u64) -> Box<dyn RunHandle> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(run_dir.clone(), terminal);
+        Box::new(Run {
+            terminals: Arc::clone(&self.terminals),
+            terminal,
+            live: LiveGuard {
+                live: Arc::clone(&self.live),
+                running: Arc::clone(&self.running),
+                run_dir,
+            },
+        })
+    }
+}
+
+/// What the daemon is asked to start for `spec`.
+fn spawn_request(spec: &JobSpec, masks: Vec<String>, archive: Option<String>) -> SpawnRequest {
+    let mut env = spec.env.clone();
+    env.push((
+        "ZEUGHAUS_RUN_DIR".to_string(),
+        spec.run_dir.to_string_lossy().into_owned(),
+    ));
+    // A run nobody in an editor started would otherwise sit unseen among the
+    // detached terminals, so a triggered run gets a tab in the locked group.
+    // One an editor pressed is opened from its node by whoever wants to look,
+    // a CI job is watched through the CI's transcript, and maintenance runs
+    // unseen.
+    let placement = match spec.kind {
+        RunKind::Trigger => Placement::Triggered,
+        RunKind::CiJob | RunKind::Job | RunKind::Maintenance => Placement::Detached,
+    };
+    SpawnRequest {
+        kind: activity_kind(spec.kind),
+        label: spec.label.clone(),
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: spec
+            .cwd
+            .as_ref()
+            .map(|cwd| cwd.to_string_lossy().into_owned()),
+        env,
+        cols: RUN_COLS,
+        rows: RUN_ROWS,
+        size: SizePolicy::Fixed,
+        placement,
+        masks,
+        archive,
+        secrets: SecretDocs::None,
     }
 }
 
@@ -177,219 +303,175 @@ impl ProcessHost for JobHost {
     }
 
     fn spawn(&self, spec: JobSpec) -> Result<Box<dyn RunHandle>, String> {
-        // Created before the child, because a run whose output cannot be
-        // written is a run nobody can read afterwards -- and that is worth
-        // refusing rather than discovering when it fails. The terminal
-        // appends to it from here on, in whichever process holds the PTY.
-        let wal_path = spec.run_dir.join("wal");
-        WalWriter::open(&wal_path, None)
-            .map_err(|e| format!("cannot create {}: {e}", wal_path.display()))?;
-        let run_dir = spec.run_dir.clone();
-        let run = SavedRun {
-            run_dir: spec.run_dir.clone(),
-            started: spec.started,
-            cwd: spec.cwd.clone(),
-            artifacts: spec.artifacts.clone(),
-        };
-        // A run nobody in an editor started would otherwise sit unseen among
-        // the detached terminals, so a triggered run gets a tab in the locked
-        // group. One an editor pressed is attached from there by whoever
-        // wants to look, a CI job is watched through the CI's transcript,
-        // and maintenance runs unseen.
-        let placement = match spec.kind {
-            RunKind::Trigger => OwnedPlacement::Triggered,
-            RunKind::CiJob | RunKind::Job | RunKind::Maintenance => OwnedPlacement::Detached,
-        };
-
-        let mut env = spec.env;
-        env.push((
-            "ZEUGHAUS_RUN_DIR".to_string(),
-            spec.run_dir.to_string_lossy().into_owned(),
-        ));
-        let profile = Profile {
-            label: spec.label,
-            program: Some(PathBuf::from(spec.program)),
-            args: spec.args,
-            cwd: spec.cwd,
-            env,
-            scrollback_rows: RUN_SCROLLBACK_ROWS,
-        };
-        let kind = activity_kind(spec.kind);
-        let label = profile.label.clone();
-        let terminal = self.mux.spawn_owned(
-            profile,
-            Wal::At(wal_path),
-            RUN_DIMENSIONS,
-            Some(run),
-            placement,
-            kind,
-        )?;
-        let activity = RunActivity {
-            kind,
-            label,
-            terminal: terminal.0,
-            cols: RUN_DIMENSIONS.cols,
-        };
-        if let Err(e) = write_activity(&run_dir, &activity) {
-            eprintln!("[runner] {e}");
-        }
-        self.live.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(Run {
-            mux: self.mux.clone(),
-            terminal,
-            live: Arc::clone(&self.live),
-        }))
+        self.start(spec, Vec::new(), None).map(|(handle, _)| handle)
     }
 }
 
-/// Decrements the live count however the wait ended, panic included: a count
-/// left standing would make a draining runner wait forever.
-struct LiveGuard(Arc<AtomicU32>);
+/// Takes a run off the live count and the running set however its wait
+/// ended, panic included: a count left standing would make a draining worker
+/// wait forever.
+struct LiveGuard {
+    live: Arc<AtomicU32>,
+    running: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    run_dir: PathBuf,
+}
 
 impl Drop for LiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.run_dir);
+        self.live.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// A started run, waited for on the blocking pool.
+/// A started run, waited for on a thread of its own.
 struct Run {
-    mux: MuxService,
-    terminal: TerminalId,
-    live: Arc<AtomicU32>,
+    terminals: Arc<dyn Terminals>,
+    terminal: u64,
+    live: LiveGuard,
 }
 
 impl RunHandle for Run {
     fn wait(self: Box<Self>) -> RunExit {
         let Run {
-            mux,
+            terminals,
             terminal,
-            live,
+            live: _guard,
         } = *self;
-        let _guard = LiveGuard(live);
-        loop {
-            // Gone means someone closed the terminal -- a `CloseTerminal`
-            // command, or the runner shutting the mux down. Either way the
-            // child did not decide how this run ended.
-            let Some(session) = mux.session(terminal) else {
-                return RunExit {
+        match terminals.wait(terminal) {
+            Ok(exit) => RunExit {
+                code: exit.code,
+                killed: exit.killed,
+            },
+            // The daemon cannot say: the terminal is gone without an end,
+            // which is what a kill looks like from here.
+            Err(e) => {
+                eprintln!("[worker] terminal {terminal}: {e}");
+                RunExit {
                     code: None,
                     killed: true,
-                };
-            };
-            if let Some(exit) = session.exit() {
-                let run = match exit {
-                    ExitState::Exited { code } => RunExit {
-                        code: Some(i32::try_from(code).unwrap_or(-1)),
-                        killed: false,
-                    },
-                    // A signal is not an exit code, and a job that was
-                    // signalled did not succeed: no code, not deliberate.
-                    ExitState::Signaled { .. } => RunExit {
-                        code: None,
-                        killed: false,
-                    },
-                    ExitState::Killed => RunExit {
-                        code: None,
-                        killed: true,
-                    },
-                    ExitState::SpawnFailed { .. } => RunExit {
-                        code: None,
-                        killed: false,
-                    },
-                };
-                // The run is over and its log is on disk, whatever the
-                // outcome: the terminal would otherwise stay for the life of
-                // the runner, in the locked group or among the detached ones,
-                // showing what the WAL holds.
-                if let Err(e) = mux.close_terminal(terminal) {
-                    eprintln!("[runner] cannot close a finished run's terminal: {e}");
                 }
-                return run;
             }
-            std::thread::sleep(POLL);
         }
     }
 }
 
-/// Answers hold requests: sets the flag and reports what the runner is doing.
-///
-/// The reply carries the live run count because "held" alone does not answer
-/// the question that is actually being asked -- whether it is safe to stop
-/// this process.
-pub async fn serve_hold(replier: Replier, host: Arc<JobHost>) {
-    loop {
-        let mut request = match replier.accept().await {
-            Ok(request) => request,
-            Err(e) => {
-                eprintln!("[runner] stopped serving hold: {e}");
-                return;
-            }
-        };
-        let payload = match request.take_body().collect(MAX_HOLD_BYTES).await {
-            Ok(payload) => payload,
-            Err(e) => {
-                eprintln!("[runner] unreadable hold request: {e}");
-                continue;
-            }
-        };
-        let Some(hold) = HoldRequest::decode(&payload) else {
-            eprintln!(
-                "[runner] refused a malformed hold request ({} bytes)",
-                payload.len()
-            );
-            continue;
-        };
-        host.hold(hold.held);
-        let reply_body = HoldReply {
-            held: host.held(),
-            live_runs: host.live_runs(),
-        };
+/// Answers one hold request: sets the flag and reports what the worker is
+/// doing. The reply carries the live run count because "held" alone does
+/// not answer the question that is actually being asked -- whether it is
+/// safe to stop this process.
+pub async fn serve_hold(mut exchange: Exchange, host: Arc<JobHost>) {
+    let payload = match exchange.request(MAX_HOLD_BYTES).await {
+        Ok(payload) => payload,
+        Err(e) => {
+            eprintln!("[worker] unreadable hold request: {e}");
+            return;
+        }
+    };
+    let Some(hold) = HoldRequest::decode(&payload) else {
         eprintln!(
-            "[runner] {} ({} live)",
-            if reply_body.held { "held" } else { "released" },
-            reply_body.live_runs
+            "[worker] refused a malformed hold request ({} bytes)",
+            payload.len()
         );
-        let encoded = reply_body.encode();
-        let mut reply = match request.reply(TransferMeta::default()).await {
-            Ok(reply) => reply,
-            Err(e) => {
-                eprintln!("[runner] cannot reply to a hold request: {e}");
-                continue;
-            }
-        };
-        if let Err(e) = reply.write_all(&encoded).await {
-            eprintln!("[runner] cannot write a hold reply: {e}");
-            continue;
-        }
-        if let Err(e) = reply.finish() {
-            eprintln!("[runner] cannot finish a hold reply: {e}");
-        }
+        return;
+    };
+    host.hold(hold.held);
+    let reply = HoldReply {
+        held: host.held(),
+        live_runs: host.live_runs(),
+    };
+    eprintln!(
+        "[worker] {} ({} live)",
+        if reply.held { "held" } else { "released" },
+        reply.live_runs
+    );
+    if let Err(e) = exchange.reply(&reply.encode()).await {
+        eprintln!("[worker] cannot write a hold reply: {e}");
     }
 }
 
-/// A real child in a real PTY through the whole path: the `job.run` node,
-/// this host, the mux and the terminal engine. Unix only, like the engine's
-/// own tests: it drives `/bin/sh`.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Tests that touch the filesystem, network, processes or real time: the
-    /// integration tier (`.config/nextest.toml`).
-    mod io {
-        use super::*;
+    fn spec(kind: RunKind) -> JobSpec {
+        JobSpec {
+            label: "build".to_owned(),
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), "true".to_owned()],
+            env: vec![("A".to_owned(), "1".to_owned())],
+            cwd: Some(PathBuf::from("/work")),
+            run_dir: PathBuf::from("/state/runs/7"),
+            started: 5,
+            artifacts: Vec::new(),
+            kind,
+        }
+    }
 
-        use std::collections::HashMap;
-        use std::io;
+    #[test]
+    fn a_run_asks_for_a_wide_fixed_terminal_placed_by_what_started_it() {
+        let request = spawn_request(&spec(RunKind::Trigger), Vec::new(), None);
+        assert_eq!(
+            (request.cols, request.rows, request.size),
+            (500, 24, SizePolicy::Fixed)
+        );
+        assert_eq!(request.placement, Placement::Triggered);
+        assert_eq!(request.kind, ActivityKind::Trigger);
+        assert_eq!(request.cwd.as_deref(), Some("/work"));
+        assert!(
+            request
+                .env
+                .contains(&("ZEUGHAUS_RUN_DIR".to_owned(), "/state/runs/7".to_owned()))
+        );
+        for kind in [RunKind::Job, RunKind::CiJob, RunKind::Maintenance] {
+            let request = spawn_request(&spec(kind), Vec::new(), None);
+            assert_eq!(request.placement, Placement::Detached);
+        }
+        let ci = spawn_request(
+            &spec(RunKind::CiJob),
+            vec!["s3cr3t".to_owned()],
+            Some("sha256:ci".to_owned()),
+        );
+        assert_eq!(ci.masks, ["s3cr3t"]);
+        assert_eq!(ci.archive.as_deref(), Some("sha256:ci"));
+        assert_eq!(ci.secrets, SecretDocs::None);
+    }
+
+    /// Tests that touch the filesystem: the integration tier.
+    mod io {
+        use super::super::*;
+
+        use std::sync::Mutex;
 
         use zeughaus_core::{DomainPlugin, InputSet, NodeContext, NodeId, Press, Value};
         use zeughaus_job::JobPlugin;
-        use zeughaus_terminal::wal;
 
-        /// A run's output bytes: its WAL.
-        fn run_output(run_dir: &Path) -> io::Result<Vec<u8>> {
-            wal::read_bytes(&run_dir.join("wal"))
+        /// Terminals that end at once with `code`.
+        #[derive(Default)]
+        struct Ending {
+            code: i32,
+            spawned: Mutex<Vec<SpawnRequest>>,
+        }
+
+        impl Terminals for Ending {
+            fn spawn(&self, request: SpawnRequest) -> Result<u64, String> {
+                let mut spawned = self.spawned.lock().unwrap();
+                spawned.push(request);
+                Ok(spawned.len() as u64)
+            }
+
+            fn wait(&self, _: u64) -> Result<zeughaus_link::daemon::RunExit, String> {
+                Ok(zeughaus_link::daemon::RunExit {
+                    code: Some(self.code),
+                    killed: false,
+                })
+            }
+
+            fn close(&self, _: u64) -> Result<(), String> {
+                Ok(())
+            }
         }
 
         fn fresh_state_dir(name: &str) -> PathBuf {
@@ -399,133 +481,61 @@ mod tests {
             dir
         }
 
-        /// Configure a `job.run` node for `sh -c <script>`, press it, and run
-        /// its deferred work to the end as the host loop would.
-        fn run_script(plugin: &JobPlugin, script: &str) -> HashMap<String, Value> {
-            let mut node = plugin.create_node("job.run").expect("job.run exists");
-            // Single quotes group the script into one argument; the scripts here
-            // contain none themselves.
-            node.set_parameter("command", Value::new(format!("/bin/sh -c '{script}'")))
-                .unwrap();
-            node.set_parameter(
-                "fire",
-                Value::new(Press {
-                    payload: "payload-text".to_string(),
-                    external: false,
-                }),
-            )
-            .unwrap();
-            let mut ctx = NodeContext::new(NodeId(1));
-            node.execute(&InputSet::new(), &mut ctx).unwrap();
-            ctx.take_deferred()
-                .expect("a run is deferred, not answered inline")
-                .run()
-                .expect("the run completes")
-        }
-
-        /// The run's output once it contains `needle`, or as it is after five
-        /// seconds. A run is over when its child exited, and what it printed just
-        /// before can still be on its way into the WAL.
-        fn output_with(run_dir: &Path, needle: &str) -> String {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let log =
-                    String::from_utf8_lossy(&run_output(run_dir).unwrap_or_default()).into_owned();
-                if log.contains(needle) || std::time::Instant::now() >= deadline {
-                    return log;
-                }
-                std::thread::sleep(POLL);
-            }
-        }
-
-        /// A host whose mux keeps terminals in this process, on `state_dir`.
-        fn host_on(state_dir: &Path) -> (MuxService, Arc<JobHost>) {
-            let runs = Arc::new(RunDirs::new(state_dir, DEFAULT_KEEP_RUNS));
-            let mux = MuxService::new(
-                crate::mux::incarnation(),
-                Vec::new(),
-                zeughaus_terminal::TerminalHost::Local,
-                Arc::clone(&runs),
-            );
-            (mux.clone(), Arc::new(JobHost::new(mux, runs)))
-        }
-
-        #[test]
-        fn a_failed_run_records_its_code_and_closes_its_terminal() {
-            let state_dir = fresh_state_dir("e2e");
-            let (mux, host) = host_on(&state_dir);
-            let plugin = JobPlugin::new(Arc::clone(&host) as Arc<dyn ProcessHost>);
-
-            // First run: fails with 3. The run is over with its program, so its
-            // terminal, the first the mux handed out, is gone, and the exit record
-            // and the WAL say what happened.
-            let outputs = run_script(
-                &plugin,
-                "echo marker-one got=$ZEUGHAUS_PAYLOAD in=$ZEUGHAUS_RUN_DIR; exit 3",
-            );
-            assert_eq!(outputs["failed"].downcast_ref::<i64>(), Some(&3));
-            assert!(!outputs.contains_key("ok"));
-            let run_dir = PathBuf::from(outputs["dir"].downcast_ref::<String>().unwrap());
-            assert_eq!(run_dir, state_dir.join("runs").join("1"));
-            let log = output_with(&run_dir, "marker-one got=payload-text in=");
-            assert!(
-                log.contains("marker-one got=payload-text in="),
-                "log was: {log:?}"
-            );
-            assert!(
-                log.contains(&format!("in={}", run_dir.display())),
-                "log was: {log:?}"
-            );
-            let exit = std::fs::read_to_string(run_dir.join("exit")).unwrap();
-            assert!(
-                exit.starts_with("code=3\nkilled=false\n"),
-                "exit was: {exit:?}"
-            );
-            assert!(!run_dir.join("code").exists());
-            assert!(
-                mux.session(TerminalId(1)).is_none(),
-                "the failed run's terminal is closed"
-            );
-            assert_eq!(host.live_runs(), 0);
-
-            // Second run: succeeds, and ends the same way.
-            let outputs = run_script(&plugin, "echo marker-two");
-            assert_eq!(outputs["ok"].downcast_ref::<bool>(), Some(&true));
-            let run_dir = PathBuf::from(outputs["dir"].downcast_ref::<String>().unwrap());
-            assert_eq!(run_dir, state_dir.join("runs").join("2"));
-            assert!(output_with(&run_dir, "marker-two").contains("marker-two"));
-            assert!(!run_dir.join("code").exists());
-            assert!(mux.session(TerminalId(2)).is_none());
-
-            // The run says what it was beside its output.
-            let activity = crate::runs::read_activity(&run_dir).expect("activity.json");
-            assert_eq!((activity.kind, activity.cols), (ActivityKind::Job, 500));
-
-            // A restarted host continues the numbering past what is on disk.
-            let (_, restarted) = host_on(&state_dir);
-            assert_eq!(
-                restarted.new_run_dir().unwrap(),
-                state_dir.join("runs").join("3")
-            );
-
-            let _ = std::fs::remove_dir_all(&state_dir);
-        }
-
-        #[test]
-        fn a_held_host_starts_nothing() {
-            let state_dir = fresh_state_dir("held");
-            let (_, host) = host_on(&state_dir);
-            host.hold(true);
-            let plugin = JobPlugin::new(Arc::clone(&host) as Arc<dyn ProcessHost>);
+        fn press(plugin: &JobPlugin) -> Result<Option<Box<dyn zeughaus_core::AsyncWork>>, String> {
             let mut node = plugin.create_node("job.run").unwrap();
             node.set_parameter("command", Value::new("/bin/true".to_string()))
                 .unwrap();
             node.set_parameter("fire", Value::new(Press::default()))
                 .unwrap();
             let mut ctx = NodeContext::new(NodeId(1));
-            let err = node.execute(&InputSet::new(), &mut ctx).unwrap_err();
-            assert!(err.to_string().contains("held"), "was: {err}");
-            assert!(ctx.take_deferred().is_none());
+            node.execute(&InputSet::new(), &mut ctx)
+                .map_err(|e| e.to_string())?;
+            Ok(ctx.take_deferred())
+        }
+
+        #[test]
+        fn a_failed_run_records_its_code_and_its_terminal() {
+            let state_dir = fresh_state_dir("record");
+            let terminals = Arc::new(Ending {
+                code: 3,
+                ..Ending::default()
+            });
+            let host = Arc::new(JobHost::new(
+                Arc::clone(&terminals) as Arc<dyn Terminals>,
+                Arc::new(RunDirs::new(&state_dir, DEFAULT_KEEP_RUNS)),
+            ));
+            let plugin = JobPlugin::new(Arc::clone(&host) as Arc<dyn ProcessHost>);
+            let outputs = press(&plugin)
+                .unwrap()
+                .expect("a run is deferred")
+                .run()
+                .expect("the run completes");
+            assert_eq!(outputs["failed"].downcast_ref::<i64>(), Some(&3));
+            let run_dir = state_dir.join("runs").join("1");
+            let exit = std::fs::read_to_string(run_dir.join("exit")).unwrap();
+            assert!(exit.starts_with("code=3\nkilled=false\n"), "{exit:?}");
+            let activity = read_activity(&run_dir).expect("activity.json");
+            assert_eq!((activity.kind, activity.terminal), (ActivityKind::Job, 1));
+            assert_eq!(host.live_runs(), 0);
+            assert!(!host.has_run(&run_dir));
+            let _ = std::fs::remove_dir_all(&state_dir);
+        }
+
+        #[test]
+        fn a_held_host_starts_nothing() {
+            let state_dir = fresh_state_dir("held");
+            let terminals = Arc::new(Ending::default());
+            let host = Arc::new(JobHost::new(
+                Arc::clone(&terminals) as Arc<dyn Terminals>,
+                Arc::new(RunDirs::new(&state_dir, DEFAULT_KEEP_RUNS)),
+            ));
+            host.hold(true);
+            let plugin = JobPlugin::new(Arc::clone(&host) as Arc<dyn ProcessHost>);
+            let Err(err) = press(&plugin) else {
+                panic!("a held host must refuse the run");
+            };
+            assert!(err.contains("held"), "was: {err}");
+            assert!(terminals.spawned.lock().unwrap().is_empty());
             assert!(!state_dir.join("runs").exists());
         }
     }

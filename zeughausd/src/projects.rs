@@ -13,13 +13,15 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use weida::{Replier, TransferMeta};
 use zeughaus_link::{
     MAX_PROJECTS_REQUEST_BYTES, ProjectView, ProjectsReply, ProjectsRequest, normalize_origin,
 };
+
+use crate::parked::Exchange;
 
 /// How long a listing is answered from the cache.
 const CACHE_FOR: Duration = Duration::from_secs(300);
@@ -371,81 +373,66 @@ fn discover(state_dir: &Path) -> ProjectsReply {
     }
 }
 
-/// Answers project requests until the replier goes away.
-pub async fn serve(replier: Replier, state_dir: PathBuf) {
-    let mut cache: Option<(Instant, ProjectsReply)> = None;
-    loop {
-        let mut request = match replier.accept().await {
-            Ok(request) => request,
-            Err(e) => {
-                eprintln!("[runner] stopped serving projects: {e}");
-                return;
-            }
-        };
-        let asked = match request
-            .take_body()
-            .collect(MAX_PROJECTS_REQUEST_BYTES)
+/// The newest listing, answered again for [`CACHE_FOR`] unless a request
+/// asks for a refresh.
+#[derive(Default)]
+pub struct ProjectsCache {
+    listed: tokio::sync::Mutex<Option<(Instant, ProjectsReply)>>,
+}
+
+/// Answers one projects request.
+pub async fn serve(mut exchange: Exchange, state_dir: PathBuf, cache: Arc<ProjectsCache>) {
+    let asked = match exchange.request(MAX_PROJECTS_REQUEST_BYTES).await {
+        Ok(asked) => asked,
+        Err(e) => {
+            eprintln!("[worker] unreadable projects request: {e}");
+            return;
+        }
+    };
+    let asked = ProjectsRequest::decode(&asked).unwrap_or_default();
+    let answer = match asked.facts {
+        // About one project, with the listing as far as it is cached.
+        Some(origin) => {
+            let listed = cache.listed.lock().await.as_ref().map(|(_, r)| r.clone());
+            let dir = state_dir.clone();
+            let facts = tokio::task::spawn_blocking(move || {
+                let config = read_config(&dir).unwrap_or_default();
+                facts::gather(
+                    &origin,
+                    listed.as_ref(),
+                    &config,
+                    zeughaus_link::agents::work_root().as_deref(),
+                )
+            })
             .await
-        {
-            Ok(asked) => asked,
-            Err(e) => {
-                eprintln!("[runner] unreadable projects request: {e}");
-                continue;
+            .unwrap_or_default();
+            ProjectsReply {
+                facts: Some(facts),
+                ..ProjectsReply::default()
             }
-        };
-        let asked = ProjectsRequest::decode(&asked).unwrap_or_default();
-        let answer = match asked.facts {
-            // About one project, with the listing as far as it is cached.
-            Some(origin) => {
-                let (dir, listed) = (state_dir.clone(), cache.as_ref().map(|(_, r)| r.clone()));
-                let facts = tokio::task::spawn_blocking(move || {
-                    let config = read_config(&dir).unwrap_or_default();
-                    facts::gather(
-                        &origin,
-                        listed.as_ref(),
-                        &config,
-                        zeughaus_link::agents::work_root().as_deref(),
-                    )
-                })
-                .await
-                .unwrap_or_default();
-                ProjectsReply {
-                    facts: Some(facts),
-                    ..ProjectsReply::default()
+        }
+        None => {
+            // Held across the listing: two editors asking at once share it.
+            let mut listed = cache.listed.lock().await;
+            let fresh = listed
+                .as_ref()
+                .filter(|(at, _)| !asked.refresh && at.elapsed() < CACHE_FOR)
+                .map(|(_, reply)| reply.clone());
+            match fresh {
+                Some(reply) => reply,
+                None => {
+                    let dir = state_dir.clone();
+                    let reply = tokio::task::spawn_blocking(move || discover(&dir))
+                        .await
+                        .unwrap_or_default();
+                    *listed = Some((Instant::now(), reply.clone()));
+                    reply
                 }
             }
-            None => {
-                let fresh = cache
-                    .as_ref()
-                    .filter(|(at, _)| !asked.refresh && at.elapsed() < CACHE_FOR)
-                    .map(|(_, reply)| reply.clone());
-                match fresh {
-                    Some(reply) => reply,
-                    None => {
-                        let dir = state_dir.clone();
-                        let reply = tokio::task::spawn_blocking(move || discover(&dir))
-                            .await
-                            .unwrap_or_default();
-                        cache = Some((Instant::now(), reply.clone()));
-                        reply
-                    }
-                }
-            }
-        };
-        let mut reply = match request.reply(TransferMeta::default()).await {
-            Ok(reply) => reply,
-            Err(e) => {
-                eprintln!("[runner] cannot reply to a projects request: {e}");
-                continue;
-            }
-        };
-        if let Err(e) = reply.write_all(&answer.encode()).await {
-            eprintln!("[runner] cannot write a projects reply: {e}");
-            continue;
         }
-        if let Err(e) = reply.finish() {
-            eprintln!("[runner] cannot finish a projects reply: {e}");
-        }
+    };
+    if let Err(e) = exchange.reply(&answer.encode()).await {
+        eprintln!("[worker] cannot write a projects reply: {e}");
     }
 }
 

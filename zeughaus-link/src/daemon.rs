@@ -27,6 +27,12 @@ pub const DAEMON_SHIM_SPEC_PATH: &str = "/daemon/shim-spec";
 /// The worker tells the daemon which graphs its document holds, for the
 /// tabs that show them: [`GraphSync`] in, `()` out.
 pub const DAEMON_GRAPHS_PATH: &str = "/daemon/graphs";
+/// Held open by a process of the user for as long as it wants to learn that
+/// the daemon went away: the daemon writes nothing on it, so its end is the
+/// daemon's. Nothing in, nothing out.
+pub const DAEMON_WATCH_PATH: &str = "/daemon/watch";
+/// A user's workspace: the zeughaus-mux control exchange; any access of the user.
+pub const WORKSPACE_PATH: &str = "/workspace";
 
 /// The most one frame of the local API carries: a spec holds an
 /// environment and the secrets a log masks.

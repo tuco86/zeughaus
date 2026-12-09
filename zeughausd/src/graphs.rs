@@ -16,13 +16,13 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
-use weida::{IncomingRequest, OutgoingTransfer, Replier, TransferMeta};
 use zeughaus_core::document::{EdgeData, GraphDocument, NodeData};
+use zeughaus_link::route::Access;
 use zeughaus_link::{GRAPH_MAJOR, GraphChange, GraphEdit, GraphMessage};
 
-use crate::transport::principal_of;
+use crate::parked::Exchange;
 
 /// How deep a parent chain may be before it is taken for a loop. No graph is
 /// nested this deep by hand, and a file pointing back at its own subtree must
@@ -552,48 +552,21 @@ impl GraphService {
         )
     }
 
-    /// Accepts exchanges until the replier goes away, which for this process
-    /// means never.
-    pub async fn accept(self, replier: Replier) {
-        loop {
-            match replier.accept().await {
-                Ok(request) => {
-                    let service = self.clone();
-                    tokio::spawn(async move { service.serve(request).await });
-                }
-                Err(e) => {
-                    eprintln!("[graph] stopped accepting: {e}");
-                    return;
-                }
-            }
-        }
-    }
-
     /// One editor's exchange, from its `Attach` to the end of either half.
-    async fn serve(self, mut request: IncomingRequest) {
-        let Some(principal) = principal_of(request.meta()) else {
-            eprintln!("[graph] refused an exchange from a peer that proved no identity");
-            request.refuse(weida::ErrorCode::Rejected).await;
-            return;
-        };
-        let mut body = request.take_body();
-        let canceled = request.canceled();
+    /// A caller with view access follows the document and may not edit it.
+    pub async fn serve(self, exchange: Exchange) {
+        let principal = exchange.principal();
+        let may_edit = exchange.access == Access::Control;
+        let Exchange {
+            from: mut body,
+            mut to,
+            ..
+        } = exchange;
         let first = match read_message(&mut body).await {
             Ok(Some(message)) => message,
-            Ok(None) => {
-                request.refuse(weida::ErrorCode::Rejected).await;
-                return;
-            }
+            Ok(None) => return,
             Err(e) => {
                 eprintln!("[graph] {principal}: unreadable first frame: {e}");
-                request.refuse(weida::ErrorCode::Rejected).await;
-                return;
-            }
-        };
-        let mut reply = match request.reply(TransferMeta::default()).await {
-            Ok(reply) => reply,
-            Err(e) => {
-                eprintln!("[graph] {principal}: cannot open the reply half: {e}");
                 return;
             }
         };
@@ -607,30 +580,30 @@ impl GraphService {
                     _ => "the first frame must be Attach".to_owned(),
                 };
                 let _ = write_message(
-                    &mut reply,
+                    &mut to,
                     &GraphMessage::Refused {
                         request: 0,
                         message,
                     },
                 )
                 .await;
-                let _ = reply.finish();
+                let _ = to.shutdown().await;
                 return;
             }
         }
 
-        if let Err(e) = self.exchange(&principal, body, &mut reply, canceled).await {
+        if let Err(e) = self.exchange(&principal, may_edit, body, &mut to).await {
             eprintln!("[graph] {principal}: {e}");
         }
-        let _ = reply.finish();
+        let _ = to.shutdown().await;
     }
 
     async fn exchange(
         &self,
         principal: &str,
-        mut body: weida::IncomingTransfer,
-        reply: &mut OutgoingTransfer,
-        canceled: impl Future<Output = ()>,
+        may_edit: bool,
+        mut body: Box<dyn AsyncRead + Send + Unpin>,
+        reply: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<(), String> {
         // Subscribed before the snapshot: a change landing in between wakes
         // the loop below, which then finds nothing newer than the snapshot.
@@ -667,10 +640,8 @@ impl GraphService {
             }
         });
 
-        let mut canceled = std::pin::pin!(canceled);
         let result = loop {
             tokio::select! {
-                () = &mut canceled => break Ok(()),
                 changed = revision.changed() => {
                     if changed.is_err() {
                         break Ok(());
@@ -698,6 +669,13 @@ impl GraphService {
                     }
                 }
                 message = incoming.recv() => match message {
+                    Some(GraphMessage::Edit { request, .. }) if !may_edit => {
+                        let message = "this key may follow the graph, not edit it".to_owned();
+                        let refused = GraphMessage::Refused { request, message };
+                        if let Err(e) = write_message(reply, &refused).await {
+                            break Err(e);
+                        }
+                    }
                     Some(GraphMessage::Edit { request, edit }) => {
                         if let Err(message) = self.edit(principal, edit) {
                             let refused = GraphMessage::Refused { request, message };
@@ -737,7 +715,7 @@ async fn read_message<R: AsyncRead + Unpin>(
 
 /// Writes one frame.
 async fn write_message(
-    writer: &mut OutgoingTransfer,
+    writer: &mut (dyn AsyncWrite + Send + Unpin),
     message: &GraphMessage,
 ) -> Result<(), String> {
     let bytes = message.encode()?;
@@ -966,9 +944,6 @@ mod tests {
 
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        use weida::{ClientTls, EndpointAddr, Runtime, Trust};
-        use zeughaus_link::GRAPH_PATH;
-
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
         /// A state directory that removes itself.
@@ -1042,8 +1017,8 @@ mod tests {
         }
 
         struct Editor {
-            request: OutgoingTransfer,
-            reply: weida::IncomingTransfer,
+            request: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            reply: tokio::io::ReadHalf<tokio::io::DuplexStream>,
         }
 
         impl Editor {
@@ -1062,44 +1037,32 @@ mod tests {
             }
         }
 
-        async fn attach(requester: &weida::Requester) -> Editor {
-            let (mut request, reply) = requester.open(TransferMeta::default()).await.expect("open");
-            write_message(&mut request, &GraphMessage::Attach { major: GRAPH_MAJOR })
-                .await
-                .expect("attach");
-            let reply = reply.recv().await.expect("reply half");
-            Editor { request, reply }
+        /// An editor's exchange with `access`, served by `graphs`.
+        async fn attach(graphs: &GraphService, access: Access) -> Editor {
+            let (near, far) = tokio::io::duplex(64 << 10);
+            let (reply, request) = tokio::io::split(near);
+            let (far_from, far_to) = tokio::io::split(far);
+            tokio::spawn(graphs.clone().serve(Exchange {
+                caller: zeughaus_link::route::Caller::Local { uid: 1000 },
+                access,
+                from: Box::new(far_from),
+                to: Box::new(far_to),
+            }));
+            let mut editor = Editor { request, reply };
+            editor
+                .send(GraphMessage::Attach { major: GRAPH_MAJOR })
+                .await;
+            editor
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn editors_see_each_others_changes_and_only_the_sender_a_refusal() {
             let dir = TempDir::new("protocol");
-            let net = weida::SimNet::new();
-            let (transport, identity) = crate::transport::sim::transport(&net).await;
             let (graphs, _changes, _initial) = GraphService::load(&dir.0);
-            let replier = transport
-                .listener()
-                .replier(GRAPH_PATH)
-                .expect("graph endpoint");
-            tokio::spawn(graphs.clone().accept(replier));
-
-            let mut addr = EndpointAddr::parse(transport.url()).expect("announced url");
-            addr.path = GRAPH_PATH.to_owned();
-            let url = addr.to_string();
-            let runtime =
-                Runtime::new(crate::transport::sim::config(&net)).expect("client runtime");
-            let mut editors = Vec::new();
-            for _ in 0..2 {
-                let requester = runtime
-                    .requester(ClientTls::new(Trust::by_address()).with_identity(identity.clone()));
-                requester.connect(&url).await.expect("connect");
-                editors.push((attach(&requester).await, requester));
-            }
-            let [(a, _ra), (b, _rb)] = &mut editors[..] else {
-                unreachable!()
-            };
-
-            for editor in [&mut *a, &mut *b] {
+            let mut a = attach(&graphs, Access::Control).await;
+            let mut b = attach(&graphs, Access::Control).await;
+            let mut viewer = attach(&graphs, Access::View).await;
+            for editor in [&mut a, &mut b, &mut viewer] {
                 assert_eq!(
                     editor.next().await,
                     GraphMessage::Attached {
@@ -1120,6 +1083,7 @@ mod tests {
             };
             assert_eq!(a.next().await, created);
             assert_eq!(b.next().await, created);
+            assert_eq!(viewer.next().await, created);
 
             a.send(GraphMessage::Edit {
                 request: 2,
@@ -1134,7 +1098,20 @@ mod tests {
                 }
             );
 
-            // B's next frame is the following change, so no refusal came its way.
+            // A key with view access follows the document and edits nothing.
+            viewer
+                .send(GraphMessage::Edit {
+                    request: 7,
+                    edit: create(node(3, 0)),
+                })
+                .await;
+            assert!(matches!(
+                viewer.next().await,
+                GraphMessage::Refused { request: 7, .. }
+            ));
+
+            // B's next frame is the following change, so neither refusal
+            // came its way, and the viewer's node never existed.
             a.send(GraphMessage::Edit {
                 request: 3,
                 edit: create(node(2, 0)),
@@ -1146,6 +1123,7 @@ mod tests {
             };
             assert_eq!(a.next().await, second);
             assert_eq!(b.next().await, second);
+            assert_eq!(viewer.next().await, second);
         }
     }
 }

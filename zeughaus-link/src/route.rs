@@ -85,8 +85,9 @@ pub enum Backend {
         users: Vec<String>,
         build: u64,
     },
-    /// A user's worker parking at its host's daemon.
-    Worker,
+    /// A user's worker parking at its host's daemon, with its build: a
+    /// daemon of another build asks it to restart.
+    Worker { build: u64 },
     /// The shim of terminal `n` parking at its host's daemon.
     Session(u64),
 }
@@ -228,7 +229,7 @@ mod tests {
                 users: vec!["zeughaus".into(), "hannes".into()],
                 build: 412,
             },
-            Backend::Worker,
+            Backend::Worker { build: 412 },
             Backend::Session(3),
         ] {
             round_trip(Park {

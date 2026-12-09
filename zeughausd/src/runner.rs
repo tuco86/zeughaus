@@ -6,7 +6,7 @@
 //! without a transport.
 //!
 //! This runner executes every node of its document. The node mirror kept here
-//! only tells the terminal mux which graphs and names exist and notices a
+//! only tells the host's workspace which graphs and names exist and notices a
 //! rename or a reparent; type ids and pins are read back out of the
 //! [`GraphExecutor`] rather than mirrored beside it.
 
@@ -14,20 +14,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use weida::Publisher;
 use zeughaus_core::{
     DomainPlugin, EdgeData, EdgeId, Image, NodeData, NodeId, PinDirection, Press, Ty,
     TypeConverters, Value, encode_scalar, occupancy_winner,
 };
-use zeughaus_link::{
-    ErrorRow, GraphChange, OutputRow, RejectionRow, RuntimeEvent, Snapshot, TOPIC_ACTIVITY,
-    TOPIC_EDGE, TOPIC_ERROR, TOPIC_MACHINE, TOPIC_OUTPUT,
-};
+use zeughaus_link::daemon::GraphSync;
+use zeughaus_link::{ErrorRow, GraphChange, OutputRow, RejectionRow, RuntimeEvent, Snapshot};
 use zeughaus_runtime::{DeferredWork, GraphExecutor};
 
+use crate::events::EventHub;
 use crate::feed::FrameRegistry;
 use crate::jobs::JobHost;
-use crate::mux::GraphSync;
 
 /// Outcome of one node's deferred work, as reported back by the host loop.
 pub type AsyncResult = Result<HashMap<String, Value>, String>;
@@ -44,19 +41,15 @@ pub struct Runner {
     /// from it. Only what changed is sent, because a capture graph runs at
     /// frame rate and an unchanged value must cost nothing.
     published: Published,
-    /// Where runtime events go. `None` when the transport failed to start:
-    /// publishing then does nothing, the same degradation as having no feed.
-    publisher: Option<Publisher>,
+    /// Where runtime events go: every editor that follows them.
+    events: EventHub,
     /// Stamped on every event and on the snapshot, so an editor can tell a
-    /// message it already applied from a newer one. Pub/Sub messages travel on
-    /// separate QUIC streams and may reorder.
+    /// message it already applied from a newer one: a follower that fell
+    /// behind reads the snapshot again.
     seq: u64,
     /// The current output set, served to editors that join late. Shared with
     /// the task answering `/snapshot`.
     snapshot: Arc<Mutex<Snapshot>>,
-    /// The last publish failure written to the log, so a broken publisher
-    /// reports once instead of once per event.
-    logged_publish: Option<String>,
     /// When each clocked node is next due.
     due: HashMap<NodeId, Instant>,
     /// Node errors already written to the log, so a failing node reports once
@@ -82,7 +75,7 @@ pub struct Runner {
 impl Runner {
     pub fn new(
         frames: Arc<FrameRegistry>,
-        publisher: Option<Publisher>,
+        events: EventHub,
         snapshot: Arc<Mutex<Snapshot>>,
         host: Option<Arc<JobHost>>,
     ) -> Self {
@@ -100,7 +93,7 @@ impl Runner {
             Box::new(zeughaus_record::RecordPlugin),
             Box::new(zeughaus_llm::LlmPlugin),
             // Last, and the only plugin that needs this process: a job node
-            // runs a process, and without a mux there is nothing to run it
+            // runs a process, and without a daemon there is nothing to run it
             // in, so a runner with no transport registers the same detached
             // plugin an editor does and every job node refuses.
             match host {
@@ -129,10 +122,9 @@ impl Runner {
             nodes: HashMap::new(),
             graphs_changed: false,
             published: Published::default(),
-            publisher,
+            events,
             seq: 0,
             snapshot,
-            logged_publish: None,
             due: HashMap::new(),
             logged_errors: HashMap::new(),
             applied_params: AppliedParams::default(),
@@ -249,13 +241,10 @@ impl Runner {
                 continue;
             }
             let seq = self.next_seq();
-            self.emit(
-                TOPIC_EDGE,
-                RuntimeEvent::Edge {
-                    seq,
-                    edge_id: edge.0,
-                },
-            );
+            self.emit(RuntimeEvent::Edge {
+                seq,
+                edge_id: edge.0,
+            });
         }
         self.refresh_frames();
     }
@@ -304,30 +293,12 @@ impl Runner {
     /// snapshot carries it, and an editor that is not connected never sees it.
     pub fn report_alert(&mut self, title: String, body: String) {
         let seq = self.next_seq();
-        self.emit(TOPIC_MACHINE, RuntimeEvent::Alert { seq, title, body });
+        self.emit(RuntimeEvent::Alert { seq, title, body });
     }
 
-    /// Tells connected editors that one of this runner's terminals started,
-    /// exited or closed.
-    pub fn report_activity(&mut self, entry: zeughaus_link::ActivityEntry) {
-        let seq = self.next_seq();
-        self.emit(TOPIC_ACTIVITY, RuntimeEvent::Activity { seq, entry });
-    }
-
-    /// Publishes one event on `topic`. A failure is reported once per distinct
-    /// message: a broken publisher fails on every event, and a log line per
-    /// event would bury everything else.
-    fn emit(&mut self, topic: &str, event: RuntimeEvent) {
-        let Some(publisher) = &self.publisher else {
-            return;
-        };
-        if let Err(e) = publisher.publish(topic, event.encode()) {
-            let text = e.to_string();
-            if self.logged_publish.as_deref() != Some(text.as_str()) {
-                eprintln!("[runner] cannot publish on {topic}: {text}");
-                self.logged_publish = Some(text);
-            }
-        }
+    /// Hands one event to the editors that follow its topic.
+    fn emit(&mut self, event: RuntimeEvent) {
+        self.events.emit(&event);
     }
 
     fn apply_node_upsert(&mut self, nd: NodeData) {
@@ -376,7 +347,7 @@ impl Runner {
         std::mem::take(&mut self.graphs_changed)
     }
 
-    /// What the terminal mux needs to keep its graph panes in line with the
+    /// What the host's workspace needs to keep its graph panes in line with the
     /// document: this runner's top-level graphs, every node's name and id.
     pub fn graph_sync(&self) -> GraphSync {
         let mut owned: Vec<u64> = self
@@ -443,7 +414,7 @@ impl Runner {
                             key: name.clone(),
                             message,
                         };
-                        self.emit(TOPIC_ERROR, event);
+                        self.emit(event);
                     }
                 }
                 // The value arrived, so whatever was refused for this setting
@@ -458,7 +429,7 @@ impl Runner {
                             node_id: id.0,
                             key: name.clone(),
                         };
-                        self.emit(TOPIC_ERROR, event);
+                        self.emit(event);
                     }
                 }
             }
@@ -631,7 +602,7 @@ impl Runner {
                         pin,
                     },
                 };
-                self.emit(TOPIC_OUTPUT, event);
+                self.emit(event);
             }
         }
         self.published.flush(self.seq, &self.snapshot);
@@ -668,7 +639,7 @@ impl Runner {
                 },
                 None => RuntimeEvent::NodeErrorCleared { seq, node_id: id.0 },
             };
-            self.emit(TOPIC_ERROR, event);
+            self.emit(event);
         }
         self.published.set_errors(current);
         self.published.flush(self.seq, &self.snapshot);

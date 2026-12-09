@@ -17,18 +17,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use weida::{Replier, TransferMeta};
 use zeughaus_link::{ActivityKind, MAX_RUN_REQUEST_BYTES, RunFileReply, RunFileRequest};
 
-/// What `activity.json` of a run directory says about the terminal whose
-/// output it holds.
+use crate::parked::Exchange;
+
+/// What `activity.json` of a run directory says about the terminal that
+/// runs it, and what a restarted worker needs to finish the run when it
+/// ends: the terminal it waits for through the daemon, and the exit record's
+/// start, directory and artifacts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunActivity {
     pub kind: ActivityKind,
     pub label: String,
     pub terminal: u64,
-    /// The grid width the output was written at, which a replay uses.
-    pub cols: u16,
+    pub started: u64,
+    pub cwd: Option<PathBuf>,
+    pub artifacts: Vec<String>,
 }
 
 pub const ACTIVITY_FILE: &str = "activity.json";
@@ -42,10 +46,10 @@ pub fn read_activity(run_dir: &Path) -> Option<RunActivity> {
     serde_json::from_slice(&text).ok()
 }
 
-/// The run directories under `<state-dir>/runs/`: one per job run, CI job,
-/// maintenance task and closed shell or session, numbered past every
-/// directory that already exists, so a restarted runner cannot hand out an
-/// id whose directory holds someone else's output.
+/// The run directories under `<state-dir>/runs/`: one per job run, CI job
+/// and maintenance task, numbered past every directory that already exists,
+/// so a restarted worker cannot hand out an id whose directory holds someone
+/// else's run.
 pub struct RunDirs {
     root: PathBuf,
     next: AtomicU64,
@@ -75,14 +79,6 @@ impl RunDirs {
         Ok((id, dir))
     }
 
-    /// The id of `dir` when it is one of these run directories.
-    pub fn id_of(&self, dir: &Path) -> Option<u64> {
-        if dir.parent() != Some(self.root.as_path()) {
-            return None;
-        }
-        dir.file_name()?.to_str()?.parse().ok()
-    }
-
     /// Every run id, newest first.
     pub fn ids(&self) -> Vec<u64> {
         run_ids(&self.root)
@@ -110,14 +106,10 @@ fn run_ids(runs: &Path) -> Vec<u64> {
 }
 
 /// Whether the run in `dir` may go once newer ones replace it: a run that
-/// exited cleanly, and the output of a closed shell or session whatever its
-/// end. A failed run, one without a record yet and an unreadable one stay.
+/// exited cleanly. A failed run, one without a record yet and an unreadable
+/// one stay.
 fn prunable(dir: &Path) -> bool {
-    let clean = std::fs::read_to_string(dir.join("exit"))
-        .is_ok_and(|record| record.starts_with("code=0\n"));
-    clean
-        || read_activity(dir)
-            .is_some_and(|a| matches!(a.kind, ActivityKind::Shell | ActivityKind::Session))
+    std::fs::read_to_string(dir.join("exit")).is_ok_and(|record| record.starts_with("code=0\n"))
 }
 
 /// Deletes prunable runs beyond the `keep` newest. Failures to delete are
@@ -140,39 +132,18 @@ fn prune_runs(runs: &Path, keep: usize) {
     }
 }
 
-/// Answers run-file requests until the replier goes away, which for this
-/// process means never: it owns the replier for the life of the program.
-pub async fn serve_runs(replier: Replier, state_dir: PathBuf) {
-    loop {
-        let mut request = match replier.accept().await {
-            Ok(request) => request,
-            Err(e) => {
-                eprintln!("[runner] stopped serving run files: {e}");
-                return;
-            }
-        };
-        let asked = match request.take_body().collect(MAX_RUN_REQUEST_BYTES).await {
-            Ok(asked) => asked,
-            Err(e) => {
-                eprintln!("[runner] unreadable run request: {e}");
-                continue;
-            }
-        };
-        let answer = chunk(&state_dir, &asked).await.encode();
-        let mut reply = match request.reply(TransferMeta::default()).await {
-            Ok(reply) => reply,
-            Err(e) => {
-                eprintln!("[runner] cannot reply to a run request: {e}");
-                continue;
-            }
-        };
-        if let Err(e) = reply.write_all(&answer).await {
-            eprintln!("[runner] cannot write a run chunk: {e}");
-            continue;
+/// Answers one run-file request.
+pub async fn serve_runs(mut exchange: Exchange, state_dir: PathBuf) {
+    let asked = match exchange.request(MAX_RUN_REQUEST_BYTES).await {
+        Ok(asked) => asked,
+        Err(e) => {
+            eprintln!("[worker] unreadable run request: {e}");
+            return;
         }
-        if let Err(e) = reply.finish() {
-            eprintln!("[runner] cannot finish a run chunk: {e}");
-        }
+    };
+    let answer = chunk(&state_dir, &asked).await.encode();
+    if let Err(e) = exchange.reply(&answer).await {
+        eprintln!("[worker] cannot write a run chunk: {e}");
     }
 }
 
@@ -187,7 +158,8 @@ async fn chunk(state_dir: &Path, asked: &[u8]) -> RunFileReply {
     let Some(request) = RunFileRequest::decode(asked) else {
         return empty(0);
     };
-    if request.validate().is_err() {
+    // A terminal's log is the CI's to keep, not a file of the run.
+    if request.validate().is_err() || request.name == "wal" {
         return empty(request.offset);
     }
     let path = state_dir
@@ -297,10 +269,10 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// Oldest to newest: green, red, green, no record (cut short), a
-        /// failed shell's output, green, green. The two newest prunable runs
-        /// stay; the older green ones and the shell beyond them go, and the
-        /// failed run, the recordless one and the new one are untouched.
+        /// Oldest to newest: green, red, green, no record (cut short), red,
+        /// green, green. The two newest green runs stay; the older green ones
+        /// go, and the failed runs, the recordless one and the new one are
+        /// untouched.
         #[test]
         fn only_prunable_runs_beyond_the_newest_are_pruned() {
             let state_dir = temp_dir("prune");
@@ -314,9 +286,11 @@ mod tests {
                 if let Some(kind) = kind {
                     let activity = RunActivity {
                         kind,
-                        label: "bash".to_owned(),
+                        label: "job".to_owned(),
                         terminal: id,
-                        cols: 80,
+                        started: 0,
+                        cwd: None,
+                        artifacts: Vec::new(),
                     };
                     write_activity(&dir, &activity).unwrap();
                 }
@@ -325,16 +299,14 @@ mod tests {
             record(2, Some("code=3\nkilled=false\n"), None);
             record(3, Some("code=0\nkilled=false\n"), None);
             record(4, None, None);
-            record(5, Some("code=1\nkilled=false\n"), Some(ActivityKind::Shell));
+            record(5, Some("code=1\nkilled=false\n"), Some(ActivityKind::Job));
             record(6, Some("code=0\nkilled=false\n"), None);
             record(7, Some("code=0\nkilled=false\n"), Some(ActivityKind::Job));
 
             let dirs = RunDirs::new(&state_dir, 2);
             let (id, fresh) = dirs.create().unwrap();
-            assert_eq!((id, fresh.clone()), (8, runs.join("8")));
-            assert_eq!(dirs.id_of(&fresh), Some(8));
-            assert_eq!(dirs.id_of(&state_dir.join("8")), None);
-            assert_eq!(dirs.ids(), vec![8, 7, 6, 4, 2]);
+            assert_eq!((id, fresh), (8, runs.join("8")));
+            assert_eq!(dirs.ids(), vec![8, 7, 6, 5, 4, 2]);
             // A restarted runner continues the numbering past what is on disk.
             assert_eq!(RunDirs::new(&state_dir, 2).create().unwrap().0, 9);
             let _ = std::fs::remove_dir_all(&state_dir);

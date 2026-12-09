@@ -1,25 +1,22 @@
-//! Agent sessions the CI opens on this worker, each in a terminal of the
-//! worker's mux, and the work shell of a project. Both run `zeughaus-cli`
-//! (`plan`, `master`, `work`), which does the session's work; this side
-//! opens the terminal, refuses a master its clone cannot take before the
-//! terminal opens, and reads the last words of a master that ended.
+//! Agent sessions the CI opens on this worker, each in a terminal the host's
+//! daemon starts. They run `zeughaus-cli` (`plan`, `master`), which does the
+//! session's work; this side opens the terminal, refuses a master its clone
+//! cannot take before the terminal opens, and reads the last words of a
+//! master that ended.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zeughaus_link::SessionKind;
 use zeughaus_link::agents::{
     agent_root, earlier_session, master_dir, master_sessions, master_start, plan_clone_dir,
 };
-#[cfg(unix)]
-use zeughaus_link::agents::{checkout_of, work_root};
+use zeughaus_link::daemon::{Placement, SecretDocs, SizePolicy, SpawnRequest};
 use zeughaus_link::enlist::SessionSpec;
 use zeughaus_link::names::valid_name;
-use zeughaus_mux::{Dimensions, TerminalId};
-use zeughaus_terminal::Profile;
-use zeughaus_terminal::wal::Wal;
 
 use crate::enlist::SessionHost;
-use crate::mux::{MuxService, OwnedPlacement};
+use crate::jobs::Terminals;
 
 /// The `zeughaus-cli` beside `exe`, this process's binary, else the one on
 /// `PATH`. Looked for at every start, so one installed beside the daemon
@@ -33,17 +30,17 @@ pub fn cli_program(exe: &Path) -> PathBuf {
     }
 }
 
-/// Opens agent sessions in the worker's mux.
+/// Opens agent sessions in terminals of the host's daemon.
 pub struct Agents {
-    mux: MuxService,
+    terminals: Arc<dyn Terminals>,
     state_dir: PathBuf,
     exe: PathBuf,
 }
 
 impl Agents {
-    pub fn new(mux: MuxService, state_dir: PathBuf, exe: PathBuf) -> Agents {
+    pub fn new(terminals: Arc<dyn Terminals>, state_dir: PathBuf, exe: PathBuf) -> Agents {
         Agents {
-            mux,
+            terminals,
             state_dir,
             exe,
         }
@@ -126,77 +123,39 @@ impl SessionHost for Agents {
         if !machines.is_empty() {
             env.push(("ZEUGHAUS_MACHINES".to_owned(), machines));
         }
-        let profile = Profile {
-            label,
-            program: Some(cli_program(&self.exe)),
-            args,
-            cwd: Some(cwd),
-            env,
-            scrollback_rows: 20_000,
-        };
         // Plan sessions and masters open as tabs in their repository's
-        // locked group, where they are seen working; closing the tab
-        // stops the session.
-        let placement = OwnedPlacement::Project(spec.origin.clone());
-        let TerminalId(terminal) = self.mux.spawn_owned(
-            profile,
-            Wal::Capped,
-            Dimensions { cols: 80, rows: 24 },
-            None,
-            placement,
-            zeughaus_link::ActivityKind::Session,
-        )?;
-        Ok(terminal)
+        // locked group, where they are seen working; closing the tab stops
+        // the session. The CI that opened it keeps its log.
+        self.terminals.spawn(SpawnRequest {
+            kind: zeughaus_link::ActivityKind::Session,
+            label,
+            program: cli_program(&self.exe).to_string_lossy().into_owned(),
+            args,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            env,
+            cols: 80,
+            rows: 24,
+            size: SizePolicy::Follow,
+            placement: Placement::Project(spec.origin.clone()),
+            masks: Vec::new(),
+            archive: zeughaus_route::client::url_fingerprint(&spec.ci).map(str::to_owned),
+            secrets: SecretDocs::Session(spec.origin.clone()),
+        })
     }
 
     fn close(&self, terminal: u64) -> Result<(), String> {
-        self.mux.close_terminal(TerminalId(terminal))
+        self.terminals.close(terminal)
     }
 
-    fn state(&self, terminal: u64) -> Option<Option<zeughaus_mux::ExitState>> {
-        self.mux.terminal_state(TerminalId(terminal))
+    fn wait(&self, terminal: u64) -> (Option<i32>, bool) {
+        match self.terminals.wait(terminal) {
+            Ok(exit) => (exit.code, exit.killed),
+            Err(e) => {
+                eprintln!("[agents] terminal {terminal}: {e}");
+                (None, true)
+            }
+        }
     }
-
-    fn keeps_terminals(&self) -> bool {
-        self.mux.keeps_terminals()
-    }
-}
-
-/// The profile of a shell in the work checkout of `origin`: `zeughaus-cli
-/// work`, which clones the checkout first when it is missing and then
-/// becomes the user's shell there. `exe` is this process's binary.
-#[cfg(unix)]
-pub fn work_profile(
-    state_dir: &Path,
-    exe: &Path,
-    origin: &str,
-    branch: &str,
-) -> Result<Profile, String> {
-    let root = work_root().ok_or("no work root: HOME is not set")?;
-    let dir = checkout_of(&root, origin)?;
-    let name = origin.rsplit('/').next().unwrap_or(origin);
-    let cwd = if dir.is_dir() {
-        dir
-    } else {
-        std::fs::create_dir_all(&root)
-            .map_err(|e| format!("cannot create {}: {e}", root.display()))?;
-        root
-    };
-    Ok(Profile {
-        label: format!("~/work/{name}"),
-        program: Some(cli_program(exe)),
-        args: vec![
-            "--state-dir".to_owned(),
-            state_dir.to_string_lossy().into_owned(),
-            "work".to_owned(),
-            origin.to_owned(),
-            "--branch".to_owned(),
-            branch.to_owned(),
-        ],
-        cwd: Some(cwd),
-        env: Vec::new(),
-        scrollback_rows: 20_000,
-    })
 }
 
 /// What the master of ticket `number` of `repo` said last: from the

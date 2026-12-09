@@ -142,12 +142,7 @@ fn run_task(host: &JobHost, state_dir: &Path, exe: &Path, task: &Task, alerts: &
         eprintln!("[maintain] {}: ok", task.name);
         return;
     }
-    let log = state
-        .run
-        .as_deref()
-        .map(|run| format!("; log {}", Path::new(run).join("wal").display()))
-        .unwrap_or_default();
-    let line = format!("{}{log}", outcome.reason());
+    let line = outcome.reason().to_string();
     eprintln!("[maintain] {}: {line}", task.name);
     let alert = Alert {
         title: format!("maintenance failed: {}", task.name),

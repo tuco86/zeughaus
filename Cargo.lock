@@ -53,6 +53,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "alacritty_terminal"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bda177466b9524d59f1b12f0dd30b68696788e9992a7e959021c4a0ed96fcf59"
+dependencies = [
+ "base64 0.22.1",
+ "bitflags 2.13.2",
+ "home",
+ "libc",
+ "log",
+ "miow",
+ "parking_lot",
+ "piper",
+ "polling",
+ "regex-automata",
+ "rustix 1.1.5",
+ "rustix-openpty",
+ "signal-hook 0.4.6",
+ "unicode-width",
+ "vte",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2138,6 +2162,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "home"
+version = "0.5.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2282,6 +2315,23 @@ dependencies = [
  "rustc-hash 2.1.3",
  "thiserror 2.0.21",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "iced_kraxn"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "bytemuck",
+ "iced",
+ "iced_graphics",
+ "iced_wgpu",
+ "image",
+ "kraxn",
+ "log",
+ "regex",
+ "unicode-width",
+ "wgpu",
 ]
 
 [[package]]
@@ -3183,6 +3233,15 @@ checksum = "1788edb87fdc09c7e26304471e2f5be8cdefb1b6930d6e3985fc02ff53bf86ee"
 dependencies = [
  "libc",
  "wasi",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "miow"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "536bfad37a309d62069485248eeaba1e8d9853aaf951caaeaed0585a95346f08"
+dependencies = [
  "windows-sys 0.61.2",
 ]
 
@@ -4873,6 +4932,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-openpty"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1de16c7c59892b870a6336f185dc10943517f1327447096bbb7bb32cd85e2393"
+dependencies = [
+ "errno",
+ "libc",
+ "rustix 1.1.5",
+]
+
+[[package]]
 name = "rustls"
 version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5121,6 +5191,16 @@ name = "signal-hook"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
 dependencies = [
  "libc",
  "signal-hook-registry",
@@ -6097,6 +6177,19 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "bitflags 2.13.2",
+ "cursor-icon",
+ "log",
+ "memchr",
+]
 
 [[package]]
 name = "vtparse"
@@ -7317,19 +7410,22 @@ dependencies = [
 name = "zeughaus"
 version = "0.3.0-dev"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "console_error_panic_hook",
  "getrandom 0.4.3",
  "iced",
  "iced_futures",
+ "iced_kraxn",
  "iced_nodegraph",
  "iced_nodegraph_sdf",
  "iced_palette",
  "iced_runtime",
  "iced_selector",
  "iced_tabs",
- "iced_terminal",
  "iced_wgpu",
+ "kraxn",
+ "kraxn-weida",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -7341,7 +7437,6 @@ dependencies = [
  "tokio",
  "toml",
  "weida",
- "weida-runtime",
  "zeughaus-capture",
  "zeughaus-core",
  "zeughaus-db",
@@ -7353,6 +7448,7 @@ dependencies = [
  "zeughaus-ml",
  "zeughaus-mux",
  "zeughaus-record",
+ "zeughaus-route",
  "zeughaus-theme",
  "zeughaus-transform",
 ]
@@ -7410,7 +7506,10 @@ dependencies = [
 name = "zeughaus-cli"
 version = "0.3.0-dev"
 dependencies = [
+ "alacritty_terminal",
  "hex",
+ "kraxn",
+ "kraxn-weida",
  "ring",
  "serde",
  "serde_json",
@@ -7420,6 +7519,8 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeughaus-blobs",
  "zeughaus-link",
+ "zeughaus-mux",
+ "zeughaus-route",
  "zeughaus-update",
 ]
 
@@ -7582,7 +7683,7 @@ dependencies = [
  "pest_derive",
  "phf",
  "sha2 0.10.9",
- "signal-hook",
+ "signal-hook 0.3.18",
  "siphasher",
  "terminfo",
  "termios",
@@ -7609,13 +7710,13 @@ name = "zeughaus-theme"
 version = "0.3.0-dev"
 dependencies = [
  "iced",
+ "iced_kraxn",
  "iced_nodegraph",
  "iced_tabs",
- "iced_terminal",
+ "kraxn",
  "serde",
  "thiserror 2.0.21",
  "toml",
- "zeughaus-mux",
 ]
 
 [[package]]
@@ -7811,6 +7912,7 @@ name = "zeughausd"
 version = "0.3.0-dev"
 dependencies = [
  "base64 0.23.1",
+ "getrandom 0.4.3",
  "hex",
  "kraxn",
  "kraxn-weida",
@@ -7837,7 +7939,6 @@ dependencies = [
  "zeughaus-record",
  "zeughaus-route",
  "zeughaus-runtime",
- "zeughaus-terminal",
  "zeughaus-transform",
  "zeughaus-update",
 ]

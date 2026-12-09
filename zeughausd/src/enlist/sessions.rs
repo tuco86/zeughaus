@@ -1,37 +1,29 @@
-//! Agent sessions the CI asks this runner to open, each in a terminal of the
-//! mux, and what this runner tells the CI about them.
+//! Agent sessions the CI asks this worker to open, each in a terminal of the
+//! host's daemon, and what this worker tells the CI about them.
 //!
 //! `<state-dir>/sessions.json` records each session the CI started here with
-//! its terminal, so a restarted runner still reports and watches it. A
-//! watcher per session reports its end as `SessionEnded` and drops the
-//! record; an end that could not be sent while the CI was unreachable stays
-//! recorded and goes out with the next `Hello`.
+//! its terminal, so a restarted worker still reports and watches it: the
+//! terminal outlives the worker in its shim. A watcher per session reports
+//! its end as `SessionEnded` and drops the record; an end that could not be
+//! sent while the CI was unreachable stays recorded and goes out with the
+//! next `Hello`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zeughaus_link::enlist::{FromRunner, SessionReport, SessionSpec};
-use zeughaus_mux::ExitState;
 
 use super::{Executor, lock};
 
-/// How often a watcher looks at its session's terminal.
-const WATCH_EVERY: Duration = Duration::from_secs(1);
-
-/// What opens and closes a session's terminal: the runner's agents, on a
-/// runner with a terminal mux.
+/// What opens, closes and waits for a session's terminal: the worker's
+/// agents.
 pub trait SessionHost: Send + Sync {
     /// The terminal the session runs in.
     fn open(&self, spec: &SessionSpec) -> Result<u64, String>;
     fn close(&self, terminal: u64) -> Result<(), String>;
-    /// The terminal runs (`Some(None)`), its child ended (`Some(Some(exit))`),
-    /// or it is gone without an exit (`None`).
-    fn state(&self, terminal: u64) -> Option<Option<ExitState>>;
-    /// Whether a session's terminal outlives this process (unix shims); a
-    /// terminal without one ends with the runner.
-    fn keeps_terminals(&self) -> bool;
+    /// Waits until the terminal's child ended: `(code, killed)`.
+    fn wait(&self, terminal: u64) -> (Option<i32>, bool);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,15 +55,6 @@ fn store(state_dir: &Path, records: &[Record]) {
     }
 }
 
-/// `(code, killed)` of how a terminal's child ended.
-fn ending(exit: &ExitState) -> (Option<i32>, bool) {
-    match exit {
-        ExitState::Exited { code } => (Some(i32::try_from(*code).unwrap_or(-1)), false),
-        ExitState::Killed => (None, true),
-        _ => (None, false),
-    }
-}
-
 impl Executor {
     /// Changes the records under the sessions lock.
     fn change_sessions<T>(&self, change: impl FnOnce(&mut Vec<Record>) -> T) -> T {
@@ -90,7 +73,7 @@ impl Executor {
             let Some(host) = exec.agents.clone() else {
                 exec.send(FromRunner::SessionFailed {
                     id,
-                    message: "agent sessions need a runner with a terminal mux".to_owned(),
+                    message: "this worker hosts no agent sessions".to_owned(),
                 });
                 return;
             };
@@ -143,13 +126,7 @@ impl Executor {
         let Some(host) = self.agents.clone() else {
             return;
         };
-        let end = loop {
-            match host.state(terminal) {
-                Some(None) => std::thread::sleep(WATCH_EVERY),
-                Some(Some(exit)) => break ending(&exit),
-                None => break (None, true),
-            }
-        };
+        let end = host.wait(terminal);
         eprintln!("[enlist] session {id} ended");
         let report = master
             .as_ref()
@@ -171,17 +148,7 @@ impl Executor {
 
     /// Watches the sessions a previous process recorded and did not see end.
     pub(super) fn recover_sessions(self: &Arc<Self>) {
-        let Some(host) = self.agents.as_ref() else {
-            return;
-        };
-        // Terminals without shims ended with the process that recorded them;
-        // the ids are handed out again from 1, so they must not be watched.
-        if !host.keeps_terminals() {
-            self.change_sessions(|records| {
-                for record in records.iter_mut().filter(|r| r.end.is_none()) {
-                    record.end = Some((None, true));
-                }
-            });
+        if self.agents.is_none() {
             return;
         }
         for record in load(&self.state_dir) {

@@ -30,9 +30,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use weida::{OutgoingTransfer, ReplyStream, TransferMeta};
 use zeughaus_blobs::{Root, compress_file, manifest_of, materialize, missing, record_set};
 use zeughaus_link::ARTIFACTS_PATH;
 use zeughaus_link::enlist::{
@@ -41,10 +41,11 @@ use zeughaus_link::enlist::{
     TransferEvent, decode_roots, encode_roots, read_chunk, read_frame, run_id, write_chunk,
     write_end, write_frame,
 };
+use zeughaus_route::Duplex;
 
 use super::cleanup::remove_tree;
 use super::run::safe_run;
-use super::{Executor, artifacts_dir, blob_sets_dir};
+use super::{Executor, Reader, Writer, artifacts_dir, blob_sets_dir};
 
 /// Chunks that wait between the thread that reads or writes files and the
 /// task that moves the bytes.
@@ -261,8 +262,8 @@ impl Executor {
             write_chunk(&mut out, chunk).await?;
         }
         write_end(&mut out).await?;
-        out.finish().map_err(|e| format!("finish: {e}"))?;
-        let mut body = reply.recv().await.map_err(|e| format!("reply: {e}"))?;
+        out.shutdown().await.map_err(|e| format!("finish: {e}"))?;
+        let mut body = reply;
         match read_frame::<_, ArtifactReply>(&mut body).await? {
             Some(ArtifactReply::Sending) => {}
             Some(ArtifactReply::Error { message }) => return Err(message),
@@ -293,18 +294,11 @@ impl Executor {
         Ok(dir)
     }
 
-    /// Opens one exchange on the CI's artifact service.
-    async fn open_exchange(&self) -> Result<(OutgoingTransfer, ReplyStream), String> {
-        let requester = self.runtime.requester(self.tls.clone());
-        let url = self.config.ci_url(ARTIFACTS_PATH)?;
-        requester
-            .connect(&url)
-            .await
-            .map_err(|e| format!("connect {url}: {e}"))?;
-        requester
-            .open(TransferMeta::default())
-            .await
-            .map_err(|e| format!("open: {e}"))
+    /// Opens one exchange on the CI's artifact service, through the host's
+    /// daemon, which opens it as this user's runner.
+    async fn open_exchange(&self) -> Result<(Writer, Reader), String> {
+        let Duplex { to, from } = self.ci_exchange(ARTIFACTS_PATH).await?;
+        Ok((to, from))
     }
 
     /// Tells the CI that `transfer` cannot be served.
@@ -321,7 +315,7 @@ impl Executor {
             message: message.to_owned(),
         };
         write_frame(&mut out, &request).await?;
-        out.finish().map_err(|e| format!("finish: {e}"))?;
+        out.shutdown().await.map_err(|e| format!("finish: {e}"))?;
         verdict(reply, "report").await
     }
 
@@ -348,7 +342,7 @@ impl Executor {
         }
         // Blobs that were never completed end the body early: the CI sees a
         // blob cut short, or fewer blobs than it asked for.
-        out.finish().map_err(|e| format!("finish: {e}"))?;
+        out.shutdown().await.map_err(|e| format!("finish: {e}"))?;
         let confirmed = verdict(reply, "upload").await;
         if !ended {
             return Err("compressing the set failed".to_owned());
@@ -540,8 +534,8 @@ impl Executor {
             }
             write_end(&mut out).await?;
         }
-        out.finish().map_err(|e| format!("finish: {e}"))?;
-        let mut body = reply.recv().await.map_err(|e| format!("reply: {e}"))?;
+        out.shutdown().await.map_err(|e| format!("finish: {e}"))?;
+        let mut body = reply;
         match read_frame::<_, ArtifactReply>(&mut body).await? {
             Some(ArtifactReply::Sending) => {}
             Some(ArtifactReply::Error { message }) => return Err(message),
@@ -588,8 +582,8 @@ impl Executor {
 }
 
 /// Reads the CI's verdict on an upload or on an `Unavailable`.
-async fn verdict(reply: ReplyStream, what: &str) -> Result<(), String> {
-    let mut body = reply.recv().await.map_err(|e| format!("reply: {e}"))?;
+async fn verdict(reply: Reader, what: &str) -> Result<(), String> {
+    let mut body = reply;
     match read_frame::<_, ArtifactReply>(&mut body).await? {
         Some(ArtifactReply::Done) => Ok(()),
         Some(ArtifactReply::Error { message }) => Err(message),

@@ -1,17 +1,11 @@
-//! One assignment, from staging to its end, and the delivery of its log.
+//! One assignment, from staging to its end.
 //!
 //! An `Assign` is prepared on a thread of its own: the mirror is fetched, the
 //! commit pinned, the inputs and secrets staged, the scripts rendered and the
-//! run started as a job of this runner's [`JobHost`]. From the start on, the
-//! run is described by `assigned/<run>.json`; a restarted runner finds it
-//! there, reattaches the terminal (the mux does that) and goes on
-//! delivering.
-//!
-//! The CI's copy of the log is the run's `wal` file byte for byte: a
-//! delivery thread per run sends it in chunks from the offset the CI reported
-//! at the last welcome, and sends the end of the run only after the file has
-//! stopped growing. Nothing here remembers what the CI acknowledged beyond
-//! the connection that is up: after a loss, the next welcome says it again.
+//! run started as a job of this worker's [`JobHost`], in a terminal of the
+//! host's daemon that the CI follows and archives. From the start on, the run
+//! is described by `assigned/<run>.json`; a restarted worker finds it there,
+//! waits for its terminal, which outlived it in its shim, and reports its end.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -47,9 +41,6 @@ const RECOVERY_POLL: Duration = Duration::from_secs(2);
 
 /// How often an assignment waits for the runner to stop being held.
 const HELD_POLL: Duration = Duration::from_secs(1);
-
-/// Shorter secret values are not masked: they would blank ordinary output.
-const MIN_MASK_BYTES: usize = 4;
 
 /// What `<state>/ci/assigned/<run>.json` holds. Secrets and the fetch token
 /// are not in it: they are not needed once the run started, and a file that
@@ -296,12 +287,8 @@ impl Executor {
                     Some(redeemed) => redeemed,
                 };
                 let prepared = secrets.map_err(Prep::Failed).and_then(|secrets| {
-                    let mut masks: Vec<Vec<u8>> = secrets
-                        .iter()
-                        .map(|(_, value)| value.as_bytes().to_vec())
-                        .filter(|value| value.len() >= MIN_MASK_BYTES)
-                        .collect();
-                    masks.sort_by_key(|value| std::cmp::Reverse(value.len()));
+                    // The shim leaves out values too short to mask.
+                    let masks = secrets.iter().map(|(_, value)| value.clone()).collect();
                     let _ = ctl.masks.set(masks);
                     exec.prepare(&ctl, &secrets, token.as_deref())
                 });
@@ -630,8 +617,9 @@ impl Executor {
             artifacts: Vec::new(),
             kind: RunKind::CiJob,
         };
-        let handle = match self.host.spawn(spec) {
-            Ok(handle) => handle,
+        let masks = ctl.masks.get().cloned().unwrap_or_default();
+        let (handle, terminal) = match self.host.spawn_ci(spec, masks, self.archive()) {
+            Ok(spawned) => spawned,
             Err(e) => {
                 if let Some(vm) = &vm {
                     vm.release();
@@ -654,6 +642,11 @@ impl Executor {
             eprintln!("[enlist] {}: {e}", a.run);
         }
         self.send(FromRunner::Started { run: a.run.clone() });
+        // The CI follows the terminal and keeps its log.
+        self.send(FromRunner::Terminal {
+            run: a.run.clone(),
+            terminal,
+        });
         self.report_end(ctl);
         if ctl.abort.load(Ordering::SeqCst)
             && let Err(e) = self.host.kill_run(run_dir)
@@ -981,12 +974,11 @@ impl Executor {
         }
     }
 
-    /// Takes over the runs a previous process left: each one keeps being
-    /// delivered, and one without an end is waited for through its exit
-    /// record, which the mux's adoption writes when the reattached terminal
-    /// ends. A run no terminal was reattached for (a Windows runner has no
-    /// shims, and a shim may have died with its host) ended with the
-    /// previous process and is recorded as killed.
+    /// Takes over the runs a previous process left: one without an end is
+    /// waited for through its exit record, which the job host's adoption
+    /// writes when the run's terminal ends. A run without a terminal (its
+    /// shim died with its host) ended with the previous process and is
+    /// recorded as killed.
     pub fn recover(self: &Arc<Self>) {
         let Ok(entries) = std::fs::read_dir(assigned_dir(&self.state_dir)) else {
             return;

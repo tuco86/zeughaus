@@ -60,6 +60,7 @@ pub mod route;
 pub mod runs;
 pub mod selector;
 pub mod ticket_text;
+pub mod worker;
 
 pub use activity::{
     ACTIVITY_PATH, AGENT_VAR, ActivityEntry, ActivityKind, ActivityReply, ActivityRequest,
@@ -80,9 +81,9 @@ pub use ci::{
     linked_from, normalize_origin, pipeline_load, query_param, report_text, responsible,
 };
 pub use events::{
-    ErrorRow, MAX_EVENT_BYTES, MAX_SNAPSHOT_BYTES, MAX_TRIGGER_BYTES, OutputRow, RejectionRow,
-    RuntimeEvent, Snapshot, TOPIC_ACTIVITY, TOPIC_CI, TOPIC_EDGE, TOPIC_ERROR, TOPIC_MACHINE,
-    TOPIC_OUTPUT, TriggerRequest,
+    ErrorRow, EventsRequest, MAX_EVENT_BYTES, MAX_SNAPSHOT_BYTES, MAX_TRIGGER_BYTES, OutputRow,
+    RejectionRow, RuntimeEvent, Snapshot, TOPIC_ACTIVITY, TOPIC_CI, TOPIC_EDGE, TOPIC_ERROR,
+    TOPIC_MACHINE, TOPIC_OUTPUT, TriggerRequest, topic_of,
 };
 pub use feed::{
     FeedRequest, FrameHeader, MAX_DIMENSION, MAX_SAMPLES_PER_AXIS, ladder, scale_to_fit,
