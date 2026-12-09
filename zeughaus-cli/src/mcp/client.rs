@@ -121,12 +121,7 @@ impl Link {
                  that is not pinned could be anyone"
             ));
         }
-        let identity = credentials::load_client_identity(state_dir).ok_or_else(|| {
-            format!(
-                "no client identity in {}",
-                state_dir.join("client.pem").display()
-            )
-        })?;
+        let identity = credentials::client_identity(state_dir)?;
         Ok(Link::new(url, identity))
     }
 
@@ -671,19 +666,6 @@ mod tests {
                     .err()
                     .expect("empty")
                     .starts_with("no CI configured")
-            );
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-
-        #[test]
-        fn a_missing_client_key_is_named_with_its_path() {
-            let dir = state("nokey");
-            let err = Link::resolve_given(Some(CI.to_owned()), &dir)
-                .err()
-                .expect("no identity");
-            assert_eq!(
-                err,
-                format!("no client identity in {}", dir.join("client.pem").display())
             );
             let _ = std::fs::remove_dir_all(&dir);
         }

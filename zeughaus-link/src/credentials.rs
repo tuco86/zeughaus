@@ -12,9 +12,9 @@
 //!
 //! * `runner.pem` -- the identity the runner binds with. Its fingerprint is
 //!   what the announced `weida://sha256:<fp>@host:port/` URL names.
-//! * `client.pem` -- the identity a native editor on this machine presents.
-//!   The runner pins it, which is the whole of the local bootstrap: one user,
-//!   one machine, one key pair each.
+//! * `client.pem` -- the identity this user's editor, `zeughaus-cli` and its
+//!   MCP server present to hosts and CIs, created by the first of them that
+//!   needs it. Hosts and CIs pin its fingerprint in their allow tables.
 //!
 //! A remote machine gets no bootstrap. Its public certificate is dropped into
 //! `clients/<name>.pem` by whoever provisions it, and the runner pins that as
@@ -104,12 +104,9 @@ pub fn runner_identity(dir: &Path) -> Result<Identity, String> {
     load_or_create(&dir.join(RUNNER_PEM))
 }
 
-/// The local editor's client identity, created on first use.
-///
-/// The runner bootstraps this too, because the first editor to run must find a
-/// key the runner already trusts -- a client that has to be enrolled before it
-/// can connect, on the machine that owns the runner, would be ceremony with no
-/// security in it.
+/// The identity this user's editor, `zeughaus-cli` and MCP server present,
+/// created on first use. Hosts and CIs pin its fingerprint by hand, so a key
+/// made here authenticates exactly where its owner listed it.
 pub fn client_identity(dir: &Path) -> Result<Identity, String> {
     load_or_create(&dir.join(CLIENT_PEM))
 }
@@ -118,21 +115,6 @@ pub fn client_identity(dir: &Path) -> Result<Identity, String> {
 /// for the host and editors pin when they dial it directly.
 pub fn host_identity(dir: &Path) -> Result<Identity, String> {
     load_or_create(&dir.join(HOST_PEM))
-}
-
-/// The local client identity if one was bootstrapped, without creating it.
-///
-/// The editor must not mint credentials: a key the runner has never pinned
-/// authenticates nothing, and writing one would only hide the real cause
-/// (no runner ever ran here) behind a refused handshake.
-///
-/// A file that does not parse reads as absent for the same reason the editor
-/// does not create one: it cannot repair it, and the caller's answer is the
-/// same either way.
-pub fn load_client_identity(dir: &Path) -> Option<Identity> {
-    let path = dir.join(CLIENT_PEM);
-    let identity = Identity::from_pem_file(&path);
-    identity.fingerprint().ok().map(|_| identity)
 }
 
 /// Where the running runner's pinned URL is, for an editor on this machine.

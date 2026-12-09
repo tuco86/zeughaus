@@ -268,7 +268,13 @@ pub(crate) fn directory(per_ci: &[(String, Vec<HostView>)]) -> Vec<HostEntry> {
 /// The hosts one CI lists; `None` with a line on stderr when it does not
 /// answer, so one CI that is down does not hide the others.
 async fn listed_by(url: &str, state_dir: &Path) -> Option<Vec<HostView>> {
-    let identity = credentials::load_client_identity(state_dir)?;
+    let identity = match credentials::client_identity(state_dir) {
+        Ok(identity) => identity,
+        Err(e) => {
+            eprintln!("[hosts] CI {url}: no client identity: {e}");
+            return None;
+        }
+    };
     let client = Client::new(Ok(Link::new(url.to_owned(), identity)));
     let answer = client.ci(CiRequest::Overview).await;
     client.shutdown().await;
@@ -313,14 +319,13 @@ impl Hosts {
     async fn load(state_dir: &Path, sources: Sources, ask_cis: bool) -> Result<Hosts, String> {
         // The local socket needs no identity; a direct or CI route without
         // one is refused in the handshake, which names the reason.
-        let tls = match credentials::load_client_identity(state_dir) {
-            Some(identity) => ClientTls::new(Trust::by_address()).with_identity(identity),
-            None => {
+        let tls = match credentials::client_identity(state_dir) {
+            Ok(identity) => ClientTls::new(Trust::by_address()).with_identity(identity),
+            Err(e) => {
                 if ask_cis || sources.local.is_none() {
                     eprintln!(
-                        "[hosts] no client identity in {}: only this machine's daemon \
-                         lets this process in",
-                        state_dir.join("client.pem").display()
+                        "[hosts] no client identity: {e}: only this machine's daemon \
+                         lets this process in"
                     );
                 }
                 ClientTls::new(Trust::by_address())

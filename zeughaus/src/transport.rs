@@ -117,28 +117,20 @@ impl Endpoint {
 }
 
 /// The TLS every dial uses: the fingerprint pinned in the URL the runtime
-/// announced, and this machine's client identity when one was bootstrapped.
-///
-/// The identity is not created here. A runner pins the key it wrote itself, so
-/// a key this editor minted would authenticate nothing -- the absence of one
-/// means no runner ever ran under this state directory, and the honest
-/// outcome is a refused handshake with a log line naming the path, not a
-/// second key nobody trusts.
+/// announced, and this user's client identity, created on first use.
 pub fn client_tls() -> ClientTls {
     let dir = credentials::state_dir();
-    match credentials::load_client_identity(&dir) {
-        Some(identity) => ClientTls::new(Trust::by_address()).with_identity(identity),
-        None => {
+    match credentials::client_identity(&dir) {
+        Ok(identity) => ClientTls::new(Trust::by_address()).with_identity(identity),
+        Err(e) => {
             // Once per process: every feed, event subscription and snapshot
             // request builds its own `ClientTls`, and each of them would
-            // otherwise repeat the same line for the same missing file.
+            // otherwise repeat the same line for the same file.
             static ANNOUNCED: Once = Once::new();
             ANNOUNCED.call_once(|| {
                 eprintln!(
-                    "[editor] no client identity in {} -- a runner that requires \
-                     a client will refuse every connection (start a runner on \
-                     this machine, or copy client.pem from the one you dial)",
-                    dir.display()
+                    "[editor] no client identity: {e} -- hosts and CIs other than \
+                     this machine's daemon refuse every connection"
                 );
             });
             ClientTls::new(Trust::by_address())
