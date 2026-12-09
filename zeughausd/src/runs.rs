@@ -1,16 +1,16 @@
-//! Serving the files of the runs this process executed.
+//! Serving the files of the runs this worker executed.
 //!
-//! A run's output WAL, its exit record and its copied artifacts live under
-//! `<state-dir>/runs/<run-id>/`, on the runner that produced them and nowhere
-//! else, so an editor that wants to read one asks this endpoint for a range of
-//! it. Range reads rather than a download: a log is written while it is read,
-//! and an editor that tails it asks for what is new and is told how large the
-//! file has become.
+//! A run's exit record and its copied artifacts live under
+//! `<state-dir>/runs/<run-id>/`, on the host that produced them and nowhere
+//! else, so an editor that wants to read one asks this endpoint for a range
+//! of it. Range reads rather than a download: a file may be written while it
+//! is read, and a reader that tails it asks for what is new and is told how
+//! large the file has become. The run's output is its terminal's, which the
+//! shim holds while the terminal lives.
 //!
-//! Nothing here is logged per request. An editor paging through a long log
-//! sends a request per screen, and a peer asking for a file that is not there
-//! is answered, not narrated -- a line per request would bury everything else
-//! the runner says.
+//! Nothing here is logged per request. A peer asking for a file that is not
+//! there is answered, not narrated -- a line per request would bury
+//! everything else the worker says.
 
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

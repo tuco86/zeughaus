@@ -1,24 +1,24 @@
-//! Periodic maintenance of the host this runner lives on.
+//! Periodic maintenance of the host this worker lives on.
 //!
 //! `<state-dir>/maintain.toml` lists tasks, each an argv that runs every so
 //! many minutes ([`zeughaus_link::maintain`]).
 //!
 //! One thread reads the file once a minute (a symlink into a dotfiles
 //! checkout is fine, and an edit needs no restart), and runs a due task as a
-//! run of the job host: a terminal in the `Triggered` group while it runs,
-//! with a WAL under `<state-dir>/runs/<id>` that outlives it. Tasks run one
-//! at a time, and only when this runner is idle: while one runs the host
-//! counts as held, so CI prepares wait and graph jobs are refused, and a
-//! toolchain update never swaps files under a build.
+//! run of the job host: a terminal of the daemon without a tab, whose output
+//! lives as long as the terminal. Tasks run one at a time, and only when
+//! this worker is idle: while one runs the host counts as held, so CI
+//! prepares wait and graph jobs are refused, and a toolchain update never
+//! swaps files under a build.
 //!
 //! `<state-dir>/maintain/<name>.json` records the last start of each task;
 //! it is what makes a task due again, and what `zeughaus-cli maintain`
-//! prints. A failed task sends an [`Alert`], which the runner publishes to
+//! prints. A failed task sends an [`Alert`], which the worker publishes to
 //! every editor.
 //!
 //! A task sees `ZEUGHAUS_MAINTAIN` (its name) and `ZEUGHAUS_STATE_DIR` (this
-//! runner's state directory), so a `zeughaus-cli tidy` task works on the
-//! runner's own state.
+//! worker's state directory), so a `zeughaus-cli tidy` task works on the
+//! user's own state.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use zeughaus_link::maintain::{Outcome, State, Task, load, load_state, state_path
 
 use crate::jobs::JobHost;
 
-/// The wait before the first look, so that a runner that has just started or
+/// The wait before the first look, so that a worker that has just started or
 /// restarted is serving before it begins a task.
 const FIRST_LOOK: Duration = Duration::from_secs(30);
 

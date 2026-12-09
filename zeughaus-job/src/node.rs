@@ -304,11 +304,11 @@ impl AsyncWork for RunWork {
     }
 }
 
-/// Writes a finished run's exit record beside its log and keeps what it
-/// declared as artifacts: what a later reader needs to say whether the run
-/// succeeded without parsing terminal output.
+/// Writes a finished run's exit record into its run directory and keeps what
+/// it declared as artifacts: what a later reader needs to say whether the
+/// run succeeded without parsing terminal output.
 ///
-/// The node calls it when its wait ends; a runner that adopted a run from a
+/// The node calls it when its wait ends; a worker that adopted a run from a
 /// previous process calls it for runs no node waits for any more.
 pub fn record_run_end(
     run_dir: &Path,

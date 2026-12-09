@@ -1,36 +1,39 @@
-//! The link between a runner and its editors: everything that travels between
-//! them over weida, and the identities both ends present.
+//! What travels between the processes over weida, and the identities they
+//! present: editors, `zeughaus-cli`, hosts (the daemon, its users' workers
+//! and terminals) and the CI.
 //!
-//! Each runner holds its own graph document and serves it on [`GRAPH_PATH`];
-//! editors edit it through that exchange. Nothing a pass produces travels
-//! there: a 3840x2160 RGBA frame is 33 MB, and a value that changes at frame
-//! rate is not part of a document. Both travel over the same QUIC connection
-//! on paths of their own, and this crate is what both ends speak -- pure data
-//! and pure pixel math, no I/O, so the runtime's server and the editor's
-//! client cannot disagree about the protocol.
+//! A user's worker holds its own graph document and serves it on
+//! [`GRAPH_PATH`]; editors edit it through that exchange. Nothing a pass
+//! produces travels there: a 3840x2160 RGBA frame is 33 MB, and a value that
+//! changes at frame rate is not part of a document. Both travel on paths of
+//! their own, and this crate is what both ends speak -- pure data and pure
+//! pixel math, no I/O, so the server and the client cannot disagree about
+//! the protocol.
 //!
-//! One listener, twelve paths, each a different weida pattern:
+//! The worker's paths are reached as routed exchanges to it ([`worker`],
+//! [`route`]); the daemon serves [`ACTIVITY_PATH`] and its local API
+//! ([`daemon`]); the CI serves the rest on its own listener:
 //!
-//! | path | pattern | carries |
+//! | path | served by | carries |
 //! |---|---|---|
-//! | [`FEED_PATH`] | one exchange per (node, pin) | [`feed`]: scaled frames |
-//! | [`EVENTS_PATH`] | pub/sub | [`events`]: outputs, node errors, edge traffic, alerts |
-//! | [`SNAPSHOT_PATH`] | req/rep | [`events::Snapshot`] for a late joiner |
-//! | [`TRIGGERS_PATH`] | push/pull | [`events::TriggerRequest`] from an editor |
-//! | [`RUNS_PATH`] | req/rep | [`runs`]: a range of one file of one run |
-//! | [`HOLD_PATH`] | req/rep | [`runs::HoldRequest`]: start no new runs |
-//! | [`ACTIVITY_PATH`] | one long exchange | [`activity`]: the host's terminals, live and newest closed |
-//! | [`PROJECTS_PATH`] | req/rep | [`projects`]: the repositories the runner's user can open |
-//! | [`CI_PATH`] | req/rep | [`ci`]: channels, pipelines, machines, job transcripts |
-//! | [`ENLIST_PATH`] | one long exchange per runner | [`enlist`]: a runner takes assignments from the CI and streams output |
-//! | [`ARTIFACTS_PATH`] | one exchange per transfer | [`enlist::ArtifactRequest`]: a run's artifact set, streamed as chunks |
-//! | [`MANUAL_PATH`] | one exchange per manual run | [`manual`]: a working-tree snapshot and its bundles |
-//! | [`STATE_PATH`] | one exchange per download | [`ci::StateDownload`]: one version of a job state store |
-//! | [`GRAPH_PATH`] | one long exchange per editor | [`graph`]: the document, edits and changes |
+//! | [`FEED_PATH`] | worker | [`feed`]: scaled frames |
+//! | [`EVENTS_PATH`] | worker | [`events`]: outputs, node errors, edge traffic, alerts |
+//! | [`SNAPSHOT_PATH`] | worker | [`events::Snapshot`] for a late joiner |
+//! | [`TRIGGERS_PATH`] | worker | [`events::TriggerRequest`] from an editor |
+//! | [`RUNS_PATH`] | worker | [`runs`]: a range of one file of one run |
+//! | [`HOLD_PATH`] | worker | [`runs::HoldRequest`]: start no new runs |
+//! | [`PROJECTS_PATH`] | worker | [`projects`]: the repositories the user can open |
+//! | [`GRAPH_PATH`] | worker | [`graph`]: the document, edits and changes |
+//! | [`ACTIVITY_PATH`] | daemon | [`activity`]: the user's terminals, as they change |
+//! | [`CI_PATH`] | CI | [`ci`]: channels, pipelines, machines, hosts, job transcripts |
+//! | [`ENLIST_PATH`] | CI | [`enlist`]: a worker takes assignments from the CI and streams output |
+//! | [`ARTIFACTS_PATH`] | CI | [`enlist::ArtifactRequest`]: a run's artifact set, streamed as chunks |
+//! | [`MANUAL_PATH`] | CI | [`manual`]: a working-tree snapshot and its bundles |
+//! | [`STATE_PATH`] | CI | [`ci::StateDownload`]: one version of a job state store |
 //!
-//! [`credentials`] is the part both ends must agree on before any of that: the
-//! files that hold the runner's identity and the client keys it trusts, and
-//! the endpoint file through which a local editor finds its runner.
+//! [`credentials`] is the part every end must agree on before any of that:
+//! the files that hold the identities, and the `endpoint` file through which
+//! a local process finds the CI's pinned URL.
 //!
 //! [`names`], [`files`], [`maintain`] and [`agents`] are what the worker and
 //! `zeughaus-cli` share on one host besides: the shape of a name, atomic

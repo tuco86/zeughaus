@@ -2,18 +2,18 @@
 //!
 //! A job is a graph node because that is where its configuration already
 //! belongs: what to start, with which arguments, environment and working
-//! directory, and which files to keep afterwards. The runner executes it in
-//! the mux it already owns, so a running job is a terminal to attach to --
-//! and that is exactly why the mux stays argv-free: no `TopologyCommand`
-//! ever carries a command line, because the command line lives in this node's
-//! settings and reaches the runner as a graph change.
+//! directory, and which files to keep afterwards. The worker executes it in a
+//! terminal of its host's daemon, so a running job is a terminal to attach
+//! to -- and that is exactly why the workspace stays argv-free: no
+//! `TopologyCommand` ever carries a command line, because the command line
+//! lives in this node's settings and reaches the worker as a graph change.
 //!
 //! The plugin does not know how to start anything. It declares
-//! [`ProcessHost`], and the runner implements it over its mux service. The
-//! editor registers the plugin *detached* ([`JobPlugin::detached`]): it needs
-//! the catalog entry to draw and edit a job node, and it never executes one,
-//! so a node created there refuses to run instead of starting a process on a
-//! machine that is only supposed to draw.
+//! [`ProcessHost`], and the worker implements it over the daemon's local
+//! API. The editor registers the plugin *detached* ([`JobPlugin::detached`]):
+//! it needs the catalog entry to draw and edit a job node, and it never
+//! executes one, so a node created there refuses to run instead of starting
+//! a process on a machine that is only supposed to draw.
 
 mod node;
 
@@ -32,12 +32,12 @@ pub struct JobSpec {
     pub label: String,
     pub program: String,
     pub args: Vec<String>,
-    /// Added to the runner's own environment.
+    /// Added to the worker's own environment.
     pub env: Vec<(String, String)>,
-    /// `None` runs the child in the runner's working directory.
+    /// `None` runs the child in the worker's working directory.
     pub cwd: Option<PathBuf>,
-    /// The directory this run's WAL, exit record and artifacts go into,
-    /// already created by [`ProcessHost::new_run_dir`].
+    /// The directory this run's exit record and artifacts go into, already
+    /// created by [`ProcessHost::new_run_dir`].
     pub run_dir: PathBuf,
     /// When the run started, in unix seconds: what its exit record says,
     /// whichever process ends up writing it.
@@ -84,17 +84,18 @@ pub trait RunHandle: Send {
 
 /// What the plugin needs from the process that executes.
 ///
-/// Implemented by the runner over its mux service; absent in the editor.
+/// Implemented by the worker over its daemon's terminals; absent in the
+/// editor.
 pub trait ProcessHost: Send + Sync {
-    /// Whether the runner is held: it starts no new run and lets the live
+    /// Whether the worker is held: it starts no new run and lets the live
     /// ones finish.
     fn held(&self) -> bool;
 
     /// Allocate `<state-dir>/runs/<run-id>/`, created, and return it.
     fn new_run_dir(&self) -> Result<PathBuf, String>;
 
-    /// Start the process in an owned terminal, teeing its PTY bytes, each
-    /// chunk with the time it was read, to `<run_dir>/wal`.
+    /// Start the process in a terminal of the host, which records its
+    /// output for as long as the terminal lives.
     fn spawn(&self, spec: JobSpec) -> Result<Box<dyn RunHandle>, String>;
 }
 

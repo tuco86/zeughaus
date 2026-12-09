@@ -1,29 +1,31 @@
-//! The weida credentials both processes keep on disk: who the runner is, and
-//! who is allowed to talk to it.
+//! The weida credentials the processes keep on disk: who a host, a CI and a
+//! user are, and who is allowed to talk to them.
 //!
-//! The runner's identity lives in a file so its fingerprint survives a
-//! restart: the announced URL pins that fingerprint, and a pin that changed on
-//! every start would break weida's transparent redial. And because the same
-//! listener hands out shells, access is authorized rather than merely
-//! encrypted: the runner only accepts clients whose public keys it already
-//! knows.
+//! An identity lives in a file so its fingerprint survives a restart: the
+//! announced URL pins that fingerprint, and a pin that changed on every start
+//! would break weida's transparent redial. And because the same listeners
+//! hand out shells, access is authorized rather than merely encrypted: a
+//! host admits the keys of its `[[allow]]` table, a CI the client keys it
+//! trusts.
 //!
-//! Two files under one owner-only directory:
+//! The files, each in an owner-only directory:
 //!
-//! * `runner.pem` -- the identity the runner binds with. Its fingerprint is
-//!   what the announced `weida://sha256:<fp>@host:port/` URL names.
+//! * `host.pem` -- a host daemon's identity, in its state directory. Its
+//!   fingerprint is what CIs pin for the host and a direct dial names.
+//! * `runner.pem` -- the CI's identity, beside the `endpoint` file with its
+//!   pinned URL. Its fingerprint is what the announced
+//!   `weida://sha256:<fp>@host:port/` URL names.
 //! * `client.pem` -- the identity this user's editor, `zeughaus-cli` and its
 //!   MCP server present to hosts and CIs, created by the first of them that
 //!   needs it. Hosts and CIs pin its fingerprint in their allow tables.
 //!
-//! A remote machine gets no bootstrap. Its public certificate is dropped into
-//! `clients/<name>.pem` by whoever provisions it, and the runner pins that as
-//! well -- there is no enrollment protocol here, and inventing one silently
+//! There is no enrollment protocol: a key reaches an allow table by the hand
+//! of whoever provisions the host or the CI, and inventing one silently
 //! would be the wrong kind of convenience for a shell.
 //!
 //! Everything is written atomically and owner-only, and a PEM that exists but
 //! does not parse is an error: overwriting it would throw away the one secret
-//! that cannot be re-derived, and would silently re-key a runner that peers
+//! that cannot be re-derived, and would silently re-key a process that peers
 //! still pin.
 
 use std::ffi::OsString;
