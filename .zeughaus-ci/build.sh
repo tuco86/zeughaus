@@ -15,6 +15,24 @@ cargo_env() {
     # inherits it; release builds are unaffected; local builds keep full
     # debug info.
     export CARGO_PROFILE_DEV_DEBUG=line-tables-only
+    link_siblings
+}
+
+# A sibling path dependency (`../<dir>` in Cargo.toml) of a manual run is
+# uploaded to `$CI_SIBLINGS/<dir>`; a link beside the workspace is where
+# Cargo.toml looks for it. A pipeline has no siblings and builds what the
+# manifests pin.
+link_siblings() {
+    [ -n "${CI_SIBLINGS:-}" ] || return 0
+    for dir in "$CI_SIBLINGS"/*/; do
+        [ -d "$dir" ] || continue
+        name=$(basename "$dir")
+        link="$CI_WORKSPACE/../$name"
+        if [ -L "$link" ]; then
+            rm -f "$link"
+        fi
+        ln -s "$CI_SIBLINGS/$name" "$link"
+    done
 }
 
 # Runs one command as a visible, timed step. Its failure returns the
