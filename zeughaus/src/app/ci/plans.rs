@@ -574,14 +574,30 @@ impl CiClient {
         })
     }
 
-    /// The runner key of runner `name`: its pinned fingerprint.
+    /// The section key of runner `name`: the link to its host's user.
     pub(in crate::app) fn runner_key(&self, name: &str) -> Option<RunnerKey> {
-        let fingerprint = self
-            .runner_view(name)?
-            .fingerprint
-            .parse::<weida::Fingerprint>()
-            .ok()?;
-        Some(RunnerKey::new(&fingerprint.to_string()))
+        let runner = self.runner_view(name)?;
+        let fingerprint = crate::transport::fingerprint(&runner.fingerprint)?;
+        Some(
+            crate::transport::HostUser {
+                fingerprint,
+                user: runner.user.clone(),
+            }
+            .key(),
+        )
+    }
+
+    /// The runner the CI runs as `host`'s user, as the overview lists it.
+    pub(in crate::app) fn runner_on(
+        &self,
+        host: &crate::transport::HostUser,
+    ) -> Option<&MachineView> {
+        self.overview.as_ref()?.machines.iter().find(|m| {
+            m.kind == "runner"
+                && m.user == host.user
+                && crate::transport::fingerprint(&m.fingerprint).as_deref()
+                    == Some(host.fingerprint.as_str())
+        })
     }
 }
 
@@ -632,22 +648,16 @@ impl App {
     }
 
     /// The name the CI knows this editor's own runner by, when that runner
-    /// hosts sessions: the first of the runner URLs is its endpoint file.
+    /// hosts sessions: the runner of this machine's host link.
     fn own_session_runner(&self, client: &CiClient) -> Option<String> {
-        let url = self.runner_urls.first()?;
-        let own = weida::EndpointAddr::parse(url).ok()?.peer?.to_string();
+        let own = self
+            .local_host
+            .as_ref()
+            .and_then(|key| self.runtime.links.get(key))?
+            .route()?;
         client
-            .overview
-            .as_ref()?
-            .machines
-            .iter()
-            .find(|m| {
-                m.kind == "runner"
-                    && m.sessions
-                    && m.fingerprint
-                        .parse::<weida::Fingerprint>()
-                        .is_ok_and(|fp| fp.to_string() == own)
-            })
+            .runner_on(&own.host)
+            .filter(|m| m.sessions)
             .map(|m| m.name.clone())
     }
 

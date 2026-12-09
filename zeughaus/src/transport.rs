@@ -1,28 +1,36 @@
 //! The editor's weida client: the one QUIC runtime this process dials with,
-//! the trust every dial uses, and what this side still has to do about a
-//! connection now that weida keeps a dialled address alive.
+//! the trust every dial uses, the routes it takes to hosts, and what this
+//! side still has to do about a connection now that weida keeps a dialled
+//! address alive.
 //!
 //! Since weida 0031 a dialled address outlives its connection: the runtime
 //! redials it under [`RuntimeConfig::reconnect`], a subscriber's filters are
 //! re-sent on the new connection, an `open` with every peer down waits for the
-//! redial, and every transition is reported as a [`PeerEvent`]. What weida
+//! redial, and every transition is reported as a [`weida::PeerEvent`]. What weida
 //! does *not* redial is an address whose first dial failed -- an address that
 //! is wrong or refused is not something a redial fixes -- so the first dial is
 //! this module's, and everything after it is weida's. What a redial restores is
 //! the transport, not what was said over it: a subscriber sees a gap, and the
 //! feed layer asks for a fresh snapshot on every `Connected`.
 //!
+//! A CI is dialled at the pinned URL it is configured with. A host is reached
+//! through [`Routing`]: its daemon's socket on this machine, a direct dial,
+//! or a CI it is parked at, each stream a routed exchange to one service of
+//! one user there ([`HostRoute`]).
+//!
 //! Native only: the wasm editor has no sync layer, so it never learns where a
 //! runtime serves and has nothing to dial.
 
-use std::sync::{LazyLock, Once};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError};
 use std::time::Duration;
 
-use weida::{
-    ClientTls, EndpointAddr, GiveUp, PeerEvent, PeerEvents, ReconnectPolicy, Runtime,
-    RuntimeConfig, Trust,
-};
+use weida::{ClientTls, EndpointAddr, GiveUp, ReconnectPolicy, Runtime, RuntimeConfig, Trust};
 use zeughaus_link::credentials;
+use zeughaus_link::route::{Address, Service};
+use zeughaus_route::client::{HostEntry, LocalInfo, Routes};
+use zeughaus_route::{Duplex, OpenDial};
+
+use crate::workspace::RunnerKey;
 
 /// The one QUIC client this process needs.
 ///
@@ -37,7 +45,6 @@ use zeughaus_link::credentials;
 pub static QUIC: LazyLock<Option<Runtime>> = LazyLock::new(|| {
     let config = RuntimeConfig {
         reconnect: policy(),
-        resolver: weida::SharedResolver::new(crate::directory::DirectoryResolver),
         #[cfg(test)]
         network: weida::Network::sim(&SIM),
         ..RuntimeConfig::default()
@@ -181,25 +188,6 @@ where
     }
 }
 
-/// Resolves once weida stops redialling an address, with the reason.
-///
-/// For a task that only needs to know when its peer is gone for good -- a
-/// frame feed, whose every `open` would otherwise fail with the loss cause on
-/// each turn of its loop -- and does not care about the transitions in
-/// between. `Connected`, `Lost` and `Retrying` are skipped, a lagging reader
-/// is not an error, and an ended stream is an ended endpoint.
-pub async fn gave_up(link: &mut PeerEvents) -> GiveUp {
-    loop {
-        match link.recv().await {
-            Some(PeerEvent::GaveUp { why, .. }) => return why,
-            // The endpoint is gone, which for an endpoint this task owns means
-            // the task is ending anyway.
-            None => return GiveUp::Policy { attempts: 0 },
-            Some(_) => {}
-        }
-    }
-}
-
 /// Why weida stopped redialling, in a log line's words.
 ///
 /// `PeerChanged` is the one worth recognizing: a runner regenerates its
@@ -218,6 +206,178 @@ pub fn explain(why: &GiveUp) -> String {
         }
         GiveUp::Failed(reason) => format!("the redial cannot be used: {reason}"),
         GiveUp::Policy { attempts } => format!("given up after {attempts} redial(s)"),
+    }
+}
+
+/// A user of a host: whom a host link reaches there.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HostUser {
+    /// The host's key, as `weida::Fingerprint` writes it.
+    pub fingerprint: String,
+    pub user: String,
+}
+
+impl HostUser {
+    /// The section key of its link: `<fingerprint>/<user>`. A CI link's key
+    /// is its bare fingerprint, which holds no `/`, and neither does a user
+    /// name, so the two cannot meet.
+    pub fn key(&self) -> RunnerKey {
+        RunnerKey::new(&format!("{}/{}", self.fingerprint, self.user))
+    }
+}
+
+/// The user this editor runs as, which its link to this machine's host
+/// reaches; `None` when the environment does not say.
+pub fn own_user() -> Option<String> {
+    ["USER", "USERNAME", "LOGNAME"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|user| !user.is_empty() && !user.contains('/'))
+}
+
+/// A fingerprint as `weida::Fingerprint` writes it, the one spelling every
+/// list of hosts is compared in; `None` for text that is no fingerprint.
+pub fn fingerprint(text: &str) -> Option<String> {
+    text.parse::<weida::Fingerprint>()
+        .ok()
+        .map(|fp| fp.to_string())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The routes this editor takes to hosts: this machine's daemon
+/// (`local.json`), the direct URLs of `zeughaus.toml`, and the hosts the CIs
+/// list.
+///
+/// The [`Routes`] behind it is built when the first exchange is opened,
+/// inside a task, for the same reason as [`QUIC`]; what the CIs said of the
+/// hosts before that is kept and handed over then. A change of `local.json`
+/// or of the remotes is a new `Routing`, and every host link with it.
+pub struct Routing {
+    local: Option<LocalInfo>,
+    remotes: Vec<String>,
+    state: Mutex<RoutingState>,
+}
+
+#[derive(Default)]
+struct RoutingState {
+    hosts: Vec<HostEntry>,
+    routes: Option<Arc<Routes>>,
+}
+
+impl Routing {
+    pub fn new(local: Option<LocalInfo>, remotes: Vec<String>) -> Arc<Routing> {
+        Arc::new(Routing {
+            local,
+            remotes,
+            state: Mutex::default(),
+        })
+    }
+
+    /// This machine's host, while a daemon runs here.
+    pub fn local(&self) -> Option<&LocalInfo> {
+        self.local.as_ref()
+    }
+
+    /// The direct daemon URLs of `zeughaus.toml`.
+    pub fn remotes(&self) -> &[String] {
+        &self.remotes
+    }
+
+    /// Whether this was made from `local` and `remotes`.
+    pub fn made_from(&self, local: Option<&LocalInfo>, remotes: &[String]) -> bool {
+        self.local.as_ref() == local && self.remotes == remotes
+    }
+
+    /// Replaces what the CIs say of the hosts: their aliases, addresses and
+    /// the CIs they are parked at.
+    pub fn set_hosts(&self, hosts: Vec<HostEntry>) {
+        let mut state = lock(&self.state);
+        if let Some(routes) = &state.routes {
+            routes.set_hosts(hosts.iter().cloned());
+        }
+        state.hosts = hosts;
+    }
+
+    fn routes(&self) -> Result<Arc<Routes>, String> {
+        let mut state = lock(&self.state);
+        if let Some(routes) = &state.routes {
+            return Ok(Arc::clone(routes));
+        }
+        let runtime = QUIC.as_ref().ok_or("no QUIC runtime")?.clone();
+        let routes = Routes::new(
+            runtime,
+            client_tls(),
+            self.local.clone(),
+            self.remotes.clone(),
+        );
+        routes.set_hosts(state.hosts.iter().cloned());
+        state.routes = Some(Arc::clone(&routes));
+        Ok(routes)
+    }
+
+    /// Opens one routed stream to `path` of `to` on the host with
+    /// fingerprint `host`.
+    pub async fn open(&self, host: &str, to: Address, path: &str) -> Result<Duplex, String> {
+        self.routes()?
+            .open(host, to, path)
+            .await
+            .map_err(|(reason, message)| format!("{path}: {reason}: {message}"))
+    }
+
+    /// A dial that opens routed streams to `path` of `to` on `host`, for a
+    /// kraxn view.
+    pub async fn dial(&self, host: &str, to: Address, path: &str) -> Result<OpenDial, String> {
+        self.routes()?
+            .dial(host, to, path)
+            .await
+            .map_err(|(reason, message)| format!("{path}: {reason}: {message}"))
+    }
+}
+
+/// How a host link opens its streams: the routes, and the host and user it
+/// reaches. Equal only on the same [`Routing`]: a link made on another one
+/// opened its streams on routes that are gone.
+#[derive(Clone)]
+pub struct HostRoute {
+    pub routing: Arc<Routing>,
+    pub host: HostUser,
+}
+
+impl HostRoute {
+    fn address(&self, service: Service) -> Address {
+        Address {
+            user: Some(self.host.user.clone()),
+            service,
+        }
+    }
+
+    /// Opens one routed stream to `path` of `service` of the link's user.
+    pub async fn open(&self, service: Service, path: &str) -> Result<Duplex, String> {
+        self.routing
+            .open(&self.host.fingerprint, self.address(service), path)
+            .await
+    }
+
+    /// A dial that opens such streams, for a kraxn view.
+    pub async fn dial(&self, service: Service, path: &str) -> Result<OpenDial, String> {
+        self.routing
+            .dial(&self.host.fingerprint, self.address(service), path)
+            .await
+    }
+}
+
+impl PartialEq for HostRoute {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.routing, &other.routing) && self.host == other.host
+    }
+}
+
+impl std::fmt::Debug for HostRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HostRoute({}/{})", self.host.fingerprint, self.host.user)
     }
 }
 

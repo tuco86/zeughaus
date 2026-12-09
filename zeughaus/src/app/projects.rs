@@ -401,7 +401,7 @@ impl App {
             .filter(|section| !section.synthetic())
             .map(|section| RunnerGroups {
                 key: section.key.clone(),
-                local: self.local_runner.as_ref() == Some(&section.key),
+                local: self.local_host.as_ref() == Some(&section.key),
                 groups: section
                     .snapshot
                     .groups()
@@ -606,11 +606,11 @@ impl App {
     pub(super) fn open_project(&mut self, origin: String) -> Task<Message> {
         self.keep_project(&origin);
         let attached = self
-            .local_runner
+            .local_host
             .clone()
             .filter(|key| self.mux.get(key).is_some_and(|mux| mux.attached));
         let Some(key) = attached else {
-            let reason = if self.local_runner.is_some() {
+            let reason = if self.local_host.is_some() {
                 "the local runner is not attached"
             } else {
                 "no local runner"
@@ -744,11 +744,11 @@ impl App {
         if self.projects.asking || (recent && !refresh) {
             return Task::none();
         }
-        let Some(endpoint) = self
-            .local_runner
+        let Some(route) = self
+            .local_host
             .as_ref()
             .and_then(|key| self.runtime.links.get(key))
-            .map(|link| link.endpoint.clone())
+            .and_then(|link| link.route().cloned())
         else {
             return Task::none();
         };
@@ -756,7 +756,7 @@ impl App {
         self.projects.asked = Some(Instant::now());
         Task::perform(
             crate::feed::projects(
-                endpoint,
+                route,
                 zeughaus_link::ProjectsRequest {
                     refresh,
                     facts: None,
@@ -935,7 +935,7 @@ impl App {
                 collapsed: false,
                 controls: vec![
                     iced_tabs::Control::new("open-project", '\u{ea6d}'.to_string())
-                        .font(crate::font::UI)
+                        .font(crate::fonts::UI)
                         .tooltip("Search the projects"),
                 ],
                 items,
@@ -1018,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn a_group_orders_board_work_masters_plans_rest_and_views_local_runner_first() {
+    fn a_group_orders_board_work_masters_plans_rest_and_views_local_host_first() {
         let remote = group("h/o/zeughaus", &[30, 20, 10, 1]);
         let local = group("h/o/zeughaus", &[11]);
         let open = BTreeSet::new();

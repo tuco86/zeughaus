@@ -19,12 +19,13 @@ thiserror.workspace = true
 toml.workspace = true
 
 # The terminal surface exists only where a PTY can: the editor enables this
-# feature natively and leaves it off for wasm.
-iced_terminal = { workspace = true, optional = true }
-zeughaus-mux = { workspace = true, optional = true }
+# feature natively and leaves it off for wasm. `kraxn` is where the
+# `TerminalInfo` a session is told about its viewer's terminal comes from.
+iced_kraxn = { workspace = true, optional = true }
+kraxn = { workspace = true, optional = true }
 
 [features]
-terminal = ["dep:iced_terminal", "dep:zeughaus-mux"]
+terminal = ["dep:iced_kraxn", "dep:kraxn"]
 # `iced::widget::svg` exists only when iced itself was built with its `svg`
 # feature, and a crate cannot ask a dependency whether it was: a host that
 # draws SVGs turns this on and gets the delegating catalog with it.

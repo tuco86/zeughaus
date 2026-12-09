@@ -314,7 +314,7 @@ impl App {
                 ));
                 return Task::none();
             }
-            GraphEvent::Lost | GraphEvent::GaveUp => {
+            GraphEvent::Lost => {
                 if let Some(link) = self.runtime.links.get_mut(&key) {
                     link.graph_live = false;
                 }

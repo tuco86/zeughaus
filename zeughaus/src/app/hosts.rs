@@ -1,5 +1,5 @@
 //! Which machine a tab, a group or a card runs on, drawn as a glyph: the
-//! device a CI's runner labels say it is. The local runner draws none.
+//! device a CI's runner labels say it is. This machine's host draws none.
 
 use super::App;
 use crate::workspace::RunnerKey;
@@ -23,28 +23,32 @@ pub(super) fn device_glyph(labels: &[String]) -> char {
 pub(super) const OFFLINE_GLYPH: char = '\u{ead0}';
 
 impl App {
-    /// The device glyph of runner `key`, this machine's included.
+    /// The device glyph of section `key`, this machine's included.
     pub(super) fn device_glyph_of(&self, key: &RunnerKey) -> char {
         device_glyph(self.labels_of(key))
     }
 
-    /// What the CIs list as runner `key`'s labels.
+    /// What the CIs list as the labels of the runner that is section
+    /// `key`'s host user.
     fn labels_of(&self, key: &RunnerKey) -> &[String] {
-        self.directory
-            .iter()
-            .find(|runner| runner.fingerprint == key.as_str())
+        let Some(route) = self.runtime.links.get(key).and_then(|link| link.route()) else {
+            return &[];
+        };
+        self.ci
+            .values()
+            .find_map(|client| client.runner_on(&route.host))
             .map_or(&[][..], |runner| runner.labels.as_slice())
     }
 
     /// The glyph and name of the machine behind section `key`: `None` for
-    /// this machine's own runner and for the editor's local graphs.
+    /// this machine's own host and for the editor's local graphs.
     pub(super) fn host_of(&self, key: &RunnerKey) -> Option<(char, String)> {
         match key.as_str() {
             RunnerKey::LOCAL => return None,
             RunnerKey::OFFLINE => return Some((OFFLINE_GLYPH, "not running".to_owned())),
             _ => {}
         }
-        if self.local_runner.as_ref() == Some(key) {
+        if self.local_host.as_ref() == Some(key) {
             return None;
         }
         let name = self

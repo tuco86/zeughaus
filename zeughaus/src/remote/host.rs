@@ -70,7 +70,10 @@ enum Input {
 pub(super) fn run(args: HostArgs) -> ! {
     // The bundled faces: a window gets them through the application
     // builder, which this host does not use.
-    for bytes in iced_terminal::font_bytes().chain([crate::font::UI_BYTES]) {
+    for bytes in crate::fonts::TERMINAL_BYTES
+        .into_iter()
+        .chain([crate::fonts::UI_BYTES])
+    {
         font_system()
             .write()
             .expect("font system")
@@ -88,7 +91,7 @@ pub(super) fn run(args: HostArgs) -> ! {
     // pipelines (node graph, terminal) a screenshot is taken to check.
     let renderer = Executor::block_on(
         &executor,
-        <iced::Renderer as Headless>::new(crate::font::UI, iced::Pixels(16.0), Some("wgpu")),
+        <iced::Renderer as Headless>::new(crate::fonts::UI, iced::Pixels(16.0), Some("wgpu")),
     );
     let Some(renderer) = renderer else {
         eprintln!("[remote] no wgpu adapter");

@@ -140,16 +140,16 @@ impl App {
         draft.asking = true;
         draft.refresh = refresh;
         draft.error = None;
-        let endpoint = self
-            .local_runner
+        let route = self
+            .local_host
             .as_ref()
             .and_then(|key| self.runtime.links.get(key))
-            .map(|link| link.endpoint.clone());
+            .and_then(|link| link.route().cloned());
         let origin = origin.to_owned();
-        match endpoint {
-            Some(endpoint) => Task::perform(
+        match route {
+            Some(route) => Task::perform(
                 crate::feed::projects(
-                    endpoint,
+                    route,
                     ProjectsRequest {
                         refresh: false,
                         facts: Some(origin.clone()),

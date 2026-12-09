@@ -1,18 +1,26 @@
-//! The editor's client for the runtime's sample feed: how a video signal gets
-//! from the process that computes it to the node body that draws it.
+//! The editor's client for what a worker and a CI report: how a video signal
+//! gets from the process that computes it to the node body that draws it,
+//! the runtime's events beside it, and the short questions an editor asks.
 //!
 //! Frames are the one thing the runtime's event stream does not carry. A
 //! 3840x2160 RGBA frame is 33 MB, per frame, replicated to every subscriber;
-//! scalars travel as runtime events, pixels get their own QUIC connection. This module is the
-//! dialling half of that connection -- one long-lived exchange per (source node,
-//! pin), asking for the size the node body actually draws, reading
+//! scalars travel as runtime events, pixels on exchanges of their own. This
+//! module is the dialling half of those -- one long-lived exchange per (source
+//! node, pin), asking for the size the node body actually draws, reading
 //! [`FrameHeader`]-prefixed frames until the editor stops wanting them -- and
-//! of the runtime's event stream beside it.
+//! of the event stream beside it.
 //!
-//! Nothing here redials. Every address is dialled once through
-//! [`first_dial`] and kept alive by weida from then on; what this module owns
-//! is what a redial does not restore: the snapshot a subscription needs after
-//! a gap, and the exchange a feed needs after its stream ended.
+//! A host's worker and daemon are reached through routed exchanges
+//! ([`HostRoute`]), one per request: a long exchange (events, a feed, the
+//! activity) keeps its request half open for as long as the editor follows,
+//! a one-shot request ends its half once written and reads the reply to its
+//! end. What a new exchange does not restore is what was said on the old
+//! one, so every events exchange starts with a fresh snapshot.
+//!
+//! A CI is dialled at its pinned URL. Every such address is dialled once
+//! through [`first_dial`] and kept alive by weida from then on; what this
+//! module owns is what a redial does not restore: the snapshot a
+//! subscription needs after a gap.
 //!
 //! Native only: the wasm editor has no sync layer, so it never learns where a
 //! runtime serves frames and has nothing to dial.
@@ -23,18 +31,25 @@ use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream};
-use tokio::io::AsyncReadExt;
-use weida::{PeerEvent, PeerEvents, Requester, TransferMeta};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use weida::{PeerEvent, PeerEvents, Requester};
 use zeughaus_core::Image;
-use zeughaus_link::activity::MAX_ACTIVITY_REPLY_BYTES;
+use zeughaus_link::frame::{read_bytes_frame, write_bytes_frame, write_json_frame};
+use zeughaus_link::route::Service;
 use zeughaus_link::{
-    ACTIVITY_PATH, ActivityEntry, ActivityReply, ActivityRequest, CI_PATH, CiReply, CiRequest,
-    EVENTS_PATH, FEED_PATH, FeedRequest, FrameHeader, HOLD_PATH, HoldReply, HoldRequest,
-    MAX_CI_REPLY_BYTES, MAX_EVENT_BYTES, MAX_HOLD_BYTES, MAX_SNAPSHOT_BYTES, RuntimeEvent,
-    SNAPSHOT_PATH, Snapshot, TRIGGERS_PATH, TriggerRequest, ladder,
+    ACTIVITY_PATH, CI_PATH, CiReply, CiRequest, EVENTS_PATH, EventsRequest, FEED_PATH, FeedRequest,
+    FrameHeader, HOLD_PATH, HoldReply, HoldRequest, MAX_CI_REPLY_BYTES, MAX_EVENT_BYTES,
+    MAX_HOLD_BYTES, MAX_SNAPSHOT_BYTES, RuntimeEvent, SNAPSHOT_PATH, Snapshot, TOPIC_ACTIVITY,
+    TOPIC_CI, TOPIC_EDGE, TOPIC_ERROR, TOPIC_MACHINE, TOPIC_OUTPUT, TRIGGERS_PATH, TriggerRequest,
+    ladder,
 };
+use zeughaus_route::Duplex;
 
-use crate::transport::{Endpoint, QUIC, client_tls, explain, first_dial, gave_up, policy};
+use crate::transport::{Endpoint, HostRoute, QUIC, client_tls, explain, first_dial, policy};
+
+/// The most a feed request may take on its exchange: the bound the worker
+/// reads it with.
+const FEED_REQUEST_MAX: usize = 4096;
 
 /// Which feed: one output pin of one node in the shared graph.
 ///
@@ -47,11 +62,11 @@ pub struct FeedKey {
     pub pin: Arc<str>,
 }
 
-/// Everything one feed task needs: where to dial, what to ask for, and which
-/// generation of the feed it is.
+/// Everything one feed task needs: where to open it, what to ask for, and
+/// which generation of the feed it is.
 #[derive(Debug, Clone)]
 pub struct FeedSpec {
-    pub endpoint: Endpoint,
+    pub route: HostRoute,
     pub key: FeedKey,
     /// Distinguishes this feed from the one it replaced. See [`Frame::epoch`].
     pub epoch: u64,
@@ -62,10 +77,10 @@ pub struct FeedSpec {
 
 /// Orders frames within one feed.
 ///
-/// `seq` is monotonic within one QUIC stream, but a feed redials after a drop
-/// and the new stream numbers its frames from zero -- so the stream counter has
-/// to come first, or every frame after a reconnect would look older than the
-/// last one before it. Lexicographic by derive: stream, then sequence.
+/// `seq` is monotonic within one exchange, but a feed opens another after a
+/// drop and the new one numbers its frames from zero -- so the stream counter
+/// has to come first, or every frame after a reconnect would look older than
+/// the last one before it. Lexicographic by derive: stream, then sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FrameOrder {
     pub stream: u64,
@@ -77,7 +92,7 @@ pub struct Frame {
     pub key: FeedKey,
     /// Which feed generation produced it. Assigned by the editor when it opened
     /// the feed, so a frame still in flight from a feed that has been replaced
-    /// -- by a resize, an endpoint change, a graph reload -- is recognizable and
+    /// -- by a resize, a route change, a graph reload -- is recognizable and
     /// can be refused.
     pub epoch: u64,
     pub order: FrameOrder,
@@ -151,8 +166,178 @@ pub enum Traffic {
     Lost,
 }
 
-/// Subscribes to a runtime's events and keeps them coming for as long as the
-/// editor wants them.
+/// How long an exchange has to last to count as a working one.
+///
+/// Below this it is a peer that accepts and then ends the exchange -- a pin
+/// it no longer serves, a worker that is restarting, a route that refuses --
+/// and asking it again immediately is a full-speed loop of exchanges. Above
+/// it, the peer was serving and merely stopped, which deserves the shortest
+/// wait there is.
+const STABLE_UPTIME: Duration = Duration::from_secs(5);
+
+/// The attempt number the next exchange carries, given how long the one that
+/// just ended lasted.
+///
+/// Never zero: the loop sleeps for any attempt above zero, and an exchange
+/// that ended -- however well it had been going -- must not be reopened in
+/// the same instant. Resetting to the *first* delay rather than to none is
+/// what bounds it: a peer that served and then ended the stream would
+/// otherwise reset the backoff to nothing and be asked again at once, forever.
+fn next_attempt(attempt: u32, lasted: Duration) -> u32 {
+    if lasted >= STABLE_UPTIME {
+        return 1;
+    }
+    attempt.saturating_add(1)
+}
+
+/// Whether the editor still takes what a task reads.
+enum Wanted {
+    Yes,
+    No,
+}
+
+/// Every topic a worker publishes: an editor draws all of them.
+fn every_topic() -> Vec<String> {
+    [
+        TOPIC_OUTPUT,
+        TOPIC_EDGE,
+        TOPIC_ERROR,
+        TOPIC_MACHINE,
+        TOPIC_CI,
+        TOPIC_ACTIVITY,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Follows a host's worker's events for as long as the editor wants them.
+///
+/// The stream never ends on its own: an exchange that ended is a reason to
+/// open another, and the editor stops wanting this by dropping the task.
+/// Every exchange asks for the topics first and the snapshot after, so an
+/// event between the two is not lost and `seq` resolves the overlap; every
+/// end says `Lost` downstream once a snapshot was on screen.
+pub fn events(route: HostRoute) -> impl Stream<Item = Traffic> {
+    // Room for a burst of events while the UI is mid-redraw. Unlike frames
+    // these are a few hundred bytes each, so buffering them is cheap and
+    // dropping one loses a value nothing else will restate.
+    iced::stream::channel(64, async move |mut out| {
+        let policy = policy();
+        let mut attempt = 0u32;
+        loop {
+            if attempt > 0 {
+                tokio::time::sleep(policy.delay(attempt)).await;
+            }
+            let started = Instant::now();
+            // Whether a snapshot is on screen. Only then is there state that
+            // can go stale, and only then is a loss worth reporting.
+            let mut served = false;
+            match follow_events(&route, &mut out, &mut served).await {
+                Ok(Wanted::No) => return,
+                Ok(Wanted::Yes) => {}
+                // The first failure of a run of them is worth a line; a host
+                // that stays away is not worth one per attempt.
+                Err(e) if attempt == 0 || served => eprintln!("[traffic] {e}"),
+                Err(_) => {}
+            }
+            if served && out.send(Traffic::Lost).await.is_err() {
+                return;
+            }
+            attempt = next_attempt(attempt, started.elapsed());
+        }
+    })
+}
+
+/// One events exchange, from the topics to whatever ends it.
+async fn follow_events(
+    route: &HostRoute,
+    out: &mut mpsc::Sender<Traffic>,
+    served: &mut bool,
+) -> Result<Wanted, String> {
+    let Duplex { mut to, mut from } = route.open(Service::Worker, EVENTS_PATH).await?;
+    let request = EventsRequest {
+        topics: every_topic(),
+    };
+    write_json_frame(&mut to, &request, MAX_EVENT_BYTES)
+        .await
+        .map_err(|e| format!("events: {e}"))?;
+    let snapshot = snapshot(route).await?;
+    if out.send(Traffic::Snapshot(snapshot)).await.is_err() {
+        return Ok(Wanted::No);
+    }
+    *served = true;
+    let wanted = loop {
+        let frame = match read_bytes_frame(&mut from, MAX_EVENT_BYTES).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break Wanted::Yes,
+            Err(e) => return Err(format!("events: {e}")),
+        };
+        // A kind this editor does not know yet is skipped, not a reason to
+        // end the exchange: the worker may be newer.
+        let Some(event) = RuntimeEvent::decode(&frame) else {
+            eprintln!(
+                "[traffic] skipped a malformed event ({} bytes)",
+                frame.len()
+            );
+            continue;
+        };
+        if out.send(Traffic::Event(event)).await.is_err() {
+            break Wanted::No;
+        }
+    };
+    // The request half was open until here: its end tells the worker this
+    // editor left.
+    drop(to);
+    Ok(wanted)
+}
+
+/// A worker's whole current output set.
+async fn snapshot(route: &HostRoute) -> Result<Snapshot, String> {
+    let encoded = one_shot(
+        route,
+        Service::Worker,
+        SNAPSHOT_PATH,
+        &[],
+        MAX_SNAPSHOT_BYTES,
+    )
+    .await?;
+    Snapshot::decode(&encoded).ok_or_else(|| "snapshot: malformed".to_owned())
+}
+
+/// Reads a reply to its end; one longer than `cap` bytes is refused.
+async fn read_reply(from: &mut (impl AsyncRead + Unpin), cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    from.take(cap as u64 + 1).read_to_end(&mut body).await?;
+    if body.len() > cap {
+        return Err(std::io::Error::other(format!(
+            "the reply is longer than {cap} bytes"
+        )));
+    }
+    Ok(body)
+}
+
+/// One request and its reply on an exchange of its own: the request half
+/// ends once written, which is what lets the peer answer.
+async fn one_shot(
+    route: &HostRoute,
+    service: Service,
+    path: &str,
+    request: &[u8],
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    let Duplex { mut to, mut from } = route.open(service, path).await?;
+    let sent = async {
+        to.write_all(request).await?;
+        to.shutdown().await
+    };
+    sent.await.map_err(|e| format!("{path}: {e}"))?;
+    read_reply(&mut from, cap)
+        .await
+        .map_err(|e| format!("{path}: {e}"))
+}
+
+/// Follows a CI's events for as long as the editor wants them.
 ///
 /// The stream never ends on its own, for the same reason [`frames`] does not:
 /// the editor stops wanting this by dropping the task. Weida keeps the two
@@ -161,14 +346,10 @@ pub enum Traffic {
 /// not restore is what was published in the gap, so every `Connected` asks for
 /// a snapshot, and every `Lost` says so downstream.
 ///
-/// The stream does end when weida gives the address up: a runner that
-/// restarted has a fresh identity, so the address that was dialled names a
-/// peer that no longer exists. The endpoint file (or `zeughaus.toml`) names
-/// the replacement, and reconciliation replaces this task with one that dials it.
-pub fn events(endpoint: Endpoint) -> impl Stream<Item = Traffic> {
-    // Room for a burst of events while the UI is mid-redraw. Unlike frames
-    // these are a few hundred bytes each, so buffering them is cheap and
-    // dropping one loses a value nothing else will restate.
+/// The stream does end when weida gives the address up: a CI that came back
+/// with another identity is a stranger to the address that was dialled, and
+/// `zeughaus.toml` names the replacement, which reconciliation dials.
+pub fn ci_events(endpoint: Endpoint) -> impl Stream<Item = Traffic> {
     iced::stream::channel(64, async move |mut out| {
         let Some(quic) = QUIC.as_ref() else {
             eprintln!("[traffic] no QUIC runtime");
@@ -187,11 +368,11 @@ pub fn events(endpoint: Endpoint) -> impl Stream<Item = Traffic> {
         // Watched from before the dial, so the first `Connected` is seen like
         // every later one: it is what asks for a snapshot.
         let mut link = subscriber.events();
-        // The empty filter is every topic: outputs and edge traffic alike.
-        // Registered before the dial, so it is sent as part of attaching to
-        // every connection the address gets, the first and each redial alike;
-        // subscribing before asking for the snapshot is what keeps an event
-        // between the two from being lost, with `seq` resolving the overlap.
+        // The empty filter is every topic. Registered before the dial, so it
+        // is sent as part of attaching to every connection the address gets,
+        // the first and each redial alike; subscribing before asking for the
+        // snapshot is what keeps an event between the two from being lost,
+        // with `seq` resolving the overlap.
         if let Err(e) = subscriber.subscribe("").await {
             eprintln!("[traffic] subscribe: {e}");
             return;
@@ -220,7 +401,7 @@ pub fn events(endpoint: Endpoint) -> impl Stream<Item = Traffic> {
                         Some(PeerEvent::Connected { .. }) => true,
                         Some(PeerEvent::Retrying { .. }) => continue,
                         Some(PeerEvent::Lost { cause, .. }) => {
-                            eprintln!("[traffic] runtime lost: {cause}");
+                            eprintln!("[traffic] CI lost: {cause}");
                             false
                         }
                         // Whether a `Connected` was among the missed ones is
@@ -238,7 +419,7 @@ pub fn events(endpoint: Endpoint) -> impl Stream<Item = Traffic> {
                         }
                     };
                     if resync {
-                        match snapshot(&requester, &mut snapshots).await {
+                        match ci_snapshot(&requester, &mut snapshots).await {
                             Ok(snapshot) => {
                                 if out.send(Traffic::Snapshot(snapshot)).await.is_err() {
                                     return;
@@ -287,7 +468,7 @@ pub fn events(endpoint: Endpoint) -> impl Stream<Item = Traffic> {
     })
 }
 
-/// Asks the runtime for its whole current output set.
+/// Asks a CI for its whole current output set.
 ///
 /// The snapshot endpoint is its own address and comes back on its own
 /// schedule, so a request that fails on the connection waits for that
@@ -295,7 +476,7 @@ pub fn events(endpoint: Endpoint) -> impl Stream<Item = Traffic> {
 /// on an address weida is still redialling waits inside `request`; one on an
 /// address weida gave up fails at once, which is why the wait ends on
 /// `GaveUp` instead of turning into a loop on the loss cause.
-async fn snapshot(requester: &Requester, link: &mut PeerEvents) -> Result<Snapshot, String> {
+async fn ci_snapshot(requester: &Requester, link: &mut PeerEvents) -> Result<Snapshot, String> {
     loop {
         let reply = match requester.request(b"").await {
             Ok(reply) => reply,
@@ -323,121 +504,103 @@ async fn snapshot(requester: &Requester, link: &mut PeerEvents) -> Result<Snapsh
     }
 }
 
-/// How long a feed has to last to count as a working one.
+/// Asks a worker to fire a node once.
 ///
-/// Below this it is a runtime that accepts and then ends the exchange -- a pin
-/// it no longer serves, a standby that does not execute, a burst it refused --
-/// and asking it again immediately is a full-speed loop of exchanges on a
-/// live connection. Above it, the runtime was serving and merely stopped,
-/// which deserves the shortest wait there is.
-const STABLE_UPTIME: Duration = Duration::from_secs(5);
-
-/// The attempt number the next exchange carries, given how long the one that
-/// just ended lasted.
-///
-/// Never zero: the loop sleeps for any attempt above zero, and an exchange
-/// that ended -- however well it had been going -- must not be reopened in
-/// the same instant. Resetting to the *first* delay rather than to none is
-/// what bounds it: a runtime that served and then ended the stream would
-/// otherwise reset the backoff to nothing and be asked again at once, forever.
-fn next_attempt(attempt: u32, lasted: Duration) -> u32 {
-    if lasted >= STABLE_UPTIME {
-        return 1;
-    }
-    attempt.saturating_add(1)
-}
-
-/// Asks the runtime to fire a node once.
-///
-/// Push, not request: a press has no answer worth waiting for -- the editor
-/// learns it worked by seeing the value change. No payload: a press is the
-/// bare trigger, and what a node makes of text it was fired with is the
-/// business of whoever sends text.
-pub async fn trigger(endpoint: Endpoint, node_id: u64) -> Result<(), String> {
-    let quic = QUIC.as_ref().ok_or("no QUIC runtime")?;
-    let url = endpoint.path(TRIGGERS_PATH)?;
-    let pusher = quic.pusher(client_tls());
-    pusher
-        .connect(&url)
+/// No answer worth waiting for -- the editor learns it worked by seeing the
+/// value change -- beyond the end of the exchange, which is the receipt. No
+/// payload: a press is the bare trigger, and what a node makes of text it
+/// was fired with is the business of whoever sends text.
+pub async fn trigger(route: HostRoute, node_id: u64) -> Result<(), String> {
+    let request = TriggerRequest {
+        node_id,
+        payload: None,
+        external: false,
+    };
+    one_shot(&route, Service::Worker, TRIGGERS_PATH, &request.encode(), 0)
         .await
-        .map_err(|e| format!("connect {url}: {e}"))?;
-    pusher
-        .send(
-            &TriggerRequest {
-                node_id,
-                payload: None,
-                external: false,
-            }
-            .encode(),
-        )
-        .await
+        .map(drop)
         .map_err(|e| format!("trigger {node_id}: {e}"))
 }
 
-/// Holds the runner or releases it, and reports what it answered.
-///
-/// Request and reply, unlike [`trigger`]: the point of holding is to watch
-/// the live runs drain, and the count that says whether they have comes back
-/// with the acknowledgement.
-pub async fn hold(endpoint: Endpoint, held: bool) -> Result<HoldReply, String> {
-    let quic = QUIC.as_ref().ok_or("no QUIC runtime")?;
-    let url = endpoint.path(HOLD_PATH)?;
-    let requester = quic.requester(client_tls());
-    first_dial(&url, || requester.connect(&url)).await?;
-    let reply = requester
-        .request(&HoldRequest { held }.encode())
-        .await
-        .map_err(|e| format!("hold: {e}"))?;
-    let encoded = reply
-        .collect(MAX_HOLD_BYTES)
-        .await
-        .map_err(|e| format!("hold: {e}"))?;
+/// Holds a worker or releases it, and reports what it answered: the point
+/// of holding is to watch the live runs drain, and the count that says
+/// whether they have comes back with the acknowledgement.
+pub async fn hold(route: HostRoute, held: bool) -> Result<HoldReply, String> {
+    let encoded = one_shot(
+        &route,
+        Service::Worker,
+        HOLD_PATH,
+        &HoldRequest { held }.encode(),
+        MAX_HOLD_BYTES,
+    )
+    .await?;
     HoldReply::decode(&encoded).ok_or_else(|| "hold: malformed".to_owned())
 }
 
-/// The newest `limit` of a runner's terminals, live and archived.
-pub async fn activity(endpoint: Endpoint, limit: u32) -> Result<Vec<ActivityEntry>, String> {
-    let quic = QUIC.as_ref().ok_or("no QUIC runtime")?;
-    let url = endpoint.path(ACTIVITY_PATH)?;
-    let requester = quic.requester(client_tls());
-    first_dial(&url, || requester.connect(&url)).await?;
-    let reply = requester
-        .request(&ActivityRequest { limit }.encode())
-        .await
-        .map_err(|e| format!("activity: {e}"))?;
-    let encoded = reply
-        .collect(MAX_ACTIVITY_REPLY_BYTES)
-        .await
-        .map_err(|e| format!("activity: {e}"))?;
-    ActivityReply::decode(&encoded)
-        .map(|reply| reply.entries)
-        .ok_or_else(|| "activity: malformed".to_owned())
+/// Follows what a host's terminals of the link's user are doing: the whole
+/// list first, then each change, again after every exchange that ended.
+pub fn activity(route: HostRoute) -> impl Stream<Item = zeughaus_link::activity::ActivityUpdate> {
+    iced::stream::channel(16, async move |mut out| {
+        let policy = policy();
+        let mut attempt = 0u32;
+        loop {
+            if attempt > 0 {
+                tokio::time::sleep(policy.delay(attempt)).await;
+            }
+            let started = Instant::now();
+            match follow_activity(&route, &mut out).await {
+                Ok(Wanted::No) => return,
+                Ok(Wanted::Yes) => {}
+                Err(e) if attempt == 0 => eprintln!("[activity] {e}"),
+                Err(_) => {}
+            }
+            attempt = next_attempt(attempt, started.elapsed());
+        }
+    })
 }
 
-/// Asks the local runner which projects it lists as openable (`refresh`
-/// asks the forges again instead of the runner's cache), or with `facts`
-/// what it finds out about one of them.
+/// One activity exchange, from the whole list to whatever ends it.
+async fn follow_activity(
+    route: &HostRoute,
+    out: &mut mpsc::Sender<zeughaus_link::activity::ActivityUpdate>,
+) -> Result<Wanted, String> {
+    let Duplex { to, mut from } = route.open(Service::Daemon, ACTIVITY_PATH).await?;
+    let wanted = loop {
+        match zeughaus_link::activity::read_update(&mut from).await {
+            Ok(Some(update)) => {
+                if out.send(update).await.is_err() {
+                    break Wanted::No;
+                }
+            }
+            Ok(None) => break Wanted::Yes,
+            Err(e) => return Err(format!("activity: {e}")),
+        }
+    };
+    // Open until here, for the same reason as an events exchange's.
+    drop(to);
+    Ok(wanted)
+}
+
+/// Asks this machine's worker which projects it lists as openable
+/// (`refresh` asks the forges again instead of the worker's cache), or with
+/// `facts` what it finds out about one of them.
 pub async fn projects(
-    endpoint: Endpoint,
+    route: HostRoute,
     request: zeughaus_link::ProjectsRequest,
 ) -> Result<zeughaus_link::ProjectsReply, String> {
-    let quic = QUIC.as_ref().ok_or("no QUIC runtime")?;
-    let url = endpoint.path(zeughaus_link::PROJECTS_PATH)?;
-    let requester = quic.requester(client_tls());
-    first_dial(&url, || requester.connect(&url)).await?;
-    let reply = requester
-        .request(&request.encode())
-        .await
-        .map_err(|e| format!("projects: {e}"))?;
-    let encoded = reply
-        .collect(zeughaus_link::MAX_PROJECTS_REPLY_BYTES)
-        .await
-        .map_err(|e| format!("projects: {e}"))?;
+    let encoded = one_shot(
+        &route,
+        Service::Worker,
+        zeughaus_link::PROJECTS_PATH,
+        &request.encode(),
+        zeughaus_link::MAX_PROJECTS_REPLY_BYTES,
+    )
+    .await?;
     zeughaus_link::ProjectsReply::decode(&encoded).ok_or_else(|| "projects: malformed".to_owned())
 }
 
-/// Asks a CI runner one question about its pipelines, machines or job
-/// transcripts. The runner's own refusal comes back as the error.
+/// Asks a CI one question about its pipelines, machines or job transcripts.
+/// The CI's own refusal comes back as the error.
 pub async fn ci(endpoint: Endpoint, request: CiRequest) -> Result<CiReply, String> {
     let quic = QUIC.as_ref().ok_or("no QUIC runtime")?;
     let url = endpoint.path(CI_PATH)?;
@@ -460,18 +623,11 @@ pub async fn ci(endpoint: Endpoint, request: CiRequest) -> Result<CiReply, Strin
 
 /// Streams one feed's frames for as long as the editor wants them.
 ///
-/// The stream never ends on its own. A runtime that ends the exchange -- the
-/// source stopped producing, the node went away, the network blinked -- is a
+/// The stream never ends on its own. A worker that ends the exchange -- the
+/// source stopped producing, the node went away, the route broke -- is a
 /// reason to ask again, not a reason to stop wanting video: the editor decides
 /// that, and it decides it by dropping this task. Each attempt is a fresh
-/// stream numbering its frames from zero, hence [`FrameOrder::stream`].
-///
-/// A lost connection is weida's to redial: `open` waits for it. The wait
-/// between attempts here is for the exchange the runtime ended on a live
-/// connection, which no redial paces. The stream does end when weida gives
-/// the address up -- a restarted runner is a stranger to it -- because every
-/// `open` from then on would fail at once, and the runner's new address
-/// replaces this task anyway.
+/// exchange numbering its frames from zero, hence [`FrameOrder::stream`].
 pub fn frames(spec: FeedSpec) -> impl Stream<Item = Frame> {
     // Capacity zero: the futures channel still admits one message per sender, so
     // at most one frame waits for the UI while the next is being read. Any more
@@ -479,24 +635,6 @@ pub fn frames(spec: FeedSpec) -> impl Stream<Item = Frame> {
     // instead of just receiving fewer of them.
     iced::stream::channel(0, async move |mut out| {
         let label = format!("[feed] node {} pin {}", spec.key.node_id, spec.key.pin);
-        let Some(quic) = QUIC.as_ref() else {
-            eprintln!("{label}: no QUIC runtime");
-            return;
-        };
-        let url = match spec.endpoint.path(FEED_PATH) {
-            Ok(url) => url,
-            Err(e) => {
-                eprintln!("{label}: {e}");
-                return;
-            }
-        };
-        let requester = quic.requester(client_tls());
-        let mut link = requester.events();
-        if let Err(e) = first_dial(&url, || requester.connect(&url)).await {
-            eprintln!("{label}: {e}");
-            return;
-        }
-
         let policy = policy();
         let mut attempt = 0u32;
         for stream in 0.. {
@@ -504,60 +642,38 @@ pub fn frames(spec: FeedSpec) -> impl Stream<Item = Frame> {
                 tokio::time::sleep(policy.delay(attempt)).await;
             }
             let started = Instant::now();
-            tokio::select! {
-                result = pump(&requester, &spec, stream, &mut out) => match result {
-                    // The receiver is gone: nobody is drawing this feed any more.
-                    Ok(Wanted::No) => return,
-                    Ok(Wanted::Yes) => {}
-                    Err(e) => eprintln!("{label}: {e}"),
-                },
-                why = gave_up(&mut link) => {
-                    eprintln!("{label}: {}", explain(&why));
-                    return;
-                }
+            match pump(&spec, stream, &mut out).await {
+                // The receiver is gone: nobody is drawing this feed any more.
+                Ok(Wanted::No) => return,
+                Ok(Wanted::Yes) => {}
+                Err(e) if attempt == 0 => eprintln!("{label}: {e}"),
+                Err(_) => {}
             }
             attempt = next_attempt(attempt, started.elapsed());
         }
     })
 }
 
-/// Whether the editor is still drawing a feed.
-enum Wanted {
-    Yes,
-    No,
-}
-
 /// Opens the exchange, sends the request once, then reads frames until the
-/// stream ends or the receiver goes away.
+/// exchange ends or the receiver goes away.
 async fn pump(
-    requester: &Requester,
     spec: &FeedSpec,
     stream: u64,
     out: &mut mpsc::Sender<Frame>,
 ) -> Result<Wanted, String> {
-    let (mut request, reply) = requester
-        .open(TransferMeta::default())
-        .await
-        .map_err(|e| format!("open: {e}"))?;
+    let Duplex { mut to, mut from } = spec.route.open(Service::Worker, FEED_PATH).await?;
     // Width `0`: no bound. The tier bounds the height and the source's aspect
     // ratio does the rest -- see `requested_tier`.
     let ask = FeedRequest::new(spec.key.node_id, &*spec.key.pin, 0, spec.tier);
-    request
-        .write_all(&ask.encode())
+    write_bytes_frame(&mut to, &ask.encode(), FEED_REQUEST_MAX)
         .await
         .map_err(|e| format!("request: {e}"))?;
-    // Finishing the request half is what tells the runtime the terms are
-    // complete and it may start sending; a standing request is written once, not
-    // once per frame.
-    request.finish().map_err(|e| format!("request: {e}"))?;
-
-    let mut body = reply.recv().await.map_err(|e| format!("reply: {e}"))?;
     let mut header = [0u8; FrameHeader::LEN];
-    loop {
+    let wanted = loop {
         // The feed ending is a clean end of stream, which arrives here as a
         // short read on the header rather than as an error.
-        if body.read_exact(&mut header).await.is_err() {
-            return Ok(Wanted::Yes);
+        if from.read_exact(&mut header).await.is_err() {
+            break Wanted::Yes;
         }
         let Some(head) = FrameHeader::decode(&header) else {
             return Err("implausible frame geometry".to_owned());
@@ -566,7 +682,7 @@ async fn pump(
         // materialized on this side, and it is handed straight to `Image`, which
         // shares it from there on.
         let mut pixels = vec![0u8; head.payload_len()];
-        body.read_exact(&mut pixels)
+        from.read_exact(&mut pixels)
             .await
             .map_err(|e| format!("frame {}: {e}", head.seq))?;
         let frame = Frame {
@@ -579,12 +695,16 @@ async fn pump(
             image: Image::from_rgba(head.width, head.height, pixels),
         };
         // Sending is also the backpressure: while the UI has not taken the last
-        // frame, nothing is read from the stream, and QUIC flow control slows
-        // the runtime down instead of queueing frames here.
+        // frame, nothing is read from the exchange, and flow control slows the
+        // worker down instead of queueing frames here.
         if out.send(frame).await.is_err() {
-            return Ok(Wanted::No);
+            break Wanted::No;
         }
-    }
+    };
+    // The request half stays open while frames are wanted: its end is how
+    // the worker learns the viewer left.
+    drop(to);
+    Ok(wanted)
 }
 
 #[cfg(test)]
@@ -643,10 +763,10 @@ mod tests {
     }
 
     /// The loop this schedule drives sleeps for any attempt above zero, so
-    /// what has to hold is: never zero, growing while the runtime keeps
+    /// what has to hold is: never zero, growing while the peer keeps
     /// ending the exchange, and back to the shortest wait once one exchange
-    /// actually lasted. Resetting to no wait at all asks the runtime again at
-    /// once and pays an exchange per turn on a live connection.
+    /// actually lasted. Resetting to no wait at all asks the peer again at
+    /// once and pays an exchange per turn.
     #[test]
     fn an_ended_exchange_always_costs_at_least_one_backoff_step() {
         let brief = Duration::from_millis(20);
@@ -656,7 +776,7 @@ mod tests {
         // Just short of stable is still not stable.
         assert_eq!(next_attempt(3, STABLE_UPTIME - brief), 4);
 
-        // An exchange that lasted is a runtime that stopped, not one that
+        // An exchange that lasted is a peer that stopped, not one that
         // refuses: the next ask is the shortest wait, not none.
         assert_eq!(next_attempt(7, STABLE_UPTIME), 1);
         assert_eq!(next_attempt(7, STABLE_UPTIME * 100), 1);
@@ -665,22 +785,32 @@ mod tests {
         assert_eq!(next_attempt(u32::MAX, brief), u32::MAX);
     }
 
+    /// A reply is read to its end, and one past the cap is refused rather
+    /// than read into memory without bound.
+    #[tokio::test]
+    async fn a_reply_past_its_cap_is_refused() {
+        let mut reply: &[u8] = b"12345";
+        assert_eq!(read_reply(&mut reply, 5).await.expect("fits"), b"12345");
+        let mut reply: &[u8] = b"123456";
+        assert!(read_reply(&mut reply, 5).await.is_err());
+    }
+
     /// Tests that touch the filesystem, network, processes or real time: the
     /// integration tier (`.config/nextest.toml`).
     mod io {
         use super::*;
+        use weida::TransferMeta;
 
-        /// One incarnation of a runtime's transport side: a bound listener with
-        /// the event topic, the snapshot service and a feed that answers every
-        /// request with one 2x2 frame stamped `seq` and then ends the exchange.
-        struct FakeRuntime {
+        /// One incarnation of a CI's transport side: a bound listener with
+        /// the event topic and the snapshot service.
+        struct FakeCi {
             runtime: weida::Runtime,
             binding: weida::Binding,
             publisher: weida::Publisher,
         }
 
-        impl FakeRuntime {
-            async fn bind(port: u16, identity: weida::Identity, seq: u64) -> FakeRuntime {
+        impl FakeCi {
+            async fn bind(port: u16, identity: weida::Identity, seq: u64) -> FakeCi {
                 let runtime = weida::Runtime::new(weida::RuntimeConfig {
                     network: weida::Network::sim(&crate::transport::SIM),
                     ..weida::RuntimeConfig::default()
@@ -704,24 +834,7 @@ mod tests {
                         reply.finish().expect("finish");
                     }
                 });
-                let feed = listener.replier(FEED_PATH).expect("feed replier");
-                tokio::spawn(async move {
-                    while let Ok(mut request) = feed.accept().await {
-                        let ask = request
-                            .take_body()
-                            .read_capped(4096)
-                            .await
-                            .expect("request");
-                        assert!(FeedRequest::decode(&ask).is_some(), "a well-formed request");
-                        let mut reply =
-                            request.reply(TransferMeta::default()).await.expect("reply");
-                        let header = FrameHeader::new(seq, 2, 2);
-                        reply.write_all(&header.encode()).await.expect("header");
-                        reply.write_all(&[7u8; 16]).await.expect("pixels");
-                        reply.finish().expect("finish");
-                    }
-                });
-                FakeRuntime {
+                FakeCi {
                     runtime,
                     binding,
                     publisher,
@@ -749,7 +862,7 @@ mod tests {
                 panic!("no subscriber arrived");
             }
 
-            /// Ends this incarnation the way a stopping runner does: every
+            /// Ends this incarnation the way a stopping CI does: every
             /// connection closed with a shutdown, then the socket released.
             async fn stop(self) {
                 self.binding.close().await;
@@ -757,21 +870,20 @@ mod tests {
             }
         }
 
-        /// The whole point of the cutover: a runtime that goes away and comes
-        /// back under the same identity on the same port is redialled by weida,
-        /// and this side's only work is to say `Lost`, fetch the snapshot the
-        /// gap needs, and reopen the feed exchange. No second dial happens here
-        /// -- there is no loop left that could make one. It runs on the
-        /// process's `SimNet` under a paused clock, and the process-wide client
-        /// runtime binds to this test's reactor.
+        /// A CI that goes away and comes back under the same identity on the
+        /// same port is redialled by weida, and this side's only work is to
+        /// say `Lost` and fetch the snapshot the gap needs. No second dial
+        /// happens here. It runs on the process's `SimNet` under a paused
+        /// clock, and the process-wide client runtime binds to this test's
+        /// reactor.
         #[tokio::test(start_paused = true)]
-        async fn a_restarted_runtime_is_redialled_by_weida_not_by_us() {
+        async fn a_restarted_ci_is_redialled_by_weida_not_by_us() {
             use iced::futures::StreamExt;
             use weida::EndpointAddr;
 
             let identity = weida::Identity::generate_for(["127.0.0.1"]).expect("identity");
             let fingerprint = identity.fingerprint().expect("fingerprint");
-            let first = FakeRuntime::bind(0, identity.clone(), 1).await;
+            let first = FakeCi::bind(0, identity.clone(), 1).await;
             let port = first.port();
             let endpoint = Endpoint(
                 EndpointAddr {
@@ -783,16 +895,7 @@ mod tests {
                 .to_string(),
             );
 
-            let mut traffic = std::pin::pin!(events(endpoint.clone()));
-            let mut video = std::pin::pin!(frames(FeedSpec {
-                endpoint,
-                key: FeedKey {
-                    node_id: 9,
-                    pin: Arc::from("frame"),
-                },
-                epoch: 0,
-                tier: 240,
-            }));
+            let mut traffic = std::pin::pin!(ci_events(endpoint));
             async fn next<T>(stream: &mut (impl Stream<Item = T> + Unpin)) -> T {
                 tokio::time::timeout(Duration::from_secs(10), stream.next())
                     .await
@@ -806,44 +909,29 @@ mod tests {
                 next(&mut traffic).await,
                 Traffic::Event(RuntimeEvent::Edge { seq: 2, .. })
             ));
-            let frame = next(&mut video).await;
-            assert_eq!((frame.order.stream, frame.order.seq), (0, 1));
-            assert_eq!(frame.image.width(), 2);
 
             first.stop().await;
             assert!(matches!(next(&mut traffic).await, Traffic::Lost));
 
-            let second = FakeRuntime::bind(port, identity, 3).await;
+            let second = FakeCi::bind(port, identity, 3).await;
             assert!(matches!(next(&mut traffic).await, Traffic::Snapshot(s) if s.seq == 3));
             second.publish(4).await;
             assert!(matches!(
                 next(&mut traffic).await,
                 Traffic::Event(RuntimeEvent::Edge { seq: 4, .. })
             ));
-            // The feed's exchange was reopened on the redialled connection: a
-            // later stream number, and the second incarnation's frame on it.
-            let frame = next(&mut video).await;
-            assert!(frame.order.stream > 0, "a fresh stream after the restart");
-            assert_eq!(frame.order.seq, 3);
             second.stop().await;
             assert!(matches!(next(&mut traffic).await, Traffic::Lost));
 
-            // A runner restarted with a fresh identity is a stranger to the
+            // A CI restarted with a fresh identity is a stranger to the
             // address: weida refuses it in the handshake and gives the address
-            // up, and both streams end rather than looping on the loss. The
-            // runner's new address is what replaces them.
-            // Bounded by the redial schedule: two addresses back off
-            // independently up to 4 s per attempt, and the feed's own re-open
-            // pace sits on top, so the sum can pass ten seconds on a busy host.
+            // up, and the stream ends rather than looping on the loss.
+            // Bounded by the redial schedule, up to 4 s per attempt.
             let stranger = weida::Identity::generate_for(["127.0.0.1"]).expect("identity");
-            let third = FakeRuntime::bind(port, stranger, 5).await;
+            let third = FakeCi::bind(port, stranger, 5).await;
             let ended = tokio::time::timeout(Duration::from_secs(30), traffic.next())
                 .await
                 .expect("the event stream ends within 30 s");
-            assert!(ended.is_none(), "got {ended:?} from a stranger");
-            let ended = tokio::time::timeout(Duration::from_secs(30), video.next())
-                .await
-                .expect("the feed ends within 30 s");
             assert!(ended.is_none(), "got {ended:?} from a stranger");
             third.stop().await;
         }

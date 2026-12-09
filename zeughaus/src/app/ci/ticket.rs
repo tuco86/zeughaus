@@ -562,9 +562,9 @@ impl App {
     pub(super) fn markdown_settings(&self) -> markdown::Settings {
         let palette = self.theme.base().palette();
         let mut style = markdown::Style::from_palette(palette);
-        style.font = crate::font::UI;
-        style.inline_code_font = crate::font::UI;
-        style.code_block_font = crate::font::UI;
+        style.font = crate::fonts::UI;
+        style.inline_code_font = crate::fonts::UI;
+        style.code_block_font = crate::fonts::UI;
         style.inline_code_highlight.background = Tokens::of(&self.theme).surface_hover.into();
         style.inline_code_color = palette.text;
         markdown::Settings::with_text_size(TEXT_MD, style)
@@ -1080,7 +1080,7 @@ impl App {
             let size = if section.level <= 2 { TEXT_MD } else { TEXT_SM };
             let strong = Font {
                 weight: iced::font::Weight::Bold,
-                ..crate::font::UI
+                ..crate::fonts::UI
             };
             let title_color = if gone {
                 self.theme.muted().scale_alpha(0.4)

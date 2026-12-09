@@ -781,8 +781,8 @@ impl App {
                     .raise(None, severity, title, body, false, None, SystemTime::now());
                 return self.poll_ci();
             }
-            Message::PageTerminal(key, terminal, action) => {
-                return self.apply_page_terminal_action(key, terminal, action);
+            Message::PageTerminal(term, action) => {
+                return self.apply_page_terminal_action(term, action);
             }
             Message::PagePipeline(ci, view, number) => {
                 if let Some(state) = self.ci.get_mut(&ci).and_then(|c| c.views.get_mut(&view)) {
@@ -865,9 +865,7 @@ impl App {
         let url = client.endpoint.0.clone();
         let cli = std::env::current_exe()
             .ok()
-            .map(|exe| {
-                exe.with_file_name(format!("zeughaus-cli{}", std::env::consts::EXE_SUFFIX))
-            })
+            .map(|exe| exe.with_file_name(format!("zeughaus-cli{}", std::env::consts::EXE_SUFFIX)))
             .filter(|path| path.is_file())
             .unwrap_or_else(|| "zeughaus-cli".into());
         let state_dir = zeughaus_link::credentials::state_dir();
@@ -1254,10 +1252,10 @@ impl App {
                         container(self.ask_form(ci, client, ask)).padding([12, 16]),
                     )
                     .into(),
-                    None => self.overview_runners(t),
+                    None => self.overview_runners(),
                 }
             }
-            _ => self.overview_runners(t),
+            _ => self.overview_runners(),
         };
         row![
             scroll::vertical(list)
@@ -1286,7 +1284,7 @@ impl App {
             .padding([0, 8]),
         ]
         .spacing(6);
-        if self.local_runner.is_none() {
+        if self.local_host.is_none() {
             list = list.push(
                 container(
                     text("No local runner: only CI repositories are listed.")
@@ -1362,7 +1360,7 @@ impl App {
                 container(text(error.as_str()).size(CAPTION_TEXT).color(muted)).padding([0, 8]),
             );
         }
-        if self.local_runner.is_some() {
+        if self.local_host.is_some() {
             list = list.push(
                 container(
                     button(text("Refresh").size(CAPTION_TEXT))
@@ -1377,7 +1375,7 @@ impl App {
     }
 
     /// Each CI's runners, and what the chosen one runs.
-    fn overview_runners(&self, t: &Tokens) -> Element<'_, Message, Theme> {
+    fn overview_runners(&self) -> Element<'_, Message, Theme> {
         let mut tables = column![];
         for (ci, client) in &self.ci {
             let cursor = self
@@ -1399,7 +1397,7 @@ impl App {
             Some((client, machine)) => column![
                 container(tables).height(Length::FillPortion(3)),
                 rule::horizontal(1),
-                container(self.runner_activity(t, client, &machine.name))
+                container(self.runner_activity(client, &machine.name))
                     .height(Length::FillPortion(2)),
             ]
             .into(),
@@ -1490,12 +1488,7 @@ impl App {
         what: &'a str,
     ) -> Element<'a, Message, Theme> {
         let title = self
-            .terminal_view(runner, terminal)
-            .and_then(|(view, _)| {
-                let guard = view.lock().unwrap_or_else(|e| e.into_inner());
-                guard.as_ref().map(|v| v.title.clone())
-            })
-            .filter(|title| !title.is_empty())
+            .terminal_label(runner, terminal)
             .unwrap_or_else(|| format!("terminal {}", terminal.0));
         let open = super::tip(
             button(text("Open tab").size(CAPTION_TEXT))
@@ -1511,7 +1504,7 @@ impl App {
         column![
             bar,
             rule::horizontal(1),
-            self.page_terminal(runner, terminal)
+            self.page_terminal(&crate::app::TermRef::Host(runner.clone(), terminal))
         ]
         .height(Length::Fill)
         .into()
@@ -2128,14 +2121,9 @@ impl App {
         line.into()
     }
 
-    /// What runner `name` runs and ran: its terminals as its `/activity`
-    /// says, maintenance runs included, with the closed ones to reopen.
-    fn runner_activity<'a>(
-        &'a self,
-        t: &Tokens,
-        client: &CiClient,
-        name: &str,
-    ) -> Element<'a, Message, Theme> {
+    /// What runner `name` runs and ran: its terminals as its host's
+    /// `/activity` says, maintenance runs included.
+    fn runner_activity<'a>(&'a self, client: &CiClient, name: &str) -> Element<'a, Message, Theme> {
         let muted = self.theme.muted();
         let Some(key) = client.runner_key(name) else {
             return container(
@@ -2178,7 +2166,7 @@ impl App {
                 state.push_str(&format!(", agent {}", state_word(agent.state)));
             }
             let when = age_of(entry.ended.unwrap_or(entry.started));
-            let mut line = row![
+            let line = row![
                 glyph_cell(kind, muted),
                 column![
                     text(entry.label.as_str()).size(ROW_TEXT),
@@ -2190,14 +2178,6 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center);
-            if let (ActivityState::Closed, Some(run)) = (entry.state, entry.run) {
-                line = line.push(
-                    button(text("Reopen").size(CAPTION_TEXT))
-                        .padding([3, 10])
-                        .style(style::row_action_button(t))
-                        .on_press(Message::ReplayRun(key.clone(), run)),
-                );
-            }
             list = list.push(container(line).padding([4, 8]));
         }
         scroll::vertical(list).height(Length::Fill).into()

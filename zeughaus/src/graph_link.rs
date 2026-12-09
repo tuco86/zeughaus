@@ -1,91 +1,67 @@
-//! The editor's client for a runner's graph: the document it holds, and the
-//! edits that change it.
+//! The editor's client for a host's graphs: the document its user's worker
+//! holds, and the edits that change it.
 //!
-//! One long-lived task per runner endpoint, on the one [`GRAPH_PATH`]. It
-//! attaches, reports the whole document, then every change the runner
-//! applies, and writes the edits the editor sends. The runner is the only
-//! writer of the document: an edit that is applied comes back as a change,
-//! one that is not comes back as a refusal.
+//! One long-lived task per host link, on one routed exchange to the worker's
+//! [`GRAPH_PATH`] at a time. It attaches, reports the whole document, then
+//! every change the worker applies, and writes the edits the editor sends.
+//! The worker is the only writer of the document: an edit that is applied
+//! comes back as a change, one that is not comes back as a refusal.
 //!
-//! Nothing here redials. The first dial is [`first_dial`]'s and every later
-//! one is weida's; what a redial does not restore is the exchange, so a
-//! `Lost` is reported upwards and the next attach starts over from a fresh
-//! document. A `GaveUp` ends the task: a runner that restarted has a fresh
-//! identity, and the editor starts a task for the address that replaces it.
+//! An exchange that ends is reported upwards as `Lost` and replaced after a
+//! pause; the next attach starts over from a fresh document.
 //!
 //! Native only, for the same reason as [`crate::mux`]: the browser editor
-//! has no transport to a runner.
+//! has no transport to a host.
 
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream, StreamExt};
-use tokio::io::AsyncReadExt;
-use weida::{IncomingTransfer, OutgoingTransfer, PeerEvent, PeerEvents, Requester, TransferMeta};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeughaus_core::GraphDocument;
+use zeughaus_link::route::Service;
 use zeughaus_link::{GRAPH_MAJOR, GRAPH_PATH, GraphChange, GraphEdit, GraphMessage};
+use zeughaus_route::Duplex;
 
-use crate::transport::{Endpoint, QUIC, client_tls, explain, first_dial, policy};
+use crate::transport::{HostRoute, policy};
 
-/// Sends edits, each with the request number the runner echoes in a refusal.
+/// Sends edits, each with the request number the worker echoes in a refusal.
 pub type EditSender = mpsc::UnboundedSender<(u64, GraphEdit)>;
 
 /// What the graph task reports.
 #[derive(Debug, Clone)]
 pub enum GraphEvent {
-    /// The runner's whole document: what this editor shows for that runner
+    /// The worker's whole document: what this editor shows for that host
     /// is exactly this.
     Attached {
         document: GraphDocument,
     },
     Changed(GraphChange),
-    /// The runner turned an edit down; the exchange is restarted, which
-    /// brings the document back in line with what the runner holds.
+    /// The worker turned an edit down; the exchange is restarted, which
+    /// brings the document back in line with what the worker holds.
     Refused(String),
-    /// The exchange ended or the connection dropped. What is on screen is
-    /// last-known until the next [`GraphEvent::Attached`].
+    /// The exchange ended. What is on screen is last-known until the next
+    /// [`GraphEvent::Attached`].
     Lost,
-    /// Weida stopped redialling: this endpoint names a peer that is gone.
-    GaveUp,
 }
 
 /// How long an exchange has to last to count as a working one. Below it the
-/// runner accepted and then ended the exchange, and opening another at once
-/// is a full-speed loop on a live connection.
+/// worker accepted and then ended the exchange, and opening another at once
+/// is a full-speed loop.
 const STABLE_UPTIME: Duration = Duration::from_secs(5);
 
-/// Attaches to a runner's graph and keeps the attachment for as long as the
+/// Attaches to a host's graphs and keeps the attachment for as long as the
 /// editor wants it.
 ///
 /// `edits` outlives the exchanges: an edit made while disconnected is
-/// written after the next attach. The stream ends on `GaveUp`, or when the
-/// editor drops the sender of `edits`.
+/// written after the next attach. The stream ends when the editor drops the
+/// sender of `edits`.
 pub fn attach(
-    endpoint: Endpoint,
+    route: HostRoute,
     mut edits: mpsc::UnboundedReceiver<(u64, GraphEdit)>,
 ) -> impl Stream<Item = GraphEvent> {
     // Room for a burst of changes while the UI is mid-redraw.
     iced::stream::channel(256, async move |mut out| {
-        let Some(quic) = QUIC.as_ref() else {
-            eprintln!("[graph] no QUIC runtime");
-            return;
-        };
-        let url = match endpoint.path(GRAPH_PATH) {
-            Ok(url) => url,
-            Err(e) => {
-                eprintln!("[graph] {e}");
-                return;
-            }
-        };
-        let requester = quic.requester(client_tls());
-        // Watched from before the dial, so no transition is missed while the
-        // first attach is in flight.
-        let mut link = requester.events();
-        if let Err(e) = first_dial(&url, || requester.connect(&url)).await {
-            eprintln!("[graph] {e}");
-            return;
-        }
-
         // An edit taken from the receiver that could not be written: it goes
         // out first after the next attach.
         let mut carry: Option<(u64, GraphEdit)> = None;
@@ -95,7 +71,7 @@ pub fn attach(
                 tokio::time::sleep(policy().delay(attempt)).await;
             }
             let started = Instant::now();
-            let flow = exchange(&requester, &mut edits, &mut carry, &mut out, &mut link).await;
+            let flow = exchange(&route, &mut edits, &mut carry, &mut out, attempt == 0).await;
             attempt = next_attempt(attempt, started.elapsed());
             match flow {
                 Flow::Retry => {
@@ -103,12 +79,7 @@ pub fn attach(
                         return;
                     }
                 }
-                Flow::Stop { gave_up } => {
-                    if gave_up {
-                        let _ = out.send(GraphEvent::GaveUp).await;
-                    }
-                    return;
-                }
+                Flow::Stop => return,
             }
         }
     })
@@ -117,7 +88,7 @@ pub fn attach(
 /// Whether the task opens another exchange.
 enum Flow {
     Retry,
-    Stop { gave_up: bool },
+    Stop,
 }
 
 /// The attempt number the next exchange carries, given how long the one that
@@ -142,38 +113,33 @@ impl Drop for Abort {
     }
 }
 
-/// One exchange, from the attach to whatever ends it.
+/// One exchange, from the attach to whatever ends it. `say` is whether a
+/// failure to open it is worth a line: the first of a run of them is.
 ///
 /// The reply half is read by a spawned task rather than by a `select!`
 /// branch: a frame is a length and then a body, and a `select!` that cancels
 /// between the two would leave the stream in the middle of a message.
 async fn exchange(
-    requester: &Requester,
+    route: &HostRoute,
     edits: &mut mpsc::UnboundedReceiver<(u64, GraphEdit)>,
     carry: &mut Option<(u64, GraphEdit)>,
     out: &mut mpsc::Sender<GraphEvent>,
-    link: &mut PeerEvents,
+    say: bool,
 ) -> Flow {
-    let (mut request, reply) = match requester.open(TransferMeta::default()).await {
-        Ok(halves) => halves,
+    let Duplex { mut to, mut from } = match route.open(Service::Worker, GRAPH_PATH).await {
+        Ok(duplex) => duplex,
         Err(e) => {
-            eprintln!("[graph] open: {e}");
+            if say {
+                eprintln!("[graph] {e}");
+            }
             return Flow::Retry;
         }
     };
-    if let Err(e) = write_message(&mut request, &GraphMessage::Attach { major: GRAPH_MAJOR }).await
-    {
+    if let Err(e) = write_message(&mut to, &GraphMessage::Attach { major: GRAPH_MAJOR }).await {
         eprintln!("[graph] attach: {e}");
         return Flow::Retry;
     }
-    let mut body = match reply.recv().await {
-        Ok(body) => body,
-        Err(e) => {
-            eprintln!("[graph] attach: {e}");
-            return Flow::Retry;
-        }
-    };
-    let (revision, document) = match read_message(&mut body).await {
+    let (revision, document) = match read_message(&mut from).await {
         Ok(Some(GraphMessage::Attached { revision, document })) => (revision, document),
         Ok(Some(GraphMessage::Refused { message, .. })) => {
             eprintln!("[graph] attach refused: {message}");
@@ -190,61 +156,47 @@ async fn exchange(
         }
     };
     if out.send(GraphEvent::Attached { document }).await.is_err() {
-        return Flow::Stop { gave_up: false };
+        return Flow::Stop;
     }
 
-    let mut reader = Abort(tokio::spawn(read_changes(body, out.clone(), revision)));
+    let mut reader = Abort(tokio::spawn(read_changes(from, out.clone(), revision)));
     if let Some((id, edit)) = carry.take()
-        && let Err(e) = write_edit(&mut request, id, edit, carry).await
+        && let Err(e) = write_edit(&mut to, id, edit, carry).await
     {
         eprintln!("[graph] edit: {e}");
         return Flow::Retry;
     }
-    let flow = loop {
+    loop {
         tokio::select! {
             edit = edits.next() => {
-                // The app dropped its sender: this endpoint is no longer
-                // wanted, and the task with it.
+                // The app dropped its sender: this host is no longer wanted,
+                // and the task with it.
                 let Some((id, edit)) = edit else {
-                    break Flow::Stop { gave_up: false };
+                    break Flow::Stop;
                 };
-                if let Err(e) = write_edit(&mut request, id, edit, carry).await {
+                if let Err(e) = write_edit(&mut to, id, edit, carry).await {
                     eprintln!("[graph] edit: {e}");
                     break Flow::Retry;
                 }
             }
-            // The runner ended the reply half, or sent something that ends
+            // The worker ended the reply half, or sent something that ends
             // the exchange: what is on screen is last-known until the next
             // attach.
             _ = &mut reader.0 => break Flow::Retry,
-            event = link.recv() => match event {
-                None => break Flow::Stop { gave_up: false },
-                Some(PeerEvent::Lost { cause, .. }) => {
-                    eprintln!("[graph] runner lost: {cause}");
-                    break Flow::Retry;
-                }
-                Some(PeerEvent::GaveUp { why, .. }) => {
-                    eprintln!("[graph] {}", explain(&why));
-                    break Flow::Stop { gave_up: true };
-                }
-                Some(_) => {}
-            },
         }
-    };
-    reader.0.abort();
-    flow
+    }
 }
 
 /// Writes one edit, keeping it in `carry` when the write fails so the next
 /// exchange sends it.
 async fn write_edit(
-    request: &mut OutgoingTransfer,
+    to: &mut (impl AsyncWrite + Unpin),
     id: u64,
     edit: GraphEdit,
     carry: &mut Option<(u64, GraphEdit)>,
 ) -> Result<(), String> {
     let message = GraphMessage::Edit { request: id, edit };
-    let written = write_message(request, &message).await;
+    let written = write_message(to, &message).await;
     if written.is_err()
         && let GraphMessage::Edit { edit, .. } = message
     {
@@ -256,10 +208,14 @@ async fn write_edit(
 /// Reads the exchange's reply half until it ends, forwarding what the app
 /// acts on. Ends the exchange (by returning) on a gap in the revisions, a
 /// refusal -- after forwarding it -- or anything it does not understand.
-async fn read_changes(mut body: IncomingTransfer, mut out: mpsc::Sender<GraphEvent>, start: u64) {
+async fn read_changes(
+    mut from: impl AsyncRead + Unpin,
+    mut out: mpsc::Sender<GraphEvent>,
+    start: u64,
+) {
     let mut last = start;
     loop {
-        let message = match read_message(&mut body).await {
+        let message = match read_message(&mut from).await {
             Ok(Some(message)) => message,
             Ok(None) => return,
             Err(e) => {
@@ -291,7 +247,7 @@ async fn read_changes(mut body: IncomingTransfer, mut out: mpsc::Sender<GraphEve
                 return;
             }
             _ => {
-                eprintln!("[graph] unexpected message from the runner");
+                eprintln!("[graph] unexpected message from the worker");
                 return;
             }
         }
@@ -300,24 +256,27 @@ async fn read_changes(mut body: IncomingTransfer, mut out: mpsc::Sender<GraphEve
 
 /// Writes one message. Encoded whole first, so a frame is either written
 /// completely or not at all.
-async fn write_message(out: &mut OutgoingTransfer, message: &GraphMessage) -> Result<(), String> {
+async fn write_message(
+    to: &mut (impl AsyncWrite + Unpin),
+    message: &GraphMessage,
+) -> Result<(), String> {
     let frame = message.encode()?;
-    out.write_all(&frame)
+    to.write_all(&frame)
         .await
         .map_err(|e| format!("write: {e}"))
 }
 
 /// Reads one message, or `None` when the stream ended cleanly. The length is
 /// validated before the body is allocated.
-async fn read_message(body: &mut IncomingTransfer) -> Result<Option<GraphMessage>, String> {
+async fn read_message(from: &mut (impl AsyncRead + Unpin)) -> Result<Option<GraphMessage>, String> {
     let mut header = [0u8; 4];
     // A stream that ended arrives here as a short read, not as an error.
-    if body.read_exact(&mut header).await.is_err() {
+    if from.read_exact(&mut header).await.is_err() {
         return Ok(None);
     }
     let length = GraphMessage::body_len(header)?;
     let mut payload = vec![0u8; length];
-    body.read_exact(&mut payload)
+    from.read_exact(&mut payload)
         .await
         .map_err(|e| format!("body: {e}"))?;
     GraphMessage::decode(&payload).map(Some)

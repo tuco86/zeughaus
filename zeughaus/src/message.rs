@@ -254,36 +254,26 @@ pub enum Message {
     // Native-only for the same reason as `FeedFrame`.
     #[cfg(not(target_arch = "wasm32"))]
     Traffic(u64, crate::feed::Traffic),
-    // The runner's mux said something on the control exchange of that epoch.
-    // Same guard as `Traffic`: a control task that has been replaced may
-    // still have events queued, and a workspace from a runner this editor no
-    // longer talks to must not replace the one on screen.
+    // A host's workspace said something on the control exchange of that
+    // epoch. Same guard as `Traffic`: a control task that has been replaced
+    // may still have events queued, and a workspace from a host this editor
+    // no longer talks to must not replace the one on screen.
     #[cfg(not(target_arch = "wasm32"))]
     Mux(u64, crate::mux::MuxEvent),
-    // One terminal's stream reported a head, a delta or its end.
+    // One terminal view's stream joined, brought a frame of its session or
+    // ended; the epoch names the view task, so a replaced one's queued
+    // frames are not applied.
     #[cfg(not(target_arch = "wasm32"))]
-    Terminal(u64, zeughaus_mux::TerminalId, crate::mux::TerminalEvent),
-    // A scrollback page the client scrolled to, or why it did not arrive.
-    #[cfg(not(target_arch = "wasm32"))]
-    RowPage(
-        u64,
-        zeughaus_mux::TerminalId,
-        Result<zeughaus_mux::RowPage, String>,
-    ),
-    /// The answer to an image fetch: the epoch of the runner link, the
-    /// terminal and the image it asked for.
-    #[cfg(not(target_arch = "wasm32"))]
-    Resource(
-        u64,
-        zeughaus_mux::TerminalId,
-        zeughaus_mux::ImageKey,
-        Result<zeughaus_mux::Resource, String>,
-    ),
+    TermView(crate::app::TermRef, u64, crate::term::ViewEvent),
     // A terminal pane reported what the user did in it. Carries the pane
     // rather than the terminal: focus is a property of the pane, and the
     // terminal it shows is one lookup away in the workspace.
     #[cfg(not(target_arch = "wasm32"))]
-    TerminalAction(crate::workspace::PaneRef, iced_terminal::Action),
+    TerminalAction(crate::workspace::PaneRef, iced_kraxn::Action),
+    // Whose workspace a host opens for this editor, by the host's
+    // fingerprint: the user its link to the host reaches.
+    #[cfg(not(target_arch = "wasm32"))]
+    HostUser(String, String),
     // Show one of a runner's own terminals -- a job's -- in a new tab, or
     // kill it. Offered by the palette from the detached list of that
     // runner's last workspace snapshot; the runner answers with the next
@@ -329,16 +319,10 @@ pub enum Message {
     // still alive.
     #[cfg(not(target_arch = "wasm32"))]
     HoldReplied(Result<zeughaus_link::HoldReply, String>),
-    // Open a runner's archived run (a closed terminal's output) read-only in
-    // a tab of its own.
+    // What a host's terminals are doing, on the `/activity` task of that
+    // epoch: the whole list, then each change.
     #[cfg(not(target_arch = "wasm32"))]
-    ReplayRun(crate::workspace::RunnerKey, u64),
-    // What a runner's terminals are doing, as `/activity` answered.
-    #[cfg(not(target_arch = "wasm32"))]
-    Activity(
-        crate::workspace::RunnerKey,
-        Result<Vec<zeughaus_link::ActivityEntry>, String>,
-    ),
+    Activity(u64, zeughaus_link::activity::ActivityUpdate),
     // What a CI answered one of this editor's CI views, or what the user did
     // in one. The key is the CI's link. Native only: the browser editor
     // reaches no runner.
@@ -371,13 +355,10 @@ pub enum Message {
     // A pipeline dot of a Board's rail: its channel with the cursor on it.
     #[cfg(not(target_arch = "wasm32"))]
     PagePipeline(crate::workspace::RunnerKey, u64, u64),
-    // What a terminal the page docks reported the user did.
+    // What a view the page shows reported the user did: a docked terminal
+    // or a job's transcript.
     #[cfg(not(target_arch = "wasm32"))]
-    PageTerminal(
-        crate::workspace::RunnerKey,
-        zeughaus_mux::TerminalId,
-        iced_terminal::Action,
-    ),
+    PageTerminal(crate::app::TermRef, iced_kraxn::Action),
     /// Ctrl+PageDown and Ctrl+PageUp: the next (`1`) or previous (`-1`) tab
     /// in the bar's order, the Projects section's included.
     CycleTab(isize),
@@ -499,8 +480,9 @@ pub enum NoticeTarget {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub enum CiMsg {
-    /// The channels and machines the runner reported.
-    Overview(Result<zeughaus_link::CiOverview, String>),
+    /// The channels and machines the runner reported. Boxed: the overview
+    /// is larger than every other message the window handles.
+    Overview(Result<Box<zeughaus_link::CiOverview>, String>),
     /// A channel's pipelines, newest first: the first page, or the next
     /// older one.
     Pipelines {
@@ -518,12 +500,13 @@ pub enum CiMsg {
     },
     /// The user pressed a job: its transcript in a tab of its own.
     OpenJob { view: u64, number: u64, job: String },
-    /// The terminal the runner replays a job's output in.
+    /// The kraxn session of a job's output on the CI, and while the job
+    /// runs where its terminal is.
     Transcript {
         view: u64,
         number: u64,
         job: String,
-        result: Result<u64, String>,
+        result: Result<(String, Option<zeughaus_link::ci::LiveRoute>), String>,
     },
     /// The job's tab was closed.
     CloseTranscript { view: u64, number: u64, job: String },

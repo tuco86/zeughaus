@@ -14,14 +14,15 @@ use std::time::SystemTime;
 
 use iced_tabs::Placement;
 use serde::{Deserialize, Serialize};
+use zeughaus_route::client::LocalInfo;
 use zeughaus_theme::Theme;
 
 /// The preferences file under the state directory.
 const FILE: &str = "editor.toml";
 /// The directory user themes are read from.
 const THEMES: &str = "themes";
-/// The file listing the remote runners this editor connects to besides the
-/// one of this machine.
+/// The file listing the hosts and CIs this editor reaches besides the host
+/// of this machine.
 const CONFIG: &str = "zeughaus.toml";
 
 /// What one editor window starts as.
@@ -173,7 +174,8 @@ pub fn themes() -> Vec<Theme> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Config {
-    /// Runner URLs (`weida://sha256:...@host:port/`), each pinning its peer.
+    /// Host daemon URLs (`weida://sha256:...@host:port/`), each pinning its
+    /// host, dialled directly.
     remotes: Vec<String>,
     /// CI service URLs, in the same form. A CI holds pipelines and
     /// transcripts, no graphs.
@@ -190,57 +192,69 @@ fn stamp(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The peers this editor dials, as URLs that each pin their peer.
+/// The peers this editor reaches.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
-    /// Runners: the local one, then the remotes.
-    pub runners: Vec<String>,
+    /// This machine's host daemon, as its `local.json` says.
+    pub local: Option<LocalInfo>,
+    /// Direct daemon URLs, each pinning its host.
+    pub remotes: Vec<String>,
     /// CI services.
     pub ci: Vec<String>,
-    /// The runner of this machine: its endpoint file's URL, when it pins a
-    /// peer.
-    pub local: Option<String>,
 }
 
 /// Which files the peer lists were read from, as of when.
 ///
-/// The runner list is the runner of this machine (its `endpoint` file,
-/// rewritten whenever that runner starts) followed by `zeughaus.toml`'s
-/// remotes; the CI list is its `ci`. Both files change while the editor runs,
-/// so the editor asks [`Self::poll`] on its clock instead of reading them
-/// again every turn.
-pub struct RunnerSources {
-    endpoint_mtime: Option<SystemTime>,
-    config_mtime: Option<SystemTime>,
+/// `local.json` is rewritten by every start of this machine's daemon and
+/// `zeughaus.toml` by hand while the editor runs, so the editor asks
+/// [`Self::poll`] on its clock instead of reading them again every turn.
+pub struct SourceFiles {
+    stamps: Vec<Option<SystemTime>>,
 }
 
-impl RunnerSources {
-    /// The sources as they are now, with the URLs they name.
+impl SourceFiles {
+    /// The sources as they are now, with what they name.
     pub fn load() -> (Self, Sources) {
         let dir = zeughaus_link::credentials::state_dir();
-        let sources = Self {
-            endpoint_mtime: stamp(&zeughaus_link::credentials::endpoint_path(&dir)),
-            config_mtime: stamp(&dir.join(CONFIG)),
+        let files = Self {
+            stamps: watched(&dir).iter().map(|path| stamp(path)).collect(),
         };
-        (sources, read_sources(&dir))
+        (files, read_sources(&dir))
     }
 
-    /// The new lists when either file changed (or appeared or vanished)
-    /// since the last call, else `None`.
+    /// The new lists when a file changed (or appeared or vanished) since the
+    /// last call, else `None`.
     pub fn poll(&mut self) -> Option<Sources> {
         let dir = zeughaus_link::credentials::state_dir();
-        let endpoint_mtime = stamp(&zeughaus_link::credentials::endpoint_path(&dir));
-        let config_mtime = stamp(&dir.join(CONFIG));
-        if endpoint_mtime == self.endpoint_mtime && config_mtime == self.config_mtime {
+        let stamps: Vec<Option<SystemTime>> =
+            watched(&dir).iter().map(|path| stamp(path)).collect();
+        if stamps == self.stamps {
             return None;
         }
-        self.endpoint_mtime = endpoint_mtime;
-        self.config_mtime = config_mtime;
+        self.stamps = stamps;
         Some(read_sources(&dir))
     }
 }
 
-/// Both lists. A rejected entry is reported once per reload.
+/// Where a daemon of this machine writes `local.json`, in the order they
+/// are taken: the system daemon's state directory, then the one a user
+/// daemon keeps under this user's state directory.
+fn local_candidates(dir: &Path) -> Vec<PathBuf> {
+    vec![
+        #[cfg(unix)]
+        PathBuf::from("/var/lib/zeughausd/local.json"),
+        dir.join("zeughausd").join("local.json"),
+    ]
+}
+
+/// Every file the lists are read from.
+fn watched(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = local_candidates(dir);
+    paths.push(dir.join(CONFIG));
+    paths
+}
+
+/// All three lists. A rejected entry is reported once per reload.
 fn read_sources(dir: &Path) -> Sources {
     let mut config = Config::default();
     let path = dir.join(CONFIG);
@@ -252,43 +266,56 @@ fn read_sources(dir: &Path) -> Sources {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => eprintln!("[config] {}: {e}", path.display()),
     }
-    let local =
-        zeughaus_link::credentials::read_endpoint(dir).and_then(|url| pinned(vec![url]).pop());
     Sources {
-        runners: read_runner_urls(dir, config.remotes),
-        ci: read_ci_urls(config.ci),
-        local,
+        local: read_local(dir),
+        remotes: pinned(config.remotes),
+        ci: pinned(config.ci),
     }
 }
 
-/// The local runner's URL, then the remotes, each only if it can be dialled
-/// with a pinned peer.
-fn read_runner_urls(dir: &Path, remotes: Vec<String>) -> Vec<String> {
-    let mut candidates: Vec<String> = zeughaus_link::credentials::read_endpoint(dir)
-        .into_iter()
-        .collect();
-    candidates.extend(remotes);
-    pinned(candidates)
+/// This machine's daemon, from the first `local.json` that reads.
+fn read_local(dir: &Path) -> Option<LocalInfo> {
+    for path in local_candidates(dir) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("[config] {}: {e}", path.display());
+                continue;
+            }
+        };
+        match parse_local(&text) {
+            Ok(local) => return Some(local),
+            Err(e) => eprintln!("[config] {}: {e}", path.display()),
+        }
+    }
+    None
 }
 
-/// The CI URLs that can be dialled with a pinned peer.
-fn read_ci_urls(urls: Vec<String>) -> Vec<String> {
-    pinned(urls)
+/// A `local.json` text, its host named in the spelling every other list of
+/// hosts uses: the daemon's own socket is only taken for the host the CIs
+/// and the remotes name alike.
+fn parse_local(text: &str) -> Result<LocalInfo, String> {
+    let mut local: LocalInfo = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    local.fingerprint = crate::transport::fingerprint(&local.fingerprint)
+        .ok_or_else(|| format!("{:?} is no fingerprint", local.fingerprint))?;
+    Ok(local)
 }
 
-/// What of `candidates` pins a peer; the rest is reported and dropped.
+/// What of `candidates` pins a peer, each in the one spelling its
+/// fingerprint is compared in; the rest is reported and dropped.
 fn pinned(candidates: Vec<String>) -> Vec<String> {
     candidates
         .into_iter()
-        .filter(|url| match weida::EndpointAddr::parse(url) {
-            Ok(addr) if addr.peer.is_some() => true,
+        .filter_map(|url| match weida::EndpointAddr::parse(&url) {
+            Ok(addr) if addr.peer.is_some() => Some(addr.to_string()),
             Ok(_) => {
                 eprintln!("[config] skipping {url}: no pinned fingerprint");
-                false
+                None
             }
             Err(e) => {
                 eprintln!("[config] skipping {url}: {e}");
-                false
+                None
             }
         })
         .collect()
@@ -333,8 +360,24 @@ mod tests {
     }
 
     #[test]
-    fn a_ci_url_without_a_pinned_fingerprint_is_rejected() {
-        assert!(read_ci_urls(vec!["weida://127.0.0.1:7444/".to_owned()]).is_empty());
-        assert!(read_ci_urls(vec!["not a url".to_owned()]).is_empty());
+    fn a_url_without_a_pinned_fingerprint_is_rejected() {
+        assert!(pinned(vec!["weida://127.0.0.1:7444/".to_owned()]).is_empty());
+        assert!(pinned(vec!["not a url".to_owned()]).is_empty());
+    }
+
+    /// The local host is matched against the hosts the CIs and the remotes
+    /// name by its fingerprint, so `local.json` has to read in their
+    /// spelling, and one that names no fingerprint names no host.
+    #[test]
+    fn local_json_names_its_host_in_the_one_spelling() {
+        let canonical = format!("sha256:{}", "ab".repeat(32));
+        let text = format!(
+            r#"{{"fingerprint":"{}","alias":"tuco-pc","socket":"weida+unix://%2Frun%2Fzeughausd%2Fsock/"}}"#,
+            canonical.to_uppercase().replacen("SHA256", "sha256", 1)
+        );
+        let local = parse_local(&text).expect("local.json");
+        assert_eq!(local.fingerprint, canonical);
+        assert_eq!(local.alias, "tuco-pc");
+        assert!(parse_local(r#"{"fingerprint":"x","alias":"a","socket":"s"}"#).is_err());
     }
 }

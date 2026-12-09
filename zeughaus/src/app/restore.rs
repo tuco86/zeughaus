@@ -411,7 +411,7 @@ impl App {
         let mut waiting = Vec::new();
         for (runner, terminal, rows) in scrolls {
             if self.terminal_has_screen(&runner, terminal) {
-                tasks.push(self.scroll_terminal(&runner, terminal, -rows));
+                self.scroll_terminal(&runner, terminal, rows);
             } else {
                 waiting.push((runner, terminal, rows));
             }

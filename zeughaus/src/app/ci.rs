@@ -9,9 +9,9 @@
 //! scrollable: per pipeline its trigger, commit and status over a drawing of
 //! its jobs. The jobs are cards laid out by what they need, joined by cables
 //! drawn with the node graph's renderer; nothing in it pans, zooms or moves.
-//! Pressing a job asks the CI for a transcript: a read-only terminal of its
-//! mux that replays the job's recorded output, live while the job runs,
-//! which a tab of its own in the project's group shows, right after the
+//! Pressing a job asks the CI for a transcript: a kraxn session of the CI
+//! that copies the job's output, live while the job runs, which a tab of
+//! its own in the project's group shows read-only, right after the
 //! channel's tab.
 //!
 //! Native only: the browser editor reaches no runner.
@@ -35,10 +35,11 @@ use zeughaus_theme::Theme;
 
 use self::cables::{Cables, cable};
 use super::layout::auto_cells;
-use super::runtime::LinkKind;
+use super::terminal::TermRef;
 use super::{App, unavailable};
 use crate::feed;
 use crate::message::{CiMsg, CiShortcut, Message};
+use crate::term;
 use crate::transport::Endpoint;
 use crate::workspace::RunnerKey;
 
@@ -110,64 +111,78 @@ const RADIUS: f32 = 6.0;
 const MACHINE_WIDTH: f32 = 160.0;
 const STATE_WIDTH: f32 = 150.0;
 
-/// A runner a CI announces with its key and its addresses, which the editor
-/// dials and labels by name.
+/// A host a CI lists: the editor reaches it through its route, and through
+/// the CIs it is parked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DirectoryRunner {
-    pub name: String,
-    /// As `weida::Fingerprint` writes it, the spelling a [`RunnerKey`] holds.
+pub(super) struct DirectoryHost {
+    /// As `weida::Fingerprint` writes it, the spelling a host link's key
+    /// holds.
     pub fingerprint: String,
-    pub addresses: Vec<std::net::SocketAddr>,
-    /// Its labels in `ci.toml`, `device=` among them.
-    pub labels: Vec<String>,
+    pub alias: String,
+    /// The `ip:port` pairs it announced, dialled directly.
+    pub addresses: Vec<String>,
+    /// The CIs it is parked at, by URL: none while it is offline at all.
+    pub ci: Vec<String>,
+}
+
+impl DirectoryHost {
+    /// What the routes are told of it.
+    fn entry(&self) -> zeughaus_route::client::HostEntry {
+        zeughaus_route::client::HostEntry {
+            fingerprint: self.fingerprint.clone(),
+            alias: self.alias.clone(),
+            addresses: self.addresses.clone(),
+            ci: self.ci.clone(),
+        }
+    }
 }
 
 impl App {
-    /// Every runner the connected CIs list, with a fingerprint that is one
-    /// and the addresses that parse; the first CI wins a name both list.
-    pub(super) fn directory_runners(&self) -> Vec<DirectoryRunner> {
-        let mut out: Vec<DirectoryRunner> = Vec::new();
-        let machines = self
-            .ci
-            .values()
-            .filter_map(|client| client.overview.as_ref())
-            .flat_map(|overview| &overview.machines)
-            .filter(|machine| machine.kind == "runner");
-        for machine in machines {
-            let Ok(fingerprint) = machine.fingerprint.parse::<weida::Fingerprint>() else {
+    /// Every host the connected CIs list, with a fingerprint that is one; the
+    /// first CI wins an alias and addresses both list.
+    pub(super) fn directory_hosts(&self) -> Vec<DirectoryHost> {
+        let mut out: Vec<DirectoryHost> = Vec::new();
+        for client in self.ci.values() {
+            let Some(overview) = &client.overview else {
                 continue;
             };
-            if out.iter().any(|r| r.name == machine.name) {
-                continue;
-            }
-            out.push(DirectoryRunner {
-                name: machine.name.clone(),
-                fingerprint: fingerprint.to_string(),
-                addresses: machine
-                    .addresses
+            for host in &overview.hosts {
+                let Some(fingerprint) = crate::transport::fingerprint(&host.fingerprint) else {
+                    continue;
+                };
+                let at = match out
                     .iter()
-                    .filter_map(|a| a.parse().ok())
-                    .collect(),
-                labels: machine.labels.clone(),
-            });
+                    .position(|known| known.fingerprint == fingerprint)
+                {
+                    Some(at) => at,
+                    None => {
+                        out.push(DirectoryHost {
+                            fingerprint,
+                            alias: host.alias.clone(),
+                            addresses: host.addresses.clone(),
+                            ci: Vec::new(),
+                        });
+                        out.len() - 1
+                    }
+                };
+                if host.online {
+                    out[at].ci.push(client.endpoint.0.clone());
+                }
+            }
         }
         out
     }
 
-    /// Publishes the runners the CIs announce when they changed, and dials
-    /// the ones that are new.
-    fn refresh_directory(&mut self) -> Task<Message> {
-        let runners = self.directory_runners();
-        if runners == self.directory {
+    /// Hands the routes what the CIs say of the hosts when it changed, and
+    /// links the hosts that are new.
+    pub(super) fn refresh_directory(&mut self) -> Task<Message> {
+        let hosts = self.directory_hosts();
+        if hosts == self.directory {
             return Task::none();
         }
-        crate::directory::publish(
-            runners
-                .iter()
-                .map(|r| (r.name.clone(), r.addresses.clone()))
-                .collect(),
-        );
-        self.directory = runners;
+        self.routing
+            .set_hosts(hosts.iter().map(DirectoryHost::entry).collect());
+        self.directory = hosts;
         self.reconcile_runtime()
     }
 }
@@ -258,12 +273,14 @@ pub(crate) struct JobRef {
     pub(crate) job: String,
 }
 
-/// A job's transcript on the CI's mux.
+/// A job's transcript: a kraxn session of the CI's, which a view joins.
 #[derive(Default)]
 struct Transcript {
-    /// The runner's terminal id, once it has answered.
-    terminal: Option<u64>,
-    /// Why it did not.
+    /// The session's name, once the CI has answered.
+    session: Option<String>,
+    /// While the job runs, where its terminal is.
+    live: Option<zeughaus_link::ci::LiveRoute>,
+    /// Why there is no session, or why it cannot be viewed.
     error: Option<String>,
 }
 
@@ -536,28 +553,13 @@ impl CiClient {
         id
     }
 
-    /// The terminals of the transcripts the runner has opened for this
-    /// client's job tabs: what the runner's mux has to stream to this editor
-    /// besides the terminals of its workspace.
-    pub(super) fn terminals(&self) -> impl Iterator<Item = TerminalId> + '_ {
-        self.transcripts
-            .values()
-            .filter_map(|transcript| transcript.terminal)
-            .map(TerminalId)
-    }
-
-    /// Whether a job tab shows `terminal`.
-    pub(super) fn shows(&self, terminal: TerminalId) -> bool {
-        self.terminals().any(|shown| shown == terminal)
-    }
-
-    /// The terminal of a job's transcript once the runner has answered, or
-    /// why it did not; `None` without a tab.
-    pub(super) fn transcript_of(&self, job: &JobRef) -> Option<Result<Option<u64>, &str>> {
+    /// Whether a job's transcript can be viewed, once the CI has answered,
+    /// or why not; `None` without a tab.
+    pub(super) fn transcript_of(&self, job: &JobRef) -> Option<Result<bool, &str>> {
         let transcript = self.transcripts.get(job)?;
         Some(match &transcript.error {
             Some(error) => Err(error),
-            None => Ok(transcript.terminal),
+            None => Ok(transcript.session.is_some()),
         })
     }
 
@@ -691,7 +693,7 @@ impl CiClient {
         self.overview_pending = true;
         let key = key.clone();
         Task::perform(overview(self.endpoint.clone()), move |result| {
-            Message::Ci(key, CiMsg::Overview(result))
+            Message::Ci(key, CiMsg::Overview(result.map(Box::new)))
         })
     }
 
@@ -788,8 +790,8 @@ impl CiClient {
                     .cloned()
                     .collect();
                 for job in gone {
-                    if let Some(terminal) = self.transcripts.remove(&job).and_then(|t| t.terminal) {
-                        tasks.push(close(self.endpoint.clone(), terminal));
+                    if let Some(transcript) = self.transcripts.remove(&job) {
+                        tasks.extend(closing(&self.endpoint, transcript));
                     }
                 }
                 false
@@ -976,34 +978,42 @@ impl CiClient {
         )
     }
 
-    /// What the runner answered a request for a transcript. A job whose tab
-    /// was closed meanwhile gets its terminal closed again.
-    fn transcript_arrived(&mut self, job: &JobRef, result: Result<u64, String>) -> Task<Message> {
-        let open = self
-            .transcripts
-            .get_mut(job)
-            .filter(|t| t.terminal.is_none());
-        if let Some(transcript) = open {
-            match result {
-                Ok(terminal) => transcript.terminal = Some(terminal),
-                Err(e) => transcript.error = Some(e),
+    /// What the CI answered a request for a transcript. A job whose tab was
+    /// closed meanwhile gets a stored transcript withdrawn again.
+    fn transcript_arrived(
+        &mut self,
+        job: &JobRef,
+        result: Result<(String, Option<zeughaus_link::ci::LiveRoute>), String>,
+    ) -> Task<Message> {
+        match (self.transcripts.get_mut(job), result) {
+            (Some(transcript), Ok((session, live))) => {
+                transcript.session = Some(session);
+                transcript.live = live;
+                transcript.error = None;
+                Task::none()
             }
-            return Task::none();
-        }
-        match result {
-            Ok(terminal) if !self.shows(TerminalId(terminal)) => {
-                close(self.endpoint.clone(), terminal)
+            (Some(transcript), Err(e)) => {
+                transcript.error = Some(e);
+                Task::none()
             }
-            _ => Task::none(),
+            (None, Ok((session, live))) => {
+                let transcript = Transcript {
+                    session: Some(session),
+                    live,
+                    error: None,
+                };
+                closing(&self.endpoint, transcript).unwrap_or_else(Task::none)
+            }
+            (None, Err(_)) => Task::none(),
         }
     }
 
-    /// Takes a job's transcript away, closing its terminal on the runner.
+    /// Takes a job's transcript away, withdrawing a stored one on the CI.
     fn close_job(&mut self, job: &JobRef) -> Task<Message> {
-        match self.transcripts.remove(job).and_then(|t| t.terminal) {
-            Some(terminal) => close(self.endpoint.clone(), terminal),
-            None => Task::none(),
-        }
+        self.transcripts
+            .remove(job)
+            .and_then(|transcript| closing(&self.endpoint, transcript))
+            .unwrap_or_else(Task::none)
     }
 
     /// Asks the CI to run a pipeline's commit again, or with `cancel` to stop
@@ -1034,13 +1044,27 @@ impl CiClient {
     }
 }
 
-/// Closes a transcript's terminal and does not wait for the answer: the view
-/// has already let go of it, and the runner closes the least recently used
+/// The task that withdraws a stored transcript on the CI, which the view
+/// has let go of. One of a running job is the CI's own live copy, which it
+/// keeps for the archive and withdraws itself.
+fn closing(endpoint: &Endpoint, transcript: Transcript) -> Option<Task<Message>> {
+    match transcript {
+        Transcript {
+            session: Some(session),
+            live: None,
+            ..
+        } => Some(close(endpoint.clone(), session)),
+        _ => None,
+    }
+}
+
+/// Withdraws a stored transcript and does not wait for the answer: the view
+/// has already let go of it, and the CI withdraws the least recently asked
 /// one by itself when there are too many.
-fn close(endpoint: Endpoint, terminal: u64) -> Task<Message> {
+fn close(endpoint: Endpoint, session: String) -> Task<Message> {
     Task::future(async move {
-        if let Err(e) = close_transcript(endpoint, terminal).await {
-            eprintln!("[ci] transcript {terminal} not closed: {e}");
+        if let Err(e) = close_transcript(endpoint, session.clone()).await {
+            eprintln!("[ci] transcript {session} not closed: {e}");
         }
     })
     .discard()
@@ -1089,19 +1113,18 @@ async fn transcript(
     repo: String,
     number: u64,
     job: String,
-) -> Result<u64, String> {
+) -> Result<(String, Option<zeughaus_link::ci::LiveRoute>), String> {
     match feed::ci(endpoint, CiRequest::OpenTranscript { repo, number, job }).await? {
-        CiReply::Transcript { session, .. } => Err(format!(
-            "the CI serves transcript {session} as a kraxn session, which this view cannot show"
-        )),
+        CiReply::Transcript { session, live } => Ok((session, live)),
         _ => Err(UNEXPECTED.to_owned()),
     }
 }
 
-/// A transcript this view opened is no terminal of the CI: nothing is left
-/// to close there.
-async fn close_transcript(_endpoint: Endpoint, _terminal: u64) -> Result<(), String> {
-    Ok(())
+async fn close_transcript(endpoint: Endpoint, session: String) -> Result<(), String> {
+    match feed::ci(endpoint, CiRequest::CloseTranscript { session }).await? {
+        CiReply::Closed => Ok(()),
+        _ => Err(UNEXPECTED.to_owned()),
+    }
 }
 
 async fn act(endpoint: Endpoint, repo: String, number: u64, cancel: bool) -> Result<(), String> {
@@ -1133,18 +1156,23 @@ impl App {
                 self.runtime
                     .links
                     .get(*key)
-                    .is_none_or(|link| link.kind != LinkKind::Ci)
+                    .and_then(|link| link.endpoint())
+                    .is_none()
             })
             .cloned()
             .collect();
         for key in ended {
             self.ci.remove(&key);
+            self.terms
+                .retain(|term, _| !matches!(term, TermRef::Job(ci, _) if *ci == key));
         }
 
         let mut tasks = Vec::new();
         for (key, link) in &self.runtime.links {
-            if link.kind == LinkKind::Ci && !self.ci.contains_key(key) {
-                let mut client = CiClient::new(link.endpoint.clone(), link.label.clone());
+            if let Some(endpoint) = link.endpoint()
+                && !self.ci.contains_key(key)
+            {
+                let mut client = CiClient::new(endpoint.clone(), link.label.clone());
                 tasks.push(client.ask_overview(key));
                 self.ci.insert(key.clone(), client);
             }
@@ -1153,10 +1181,12 @@ impl App {
         for (key, client) in &mut self.ci {
             if let Some(link) = self.runtime.links.get(key) {
                 client.label.clone_from(&link.label);
-                // The same runner (the key is its fingerprint) at a new
+                // The same CI (the key is its fingerprint) at a new
                 // address; the snapshot that follows resyncs every view.
-                if client.endpoint != link.endpoint {
-                    client.endpoint = link.endpoint.clone();
+                if let Some(endpoint) = link.endpoint()
+                    && client.endpoint != *endpoint
+                {
+                    client.endpoint = endpoint.clone();
                 }
             }
         }
@@ -1206,8 +1236,10 @@ impl App {
         };
         match message {
             CiMsg::Overview(result) => {
-                let asked = client.overview_arrived(&key, result);
-                Task::batch([asked, self.refresh_directory()])
+                let asked = client.overview_arrived(&key, result.map(|overview| *overview));
+                // A channel that went took its transcripts with it.
+                let views = self.reconcile_transcripts(&key);
+                Task::batch([asked, views, self.refresh_directory()])
             }
             CiMsg::Pipelines {
                 view,
@@ -1238,11 +1270,11 @@ impl App {
                 result,
             } => {
                 let closed = client.transcript_arrived(&JobRef { view, number, job }, result);
-                Task::batch([closed, self.reconcile_terminals(&key)])
+                Task::batch([closed, self.reconcile_transcripts(&key)])
             }
             CiMsg::CloseTranscript { view, number, job } => {
                 let closed = client.close_job(&JobRef { view, number, job });
-                Task::batch([closed, self.reconcile_terminals(&key)])
+                Task::batch([closed, self.reconcile_transcripts(&key)])
             }
             CiMsg::Toggle { view, number } => {
                 if let Some(state) = client.views.get_mut(&view) {
@@ -1517,9 +1549,9 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Asks again for every transcript a job tab shows. A restarted runner
-    /// does not keep transcripts, so their terminals are gone; one that kept
-    /// running answers with the same terminal.
+    /// Asks again for every transcript a job tab shows, and joins each
+    /// again once the CI answers: a CI that came back publishes what it
+    /// keeps anew.
     pub(super) fn reopen_ci_transcripts(&mut self, key: &RunnerKey) -> Task<Message> {
         let Some(client) = self.ci.get_mut(key) else {
             return Task::none();
@@ -1535,7 +1567,83 @@ impl App {
             .into_iter()
             .map(|(repo, job)| client.ask_transcript(key, repo, job))
             .collect();
+        self.terms
+            .retain(|term, _| !matches!(term, TermRef::Job(ci, _) if ci == key));
         Task::batch(tasks)
+    }
+
+    /// Brings the views of CI `key`'s transcripts in line with its job tabs:
+    /// one per transcript the CI named a session for and that has not
+    /// failed, joined only to look. A transcript without a live route is a
+    /// finished log.
+    pub(super) fn reconcile_transcripts(&mut self, key: &RunnerKey) -> Task<Message> {
+        let Some(client) = self.ci.get(key) else {
+            return Task::none();
+        };
+        let wanted: Vec<(JobRef, term::Source, bool)> = client
+            .transcripts
+            .iter()
+            .filter(|(_, transcript)| transcript.error.is_none())
+            .filter_map(|(job, transcript)| {
+                let session = transcript.session.clone()?;
+                let live = transcript.live.as_ref().and_then(|live| {
+                    let host = crate::transport::HostUser {
+                        fingerprint: crate::transport::fingerprint(&live.host)?,
+                        user: live.user.clone(),
+                    };
+                    let route = crate::transport::HostRoute {
+                        routing: std::sync::Arc::clone(&self.routing),
+                        host,
+                    };
+                    Some((route, live.terminal))
+                });
+                let finished = transcript.live.is_none();
+                let source = term::Source::Ci {
+                    endpoint: client.endpoint.clone(),
+                    session,
+                    live,
+                };
+                Some((job.clone(), source, finished))
+            })
+            .collect();
+        self.terms.retain(|term, _| match term {
+            TermRef::Job(ci, job) if ci == key => wanted.iter().any(|(want, ..)| want == job),
+            _ => true,
+        });
+        let mut tasks = Vec::new();
+        for (job, source, finished) in wanted {
+            let view = TermRef::Job(key.clone(), job);
+            if !self.terms.contains_key(&view) {
+                tasks.push(self.start_view(view, source, kraxn_weida::Access::View, finished));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// A transcript's view ended. One whose copy the CI withdrew is asked
+    /// for again, which says whether the job's log is finished now; one that
+    /// cannot be viewed says why in its tab.
+    pub(super) fn transcript_ended(
+        &mut self,
+        key: &RunnerKey,
+        job: &JobRef,
+        why: Option<String>,
+    ) -> Task<Message> {
+        let Some(client) = self.ci.get_mut(key) else {
+            return Task::none();
+        };
+        let Some(transcript) = client.transcripts.get_mut(job) else {
+            return Task::none();
+        };
+        if let Some(why) = why {
+            transcript.error = Some(why);
+            return Task::none();
+        }
+        *transcript = Transcript::default();
+        let Some(repo) = client.views.get(&job.view).map(|state| state.repo.clone()) else {
+            return Task::none();
+        };
+        client.ask_transcript(key, repo, job.clone())
     }
 
     /// A warning glyph and the reason, while the CI does not answer and the
@@ -1866,9 +1974,9 @@ impl App {
             toolbar = toolbar.push(stale);
         }
         let body: Element<'a, Message, Theme> = match client.transcript_of(job) {
-            Some(Ok(Some(terminal))) => self.page_terminal(runner, TerminalId(terminal)),
+            Some(Ok(true)) => self.page_terminal(&TermRef::Job(runner.clone(), job.clone())),
             Some(Err(error)) => unavailable(&job.job, error),
-            Some(Ok(None)) => unavailable(&job.job, "Opening the log."),
+            Some(Ok(false)) => unavailable(&job.job, "Opening the log."),
             None => unavailable(&job.job, "This log is closed."),
         };
         column![toolbar, rule::horizontal(1), body].into()
@@ -2275,7 +2383,7 @@ impl App {
                 .wrapping(Wrapping::None),
             text(fit(&cause, chars.saturating_sub(job.name.len() + 4)))
                 .size(TEXT_SM)
-                .font(iced_terminal::FONT)
+                .font(crate::fonts::TERMINAL)
                 .color(tone)
                 .wrapping(Wrapping::None),
         ]
@@ -2391,7 +2499,7 @@ impl App {
                     container(
                         text(lines)
                             .size(TEXT_SM)
-                            .font(iced_terminal::FONT)
+                            .font(crate::fonts::TERMINAL)
                             .wrapping(Wrapping::None),
                     )
                     .width(Length::Fill)

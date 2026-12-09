@@ -3,20 +3,21 @@ mod app;
 // needs the sync layer to learn where a runtime serves.
 #[cfg(not(target_arch = "wasm32"))]
 mod feed;
-// The graph path: a runner's document and the edits that change it. Native-only,
-// like `mux`: the browser editor has no transport to a runner.
+// The graph path: a host's document and the edits that change it.
+// Native-only, like `mux`: the browser editor has no transport to a host.
 #[cfg(not(target_arch = "wasm32"))]
 mod graph_link;
-// The editor's bundled face, which is also its icon set.
-mod font;
+// The editor's bundled faces: the chrome's, which is also its icon set, and
+// the terminals'.
+mod fonts;
 // Back and Forward: the places the window showed, as an undo tree.
 #[cfg(not(target_arch = "wasm32"))]
 mod history;
 mod message;
 // The notices' model: severities, keys, stickiness, ages.
 mod notices;
-// The terminal path: the runner's mux, its shared workspace and one stream
-// per terminal. Native-only, for the same reason as `feed`.
+// The workspace path: a host's tabs, groups and splits on its daemon.
+// Native-only, for the same reason as `feed`.
 #[cfg(not(target_arch = "wasm32"))]
 mod mux;
 mod palette;
@@ -34,12 +35,14 @@ mod remote;
 // Replacing this process with a fresh build of itself on SIGUSR1.
 #[cfg(unix)]
 mod restart;
-// The weida client under the feed: the runtime, the trust, the first dial.
+// The weida client under the feed: the runtime, the trust, the first dial,
+// the routes to the hosts.
 #[cfg(not(target_arch = "wasm32"))]
 mod transport;
-// Runners by the names the CIs announce, and the resolver that dials them.
+// The terminals: kraxn sessions joined through the routes, and the views
+// that draw them. Native-only, for the same reason as `feed`.
 #[cfg(not(target_arch = "wasm32"))]
-mod directory;
+mod term;
 // The chrome's surface colours and style closures, ported from griasdi.
 mod style;
 mod workspace;
@@ -100,13 +103,15 @@ fn main() -> iced::Result {
         // Multisampling for meshes: the node header's symbols are paths, and
         // a diagonal stroke across a few pixels is jagged without it.
         .antialiasing(true)
-        .font(font::UI_BYTES)
-        .default_font(font::UI);
+        .font(fonts::UI_BYTES)
+        .default_font(fonts::UI);
     // The terminal's font is bundled, not looked up: a terminal grid needs
     // every glyph at one advance width, and whatever the host has installed
     // does not promise that. The wasm editor draws no terminal.
     #[cfg(not(target_arch = "wasm32"))]
-    let app = iced_terminal::font_bytes().fold(app, |app, bytes| app.font(bytes));
+    let app = fonts::TERMINAL_BYTES
+        .into_iter()
+        .fold(app, |app, bytes| app.font(bytes));
     #[cfg(not(target_arch = "wasm32"))]
     let app = app.style(|_, theme| iced::theme::Style {
         // Only the rounded chrome corners remain transparent. The workspace

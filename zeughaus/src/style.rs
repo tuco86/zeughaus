@@ -14,7 +14,7 @@ use zeughaus_theme::Theme;
 /// Bold chrome text: titles, counts, headings.
 pub const BOLD: Font = Font {
     weight: iced::font::Weight::Bold,
-    ..crate::font::UI
+    ..crate::fonts::UI
 };
 
 /// Surface colours derived from a theme.
@@ -134,30 +134,6 @@ pub fn row_entry_button(
         };
         button::Style {
             background: None,
-            text_color,
-            border: Border {
-                radius: 4.0.into(),
-                ..Border::default()
-            },
-            ..button::Style::default()
-        }
-    }
-}
-
-/// Action button inside a row drawn by [`row_highlight`]: its hover fill is
-/// one step stronger than the row's, so it stays visible on the highlighted
-/// row.
-pub fn row_action_button(t: &Tokens) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
-    let t = *t;
-    move |theme, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let text_color = match status {
-            button::Status::Disabled => t.muted_text,
-            _ if hovered => theme.base().palette().text,
-            _ => t.muted_text,
-        };
-        button::Style {
-            background: hovered.then_some(Background::Color(t.border)),
             text_color,
             border: Border {
                 radius: 4.0.into(),

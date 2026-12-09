@@ -1,15 +1,16 @@
 //! The terminal panes' catalog.
 //!
-//! What a theme hands a terminal is a *fallback* palette: the widget merges it
-//! with the child's own through [`zeughaus_mux::Palette::themed`], so every
-//! colour an `OSC 4`/`10`/`11` set stays what the child asked for and only the
-//! untouched slots become the theme's. The selection is the one colour no
-//! terminal protocol names, and it belongs to the client because the selection
-//! does.
+//! What a theme hands a terminal is a *fallback* palette: a program's own
+//! colours (`OSC 4`/`10`/`11`/`12`) stay what it asked for, and only the
+//! slots it left alone are the theme's. The same colours go to the session
+//! as the viewer's [`TerminalInfo`], which is what the recorder answers a
+//! program's colour queries with. The selection is the one colour no
+//! terminal protocol names, and it belongs to the viewer because the
+//! selection does.
 
 use iced::Color;
-use iced_terminal::{Catalog, Style, StyleFn};
-use zeughaus_mux::Palette;
+use iced_kraxn::{Catalog, Palette, Style, StyleFn};
+use kraxn::TerminalInfo;
 
 use crate::Theme;
 
@@ -18,11 +19,9 @@ impl Theme {
     pub fn terminal_palette(&self) -> Palette {
         let scheme = self.scheme();
         let mut ansi = [[0u8; 3]; 16];
-
         for (slot, color) in ansi.iter_mut().zip(scheme.ansi) {
             *slot = rgb(color);
         }
-
         Palette {
             ansi,
             foreground: rgb(scheme.foreground),
@@ -30,11 +29,27 @@ impl Theme {
             cursor: rgb(scheme.cursor),
         }
     }
+
+    /// What a session is told about a terminal of this theme whose cell is
+    /// `cell_width` x `cell_height` device pixels: the scheme's colours, and
+    /// the cell no smaller than the one pixel a session accepts.
+    pub fn terminal_info(&self, cell_width: u16, cell_height: u16) -> TerminalInfo {
+        let palette = self.terminal_palette();
+        // `TerminalInfo` grows fields in minor versions, so it is built from
+        // its default rather than spelled out.
+        let mut info = TerminalInfo::default();
+        info.cell_width = cell_width.max(1);
+        info.cell_height = cell_height.max(1);
+        info.foreground = palette.foreground;
+        info.background = palette.background;
+        info.cursor = palette.cursor;
+        info.palette = palette.ansi;
+        info
+    }
 }
 
 fn rgb(color: Color) -> [u8; 3] {
     let [red, green, blue, _alpha] = color.into_rgba8();
-
     [red, green, blue]
 }
 
@@ -43,7 +58,7 @@ impl Catalog for Theme {
 
     fn default<'a>() -> Self::Class<'a> {
         Box::new(|theme: &Self| Style {
-            palette: theme.terminal_palette(),
+            palette: Some(theme.terminal_palette()),
             selection: theme.scheme().selection,
         })
     }
@@ -58,7 +73,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_palette_is_the_scheme() {
+    fn the_palette_and_the_info_are_the_scheme() {
         let theme = &Theme::pack()[2];
         let palette = theme.terminal_palette();
 
@@ -72,5 +87,13 @@ mod tests {
         // not drift, or a themed terminal would not match the chrome around
         // it.
         assert_eq!(palette.background, [0x28, 0x2a, 0x36]);
+
+        // A session answers colour queries from the info, so it must say
+        // what the pane draws; a cell of zero pixels is one a session
+        // refuses.
+        let info = theme.terminal_info(0, 21);
+        assert_eq!(info.palette, palette.ansi);
+        assert_eq!(info.background, palette.background);
+        assert_eq!((info.cell_width, info.cell_height), (1, 21));
     }
 }

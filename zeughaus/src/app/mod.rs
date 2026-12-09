@@ -91,6 +91,8 @@ use runtime::PARTICLE_SPEED;
 use runtime::RuntimeView;
 #[cfg(not(target_arch = "wasm32"))]
 use terminal::MuxState;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use terminal::TermRef;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::feed;
@@ -255,16 +257,29 @@ pub struct App {
     // True while applying a remote change, so it does not echo back as an edit.
     #[cfg(not(target_arch = "wasm32"))]
     applying_remote: bool,
-    /// Where the runner list comes from: the local runner's endpoint file and
-    /// the remotes of `zeughaus.toml`. Polled on the sync clock.
+    /// Where the lists of hosts and CIs come from: `local.json` and
+    /// `zeughaus.toml`. Polled on the sync clock.
     #[cfg(not(target_arch = "wasm32"))]
-    runner_sources: crate::prefs::RunnerSources,
-    /// The runners to be connected to, as URLs that pin a peer.
+    source_files: crate::prefs::SourceFiles,
+    /// The routes to the hosts: this machine's daemon, the remotes, and the
+    /// hosts the CIs list. A change of the first two is a new one.
     #[cfg(not(target_arch = "wasm32"))]
-    runner_urls: Vec<String>,
+    routing: Arc<crate::transport::Routing>,
     /// The CI services to be connected to, as URLs that pin a peer.
     #[cfg(not(target_arch = "wasm32"))]
     ci_urls: Vec<String>,
+    /// The user this editor runs as: whom its link to this machine's host
+    /// reaches.
+    #[cfg(not(target_arch = "wasm32"))]
+    own_user: Option<String>,
+    /// The user each other host opens its workspace for this editor as, by
+    /// the host's fingerprint, once it said so.
+    #[cfg(not(target_arch = "wasm32"))]
+    host_users: BTreeMap<String, String>,
+    /// The questions for a host's user on their way, by fingerprint. Abort
+    /// on drop.
+    #[cfg(not(target_arch = "wasm32"))]
+    user_asks: BTreeMap<String, iced::task::Handle>,
     /// The number the next edit sent to a runner carries; a refusal names it.
     #[cfg(not(target_arch = "wasm32"))]
     next_edit_request: u64,
@@ -285,11 +300,15 @@ pub struct App {
     /// Settings edits the runner has not seen yet. See [`crate::pending`].
     #[cfg(not(target_arch = "wasm32"))]
     pending: crate::pending::PendingEdits,
-    /// Each connected runner's terminal multiplexer, while one is reachable.
-    /// A runner without one has an empty section and refuses every terminal
-    /// action.
+    /// Each host link's workspace attachment, while one is reachable. A host
+    /// without one has an empty section and refuses every structural
+    /// command.
     #[cfg(not(target_arch = "wasm32"))]
     mux: BTreeMap<RunnerKey, MuxState>,
+    /// The terminal views this window shows: the host terminals its panes
+    /// and the page show, and the CI transcripts its job tabs show.
+    #[cfg(not(target_arch = "wasm32"))]
+    terms: BTreeMap<TermRef, crate::term::LiveTerminal>,
     /// Each connected CI service as its section shows it, by the CI link's
     /// key (its fingerprint). Runner links have none.
     #[cfg(not(target_arch = "wasm32"))]
@@ -297,14 +316,13 @@ pub struct App {
     /// The CI page over the workspace.
     #[cfg(not(target_arch = "wasm32"))]
     page: ci::page::Page,
-    /// The runners the CIs announced last, as published to
-    /// [`crate::directory`].
+    /// The hosts the CIs listed last, as handed to the routes.
     #[cfg(not(target_arch = "wasm32"))]
-    directory: Vec<ci::DirectoryRunner>,
-    /// This machine's runner, by the fingerprint its endpoint file pins:
-    /// where a project's shell opens and whose tabs draw no host glyph.
+    directory: Vec<ci::DirectoryHost>,
+    /// This machine's host link: where a project's shell opens and whose
+    /// tabs draw no host glyph.
     #[cfg(not(target_arch = "wasm32"))]
-    local_runner: Option<RunnerKey>,
+    local_host: Option<RunnerKey>,
     /// The Projects section of the bar and the projects the Overview lists.
     #[cfg(not(target_arch = "wasm32"))]
     projects: projects::ProjectsUi,
@@ -375,11 +393,11 @@ impl App {
             c
         });
 
-        // The runners this window connects to. With none, this window edits
-        // a local scratch graph, which is gone when the window closes unless
-        // it is saved to a file.
+        // The hosts and CIs this window connects to. With no host, this
+        // window edits a local scratch graph, which is gone when the window
+        // closes unless it is saved to a file.
         #[cfg(not(target_arch = "wasm32"))]
-        let (runner_sources, sources) = crate::prefs::RunnerSources::load();
+        let (source_files, sources) = crate::prefs::SourceFiles::load();
 
         // The bundled pack first, then what the user dropped into the state
         // directory: a file theme that takes a pack name loses, so a bundled
@@ -465,11 +483,17 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             applying_remote: false,
             #[cfg(not(target_arch = "wasm32"))]
-            runner_sources,
+            source_files,
             #[cfg(not(target_arch = "wasm32"))]
-            runner_urls: sources.runners,
+            routing: crate::transport::Routing::new(sources.local, sources.remotes),
             #[cfg(not(target_arch = "wasm32"))]
             ci_urls: sources.ci,
+            #[cfg(not(target_arch = "wasm32"))]
+            own_user: crate::transport::own_user(),
+            #[cfg(not(target_arch = "wasm32"))]
+            host_users: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            user_asks: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             next_edit_request: 1,
             // Nothing is known about a runtime until a runner link reports:
@@ -478,9 +502,11 @@ impl App {
             setting_errors: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             pending: crate::pending::PendingEdits::new(),
-            // No mux until a runtime announces where it serves.
+            // No workspace until a host link is made.
             #[cfg(not(target_arch = "wasm32"))]
             mux: BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            terms: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             ci: BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -488,7 +514,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             directory: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            local_runner: sources.local.as_deref().and_then(runner_key_of),
+            local_host: None,
             #[cfg(not(target_arch = "wasm32"))]
             projects: projects::ProjectsUi::with_open(prefs.projects),
             #[cfg(not(target_arch = "wasm32"))]
@@ -512,7 +538,7 @@ impl App {
         // one opens on a canvas rather than on an empty tab bar. A restore
         // or a loaded file replaces it.
         #[cfg(not(target_arch = "wasm32"))]
-        let scratch = app.runner_urls.is_empty();
+        let scratch = app.routing.local().is_none() && app.routing.remotes().is_empty();
         #[cfg(target_arch = "wasm32")]
         let scratch = true;
         if scratch && let Some(graph) = app.create_graph("") {
@@ -580,12 +606,12 @@ impl App {
             .runtime
             .links
             .values()
-            .filter(|link| link.kind == runtime::LinkKind::Runner)
+            .filter(|link| link.kind() == runtime::LinkKind::Host)
             .count();
         let mut segments = vec![match links {
-            0 => "no runner".to_string(),
-            1 => "1 runner".to_string(),
-            n => format!("{n} runners"),
+            0 => "no host".to_string(),
+            1 => "1 host".to_string(),
+            n => format!("{n} hosts"),
         }];
         // Whether the graphs are the runners' current ones: a link that is
         // not attached leaves its graphs as they were last seen.
@@ -594,7 +620,7 @@ impl App {
                 .runtime
                 .links
                 .values()
-                .filter(|link| link.kind == runtime::LinkKind::Runner && link.graph_live)
+                .filter(|link| link.kind() == runtime::LinkKind::Host && link.graph_live)
                 .count();
             if attached != links {
                 segments.push(format!("graph: {attached} of {links} attached"));
@@ -608,7 +634,7 @@ impl App {
                 .runtime
                 .links
                 .values()
-                .filter(|link| link.kind == runtime::LinkKind::Runner && link.traffic_live)
+                .filter(|link| link.kind() == runtime::LinkKind::Host && link.traffic_live)
                 .count();
             if live == links {
                 segments.push("live".to_string());
@@ -624,8 +650,8 @@ impl App {
                 self.runtime.frames_received
             ));
         }
-        // Whether a shell is reachable, said in its own words: a terminal
-        // pane showing a last-known screen looks exactly like a live one.
+        // Whether a workspace is reachable, said in its own words: a tab
+        // showing a last-known layout looks exactly like a live one.
         if links > 0 {
             let attached = self
                 .mux
@@ -636,13 +662,13 @@ impl App {
                             .runtime
                             .links
                             .get(*key)
-                            .is_some_and(|link| link.kind == runtime::LinkKind::Runner)
+                            .is_some_and(|link| link.kind() == runtime::LinkKind::Host)
                 })
                 .count();
             if attached == links {
-                segments.push("terminals attached".to_string());
+                segments.push("workspaces attached".to_string());
             } else {
-                segments.push(format!("terminals: {attached} of {links} attached"));
+                segments.push(format!("workspaces: {attached} of {links} attached"));
             }
         }
         segments
@@ -721,26 +747,12 @@ impl App {
             .runtime
             .links
             .iter()
-            .filter(|(_, link)| link.kind == runtime::LinkKind::Runner)
+            .filter(|(_, link)| link.kind() == runtime::LinkKind::Host)
             .map(|(key, link)| palette::RunnerPalette {
                 key: key.clone(),
                 label: link.label.as_str(),
                 detached: self.workspace.detached(key),
                 reachable: true,
-                // A replay needs the runner's mux attached.
-                closed: if self.mux.get(key).is_some_and(|mux| mux.attached) {
-                    self.runtime
-                        .activity
-                        .get(key)
-                        .into_iter()
-                        .flatten()
-                        .filter(|e| e.state == zeughaus_link::ActivityState::Closed)
-                        .filter_map(|e| Some((e.label.as_str(), e.run?)))
-                        .take(palette::REOPEN_LISTED)
-                        .collect()
-                } else {
-                    Vec::new()
-                },
             })
             .collect();
         let pane_commands = self
@@ -1692,20 +1704,20 @@ impl App {
             Message::NodeTriggered { node_id } => {
                 // The press has to reach the one process that executes this
                 // node's graph, which is never this one. Pushed straight to
-                // that runner, so it works from any window, local or remote.
+                // that host, so it works from any window, local or remote.
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let Some(endpoint) = self
+                    let Some(route) = self
                         .link_of(NodeId(node_id))
-                        .map(|(_, link)| link.endpoint.clone())
+                        .and_then(|(_, link)| link.route().cloned())
                     else {
                         self.hint = Some((
-                            "no runner executes this graph".to_owned(),
+                            "no host executes this graph".to_owned(),
                             iced::time::Instant::now(),
                         ));
                         return Task::none();
                     };
-                    return Task::perform(feed::trigger(endpoint, node_id), |result| {
+                    return Task::perform(feed::trigger(route, node_id), |result| {
                         if let Err(e) = result {
                             eprintln!("[trigger] {e}");
                         }
@@ -1750,17 +1762,27 @@ impl App {
             Message::SyncPoll => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    // The editor's only clock while it is idle: it notices a
-                    // changed runner list, and a run of settings edits that
-                    // has gone quiet reaches its runner here.
-                    if let Some(urls) = self.runner_sources.poll() {
-                        self.runner_urls = urls.runners;
-                        self.ci_urls = urls.ci;
-                        self.local_runner = urls.local.as_deref().and_then(runner_key_of);
+                    // The editor's only clock while it is idle: it notices
+                    // changed lists of hosts and CIs, and a run of settings
+                    // edits that has gone quiet reaches its host here.
+                    let mut directory = Task::none();
+                    if let Some(sources) = self.source_files.poll() {
+                        self.ci_urls = sources.ci;
+                        if !self
+                            .routing
+                            .made_from(sources.local.as_ref(), &sources.remotes)
+                        {
+                            // Every host link moves to the new routes, which
+                            // are told what the CIs said of the hosts again.
+                            self.routing =
+                                crate::transport::Routing::new(sources.local, sources.remotes);
+                            self.directory.clear();
+                            directory = self.refresh_directory();
+                        }
                     }
                     self.commit_settled();
                     self.expire_hint();
-                    return self.reconcile_runtime();
+                    return Task::batch([directory, self.reconcile_runtime()]);
                 }
             }
             Message::CloseRequested => {
@@ -1901,12 +1923,16 @@ impl App {
             Message::HoldRunner(key, held) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let Some(endpoint) = self.runtime.links.get(&key).map(|l| l.endpoint.clone())
+                    let Some(route) = self
+                        .runtime
+                        .links
+                        .get(&key)
+                        .and_then(|l| l.route().cloned())
                     else {
-                        self.last_error = "no such runner to hold".to_string();
+                        self.last_error = "no such host to hold".to_string();
                         return Task::none();
                     };
-                    return Task::perform(feed::hold(endpoint, held), Message::HoldReplied);
+                    return Task::perform(feed::hold(route, held), Message::HoldReplied);
                 }
                 #[cfg(target_arch = "wasm32")]
                 let _ = (key, held);
@@ -1924,40 +1950,11 @@ impl App {
                 };
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Message::ReplayRun(key, run) => {
-                self.workspace.expect_new_tab(&key);
-                self.send_topology(&key, zeughaus_mux::TopologyCommand::ReplayRun { run });
-            }
+            Message::Activity(epoch, update) => self.apply_activity(epoch, update),
             #[cfg(not(target_arch = "wasm32"))]
-            Message::Activity(key, result) => match result {
-                Ok(entries) => {
-                    let old = self
-                        .runtime
-                        .activity
-                        .insert(key.clone(), entries.clone())
-                        .unwrap_or_default();
-                    for entry in &entries {
-                        let held = old
-                            .iter()
-                            .find(|e| e.terminal == entry.terminal)
-                            .and_then(|e| e.agent.as_ref().map(|a| a.state));
-                        self.agent_notice(&key, held, entry);
-                    }
-                    // A terminal the answer no longer lists is gone.
-                    for gone in old
-                        .into_iter()
-                        .filter(|o| !entries.iter().any(|e| e.terminal == o.terminal))
-                    {
-                        let closed = zeughaus_link::ActivityEntry {
-                            state: zeughaus_link::ActivityState::Closed,
-                            ..gone
-                        };
-                        self.agent_notice(&key, None, &closed);
-                    }
-                    self.rebuild_palette();
-                }
-                Err(e) => eprintln!("[activity] {e}"),
-            },
+            Message::HostUser(fingerprint, user) => {
+                return self.host_user_learned(fingerprint, user);
+            }
             // File dialogs are native-only (rfd). On wasm these are no-ops;
             // the runners hold the graphs instead.
             Message::SaveGraph => {
@@ -2068,16 +2065,8 @@ impl App {
                 return self.apply_mux(epoch, event);
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Message::Terminal(epoch, terminal, event) => {
-                return self.apply_terminal(epoch, terminal, event);
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::RowPage(epoch, terminal, page) => {
-                return self.apply_row_page(epoch, terminal, page);
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            Message::Resource(epoch, terminal, image, resource) => {
-                self.apply_resource(epoch, terminal, image, resource);
+            Message::TermView(term, epoch, event) => {
+                return self.apply_term_view(term, epoch, event);
             }
             #[cfg(not(target_arch = "wasm32"))]
             Message::TerminalAction(pane, action) => {
@@ -2236,13 +2225,8 @@ impl App {
             Surface::Empty | Surface::Ci(_) => "Empty".to_owned(),
             Surface::Terminal(terminal) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some((view, _)) = self.terminal_view(key, terminal) {
-                    let guard = view.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(title) = guard.as_ref().map(|v| v.title.clone())
-                        && !title.is_empty()
-                    {
-                        return title;
-                    }
+                if let Some(label) = self.terminal_label(key, terminal) {
+                    return label;
                 }
                 let _ = key;
                 format!("terminal {}", terminal.0)
@@ -2485,9 +2469,9 @@ impl App {
                     }
                 })
                 .collect();
-            choices.sort_by_key(|choice| Some(&choice.key) != self.local_runner.as_ref());
+            choices.sort_by_key(|choice| Some(&choice.key) != self.local_host.as_ref());
             let local = self
-                .local_runner
+                .local_host
                 .clone()
                 .filter(|key| self.workspace.attached(key))
                 .or_else(|| choices.first().map(|choice| choice.key.clone()));
@@ -2502,7 +2486,7 @@ impl App {
                      pick: fn(RunnerKey) -> Message|
          -> Element<'_, Message, Theme> {
             let label = text(glyph.to_string())
-                .font(crate::font::UI)
+                .font(crate::fonts::UI)
                 .size(HEADER_GLYPH_SIZE)
                 .line_height(1.0);
             let mut press = button(label)
@@ -2544,12 +2528,12 @@ impl App {
                     iced::widget::pick_list(choices.clone(), default, move |choice| {
                         pick(choice.key)
                     })
-                    .font(crate::font::UI)
+                    .font(crate::fonts::UI)
                     .text_size(12)
                     .padding([2, 4])
                     .handle(iced::widget::pick_list::Handle::Static(
                         iced::widget::pick_list::Icon {
-                            font: crate::font::UI,
+                            font: crate::fonts::UI,
                             code_point: '\u{eab4}',
                             size: Some(10.0.into()),
                             line_height: iced::widget::text::LineHeight::default(),
@@ -3402,13 +3386,6 @@ pub(crate) fn is_palette_shortcut(key: &keyboard::Key, modifiers: keyboard::Modi
             && matches!(key, keyboard::Key::Character(c) if c.eq_ignore_ascii_case("p")))
 }
 
-/// The section key of the runner a URL pins: its fingerprint.
-#[cfg(not(target_arch = "wasm32"))]
-fn runner_key_of(url: &str) -> Option<RunnerKey> {
-    let peer = weida::EndpointAddr::parse(url).ok()?.peer?;
-    Some(RunnerKey::new(&peer.to_string()))
-}
-
 /// Ctrl+PageDown and Ctrl+PageUp: the next and the previous tab, as in a
 /// browser.
 fn tab_step(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<isize> {
@@ -3454,7 +3431,7 @@ const HEADER_GLYPH_SIZE: f32 = 16.0;
 /// close button to begin with.
 fn tab_glyphs() -> iced_tabs::Glyphs {
     iced_tabs::Glyphs {
-        font: Some(crate::font::UI),
+        font: Some(crate::fonts::UI),
         expanded: '\u{eab4}',
         collapsed: '\u{eab6}',
         close: '\u{ea76}',

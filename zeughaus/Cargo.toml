@@ -32,9 +32,9 @@ zeughaus-graph.workspace = true
 # edited here and executed by a runner. Pure settings and pins, so the wasm
 # editor registers the same detached plugin the native one does.
 zeughaus-job.workspace = true
-# The terminal mux's wire model: the workspace topology the editor rebuilds
-# its pane grid from, and the terminal cache it draws. Pure types, so the
-# wasm editor deserializes the same topology as the native one.
+# The workspace's wire model: the topology the editor rebuilds its pane grid
+# from and the control codec it is attached with. Pure types, so the wasm
+# editor deserializes the same topology as the native one.
 zeughaus-mux.workspace = true
 iced_nodegraph.workspace = true
 iced_palette.workspace = true
@@ -56,17 +56,22 @@ rfd = "0.17"
 # `canvas` draws the node header's button symbols as paths. `markdown`
 # renders the plans and proposals of the CI's Plans tab.
 iced = { version = "0.14", features = ["advanced", "wgpu", "tokio", "image", "canvas", "markdown"] }
-# The link to the runners: `zeughaus-link` is the protocol (the graph
-# document, frames, events), `weida` the transport, and `tokio::io` reads a
-# frame off the stream. The QUIC runtime itself is iced's tokio executor,
-# which every feed task already runs on.
-zeughaus-link.workspace = true
+# The link to the hosts and CIs: `zeughaus-link` is the protocol (the graph
+# document, frames, events; `tokio` for the frames of routed exchanges),
+# `weida` the transport, `zeughaus-route` the route to a host's daemon, and
+# `tokio::io` reads a frame off a stream. The QUIC runtime itself is iced's
+# tokio executor, which every feed task already runs on.
+zeughaus-link = { workspace = true, features = ["tokio"] }
 weida.workspace = true
-# The `Exec` the editor's `weida::Resolver` (runner names) is handed.
-weida-runtime.workspace = true
-# The terminal surface: draws a `TerminalView` with one wgpu primitive per
-# pane and bundles the font the grid is measured from.
-iced_terminal.workspace = true
+zeughaus-route.workspace = true
+# Terminals are kraxn sessions: `kraxn-weida` joins them, `iced_kraxn` draws
+# them with one wgpu primitive per pane, `kraxn` is what both speak.
+kraxn.workspace = true
+kraxn-weida.workspace = true
+iced_kraxn.workspace = true
+# The value of a terminal user variable (`zeughaus_show`). Already in the
+# tree under weida.
+base64 = "0.22"
 # A CI pipeline's cables: the node graph's SDF renderer as one primitive,
 # submitted through `iced_wgpu`'s primitive renderer (iced keeps it private).
 iced_nodegraph_sdf.workspace = true
@@ -74,13 +79,14 @@ iced_wgpu = "0.14"
 # The local date and time in a CI pipeline's tooltip. Native only: the CI views
 # are not built for the browser. Already in the tree under the runner.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-# `io-util` reads a frame off the QUIC stream, `time` paces the first dial of a
-# runtime, `macros` is `select!` between a subscription and its peer events,
-# `signal` is the SIGUSR1 that restarts the editor.
-tokio = { version = "1", features = ["io-util", "time", "macros", "signal"] }
-# Sixteen random bytes, once per process, for the `ClientInstanceId` a control
-# lease is bound to. Already in the tree under weida; a full `rand` would be a
-# generator this process has no other use for.
+# `io-util` reads a frame off a stream, `time` paces the reconnects,
+# `macros` is `select!` between a stream and what to send on it, `sync` the
+# channel a terminal view's frames go up, `signal` is the SIGUSR1 that
+# restarts the editor.
+tokio = { version = "1", features = ["io-util", "time", "macros", "sync", "signal"] }
+# Sixteen random bytes, once per process, for the `ClientInstanceId` a
+# workspace attach names this editor by. Already in the tree under weida; a
+# full `rand` would be a generator this process has no other use for.
 getrandom = "0.4"
 # What the editor looks like: one theme type behind every widget, the node
 # graph, the tab bar and the terminals. The `terminal` feature is what turns a
