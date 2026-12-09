@@ -1,9 +1,9 @@
 //! A user's workspace: its structure and rules ([`structure`]), the file a
 //! restarted daemon reads it back from ([`persist`]), and the control
-//! exchange editors edit it through ([`control`]), in `zeughaus-mux` frames.
+//! exchange editors edit it through ([`control`]), in `zeughaus-workspace`
+//! frames.
 
 pub mod control;
-mod frames;
 pub mod persist;
 pub mod structure;
 

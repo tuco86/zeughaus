@@ -1,55 +1,32 @@
 //! The daemon's workspace control exchange (`/workspace` of
-//! `Service::Daemon`) as far as `term spawn` speaks it: frames of the mux
-//! control codec (`FrameHeader` and `Message` of `zeughaus-mux`), an attach,
-//! one command, its reply and the snapshot that shows what it did.
+//! `Service::Daemon`) as far as `term spawn` speaks it: frames of the
+//! workspace control codec (`zeughaus-workspace`), an attach, one command,
+//! its reply and the snapshot that shows what it did.
 
 use std::collections::BTreeSet;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use zeughaus_mux::workspace::ProfileId;
-use zeughaus_mux::{
-    ClientHello, ClientInstanceId, Command, CommandOutcome, ControlAttach, ControlAttached,
-    FrameHeader, MAJOR, MINOR, Message, RequestId, TerminalId, TopologyCommand, WorkspaceSnapshot,
+use tokio::io::{AsyncRead, AsyncWrite};
+use zeughaus_workspace::stream::{ReadError, read_frame, write_frame};
+use zeughaus_workspace::{
+    ClientHello, ClientInstanceId, Command, CommandOutcome, ControlAttach, ControlAttached, MAJOR,
+    MINOR, Message, ProfileId, RequestId, TerminalId, TopologyCommand, WorkspaceSnapshot,
 };
 
-/// The daemon's service of a user's workspace.
-pub const WORKSPACE_PATH: &str = "/workspace";
-
 /// Reads one frame; `Ok(None)` when the stream finished between frames.
-///
-/// The header is decoded, and its length bounded by the kind, before a body
-/// byte is read, so the peer cannot make this process allocate more than the
-/// kind allows.
-pub async fn read_frame(from: &mut (impl AsyncRead + Unpin)) -> Result<Option<Message>, String> {
-    let mut header = [0u8; FrameHeader::LEN];
-    match from.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+async fn read(from: &mut (impl AsyncRead + Unpin)) -> Result<Option<Message>, String> {
+    match read_frame(from).await {
+        Ok((_, message)) => Ok(Some(message)),
+        Err(ReadError::Ended) => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
-    let header = FrameHeader::decode(&header).map_err(|e| e.to_string())?;
-    let mut body = vec![0u8; header.length as usize];
-    from.read_exact(&mut body)
-        .await
-        .map_err(|e| e.to_string())?;
-    Message::decode(header.kind, &body)
-        .map(Some)
-        .map_err(|e| e.to_string())
 }
 
-/// Writes one frame, encoded whole first so it is written completely or not
-/// at all.
-pub async fn write_frame(
-    to: &mut (impl AsyncWrite + Unpin),
-    message: &Message,
-    request_id: u64,
-) -> Result<(), String> {
-    let bytes = message
-        .encode(request_id)
-        .map_err(|e| format!("encode {:?}: {e}", message.kind()))?;
-    to.write_all(&bytes)
+/// Sends `command` with its request id.
+pub async fn send(to: &mut (impl AsyncWrite + Unpin), command: Command) -> Result<(), String> {
+    let request = command.request.0;
+    write_frame(to, &Message::Command(command), request)
         .await
-        .map_err(|e| format!("write {:?}: {e}", message.kind()))
+        .map_err(|e| e.to_string())
 }
 
 /// The id this process attaches with: it names one client to the daemon,
@@ -80,8 +57,10 @@ pub async fn attach(
         known_incarnation: None,
         known_revision: None,
     };
-    write_frame(to, &Message::ControlAttach(ControlAttach { hello }), 0).await?;
-    match read_frame(from).await? {
+    write_frame(to, &Message::ControlAttach(ControlAttach { hello }), 0)
+        .await
+        .map_err(|e| e.to_string())?;
+    match read(from).await? {
         Some(Message::ControlAttached(attached)) => Ok(attached),
         Some(Message::Error(error)) => Err(format!("attach refused: {}", error.message)),
         Some(other) => Err(format!("attach answered with {:?}", other.kind())),
@@ -114,7 +93,7 @@ pub async fn applied(
         {
             return Ok(latest.take().expect("checked"));
         }
-        match read_frame(from).await? {
+        match read(from).await? {
             Some(Message::WorkspaceSnapshot(snapshot)) => latest = Some(snapshot),
             Some(Message::CommandReply(reply)) if reply.request == request => match reply.outcome {
                 CommandOutcome::Applied { revision: r } => revision = Some(r),
@@ -149,7 +128,7 @@ pub fn new_terminal(before: &WorkspaceSnapshot, after: &WorkspaceSnapshot) -> Op
 
 #[cfg(test)]
 mod tests {
-    use zeughaus_mux::{
+    use zeughaus_workspace::{
         DetachedTerminal, PaneId, PaneNode, RunnerIncarnation, SurfaceRef, TabId, TabSnapshot,
         WorkspaceItem,
     };

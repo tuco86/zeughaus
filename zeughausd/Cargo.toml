@@ -36,7 +36,7 @@ weida.workspace = true
 weida-openbao.workspace = true
 # The workspace's wire model every editor shares: tabs, groups, splits and
 # the control exchange the daemon serves.
-zeughaus-mux.workspace = true
+zeughaus-workspace = { workspace = true, features = ["tokio"] }
 # A terminal's shim records its PTY with kraxn, in memory, and serves the
 # recording through exchanges it parks at the daemon.
 kraxn.workspace = true

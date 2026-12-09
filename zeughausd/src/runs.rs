@@ -158,8 +158,7 @@ async fn chunk(state_dir: &Path, asked: &[u8]) -> RunFileReply {
     let Some(request) = RunFileRequest::decode(asked) else {
         return empty(0);
     };
-    // A terminal's log is the CI's to keep, not a file of the run.
-    if request.validate().is_err() || request.name == "wal" {
+    if request.validate().is_err() {
         return empty(request.offset);
     }
     let path = state_dir

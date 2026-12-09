@@ -87,7 +87,7 @@ impl App {
             .filter(|_| entry.state != ActivityState::Closed);
         match agent {
             Some(agent) if agent.needs_attention() => {
-                let terminal = zeughaus_mux::TerminalId(entry.terminal);
+                let terminal = zeughaus_workspace::TerminalId(entry.terminal);
                 if held != Some(agent.state) && !self.watched(key, terminal) {
                     let severity = if agent.state == AgentState::Failed {
                         Severity::Error
@@ -114,7 +114,7 @@ impl App {
         let watched: Vec<String> = self
             .runtime
             .agents()
-            .filter(|(key, e)| self.watched(key, zeughaus_mux::TerminalId(e.terminal)))
+            .filter(|(key, e)| self.watched(key, zeughaus_workspace::TerminalId(e.terminal)))
             .map(|(key, e)| notice_key(key, e.terminal))
             .collect();
         for key in watched {

@@ -279,12 +279,12 @@ pub enum Message {
     // runner's last workspace snapshot; the runner answers with the next
     // snapshot. The browser editor never has a runner, so nothing emits
     // these there.
-    AttachTerminal(crate::workspace::RunnerKey, zeughaus_mux::TerminalId),
-    CloseTerminal(crate::workspace::RunnerKey, zeughaus_mux::TerminalId),
+    AttachTerminal(crate::workspace::RunnerKey, zeughaus_workspace::TerminalId),
+    CloseTerminal(crate::workspace::RunnerKey, zeughaus_workspace::TerminalId),
     // Bring the tab that shows one of a runner's terminals to the front, or
     // attach it in a new tab when no tab shows it.
     #[cfg(not(target_arch = "wasm32"))]
-    RevealTerminal(crate::workspace::RunnerKey, zeughaus_mux::TerminalId),
+    RevealTerminal(crate::workspace::RunnerKey, zeughaus_workspace::TerminalId),
     // Hold a runner, which starts no new run and lets the live ones finish,
     // or release it again.
     HoldRunner(crate::workspace::RunnerKey, bool),
@@ -367,7 +367,7 @@ pub enum Message {
     // its header's shell glyph while it has none) or only its Board, closing
     // a project's group, a channel badge of its header.
     #[cfg(not(target_arch = "wasm32"))]
-    ProjectTab(zeughaus_mux::TabId),
+    ProjectTab(zeughaus_workspace::TabId),
     #[cfg(not(target_arch = "wasm32"))]
     OpenProject(String),
     #[cfg(not(target_arch = "wasm32"))]
@@ -470,7 +470,7 @@ pub enum NavMsg {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub enum NoticeTarget {
     /// The tab that shows a runner's terminal, attached when none does.
-    Terminal(crate::workspace::RunnerKey, zeughaus_mux::TerminalId),
+    Terminal(crate::workspace::RunnerKey, zeughaus_workspace::TerminalId),
     /// A view of the CI page.
     #[cfg(not(target_arch = "wasm32"))]
     CiPage(crate::app::PageView),

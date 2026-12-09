@@ -46,11 +46,11 @@ use zeughaus_link::route::{Access, Address, Caller, Forward, Refusal, Service};
 use zeughaus_link::{
     ACTIVITY_PATH, AGENT_VAR, ActivityEntry, ActivityKind, ActivityState, AgentStatus,
 };
-use zeughaus_mux::workspace::ProfileId;
-use zeughaus_mux::{
+use zeughaus_route::{Duplex, PARK_WAIT};
+use zeughaus_workspace::workspace::ProfileId;
+use zeughaus_workspace::{
     CommandOutcome, RunnerIncarnation, TerminalId, TopologyCommand, WorkspaceSnapshot,
 };
-use zeughaus_route::{Duplex, PARK_WAIT};
 
 use super::close;
 use super::spawn;
@@ -466,12 +466,6 @@ impl UserHost {
     async fn topology(self: &Arc<Self>, command: TopologyCommand) -> CommandOutcome {
         let refused = |reason: String| CommandOutcome::Refused { reason };
         match command {
-            TopologyCommand::TakeControl { .. } | TopologyCommand::ReleaseControl { .. } => {
-                refused("control of a terminal is taken in its view".to_owned())
-            }
-            TopologyCommand::ReplayRun { .. } => {
-                refused("the host keeps no closed terminal to open again".to_owned())
-            }
             TopologyCommand::OpenProject { origin, branch } => {
                 match self.open_project(&origin, &branch).await {
                     Ok(revision) => CommandOutcome::Applied { revision },

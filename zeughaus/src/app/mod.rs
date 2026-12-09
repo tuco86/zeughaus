@@ -329,7 +329,7 @@ pub struct App {
     /// A terminal a runner just opened for this editor (an agent session),
     /// whose tab comes to the front once that runner's workspace shows it.
     #[cfg(not(target_arch = "wasm32"))]
-    reveal: Option<(RunnerKey, zeughaus_mux::TerminalId)>,
+    reveal: Option<(RunnerKey, zeughaus_workspace::TerminalId)>,
     /// A session a CI opened for this editor (the CI's key, the session's
     /// id), whose terminal becomes [`App::reveal`] once its runner runs it.
     #[cfg(not(target_arch = "wasm32"))]
@@ -584,7 +584,7 @@ impl App {
     /// change has nowhere to go. Unreachable while the chrome disables the
     /// buttons, and the honest answer if it ever is reached.
     #[cfg(target_arch = "wasm32")]
-    fn send_topology(&mut self, _key: &RunnerKey, _command: zeughaus_mux::TopologyCommand) {
+    fn send_topology(&mut self, _key: &RunnerKey, _command: zeughaus_workspace::TopologyCommand) {
         self.hint = Some((
             "the browser editor cannot change the shared workspace".to_owned(),
             iced::time::Instant::now(),
@@ -947,7 +947,7 @@ impl App {
             let in_front = self.workspace.active_tab()
                 == Some(&TabRef {
                     runner: offline.clone(),
-                    tab: zeughaus_mux::TabId(view.0),
+                    tab: zeughaus_workspace::TabId(view.0),
                 });
             if in_front {
                 self.pending_graph_focus = Some(view);
@@ -955,7 +955,7 @@ impl App {
             if !self.workspace.runner_shows(view) {
                 self.send_topology(
                     &key,
-                    zeughaus_mux::TopologyCommand::OpenGraph { graph: view.0 },
+                    zeughaus_workspace::TopologyCommand::OpenGraph { graph: view.0 },
                 );
             }
         }
@@ -1273,7 +1273,7 @@ impl App {
                 {
                     self.send_topology(
                         &key,
-                        zeughaus_mux::TopologyCommand::OpenGraph { graph: raw_id },
+                        zeughaus_workspace::TopologyCommand::OpenGraph { graph: raw_id },
                     );
                     return Task::none();
                 }
@@ -1886,9 +1886,9 @@ impl App {
                     self.workspace.expect_new_tab(&key);
                     self.send_topology(
                         &key,
-                        zeughaus_mux::TopologyCommand::AttachTerminal {
+                        zeughaus_workspace::TopologyCommand::AttachTerminal {
                             terminal,
-                            target: zeughaus_mux::AttachTarget::NewTab,
+                            target: zeughaus_workspace::AttachTarget::NewTab,
                         },
                     );
                 }
@@ -1915,7 +1915,7 @@ impl App {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.send_topology(
                     &key,
-                    zeughaus_mux::TopologyCommand::CloseTerminal { terminal },
+                    zeughaus_workspace::TopologyCommand::CloseTerminal { terminal },
                 );
                 #[cfg(target_arch = "wasm32")]
                 let _ = (key, terminal);
@@ -2242,7 +2242,7 @@ impl App {
     fn tab_strip(&self) -> Element<'_, Message, Theme> {
         use std::borrow::Cow;
         use workspace::{CollapseKey, Message as W};
-        use zeughaus_mux::WorkspaceItem;
+        use zeughaus_workspace::WorkspaceItem;
 
         let placement = self.workspace.placement;
         let left = placement == iced_tabs::Placement::Left;
@@ -2874,7 +2874,7 @@ impl App {
         &self,
         _pane: Option<PaneRef>,
         _key: &RunnerKey,
-        _terminal: zeughaus_mux::TerminalId,
+        _terminal: zeughaus_workspace::TerminalId,
         _read_only: bool,
     ) -> Element<'_, Message, Theme> {
         unavailable(
@@ -3459,7 +3459,7 @@ impl App {
     fn tab_entry<'a>(
         &'a self,
         key: &RunnerKey,
-        tab: &'a zeughaus_mux::TabSnapshot,
+        tab: &'a zeughaus_workspace::TabSnapshot,
     ) -> iced_tabs::Tab<'a, TabRef> {
         let mut entry = iced_tabs::Tab::new(
             TabRef {
@@ -3528,9 +3528,9 @@ fn status_error(error: &str, color: iced::Color) -> Element<'static, Message, Th
 /// the pane the pointer is near, and lights that half up.
 fn drop_overlay<'a>(
     pane: PaneRef,
-    side: Option<zeughaus_mux::Side>,
+    side: Option<zeughaus_workspace::Side>,
 ) -> Element<'a, Message, Theme> {
-    use zeughaus_mux::Side;
+    use zeughaus_workspace::Side;
     iced::widget::responsive(move |size| {
         let lit: Element<'a, Message, Theme> = match side {
             None => space().into(),

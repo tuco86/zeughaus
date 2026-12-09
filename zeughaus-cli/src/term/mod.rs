@@ -32,8 +32,8 @@ use kraxn::{Input, Key, KeyEvent, Modifiers, Target};
 use kraxn_weida::{Access, Down, Up, VIEW_PATH, View};
 use zeughaus_link::ACTIVITY_PATH;
 use zeughaus_link::activity::{ActivityEntry, ActivityKind, ActivityState, ActivityUpdate};
+use zeughaus_link::daemon::WORKSPACE_PATH;
 use zeughaus_link::route::Service;
-use zeughaus_mux::Message;
 use zeughaus_route::Duplex;
 
 use crate::hosts::{Args, Hosts, Reached, Selector, run};
@@ -307,14 +307,12 @@ async fn send(
 }
 
 async fn spawn(hosts: &Hosts, reached: &Reached) -> Result<String, String> {
-    let Duplex { mut to, mut from } = hosts
-        .open(reached, Service::Daemon, control::WORKSPACE_PATH)
-        .await?;
+    let Duplex { mut to, mut from } = hosts.open(reached, Service::Daemon, WORKSPACE_PATH).await?;
     let made = async {
         let attached = control::attach(&mut to, &mut from).await?;
         let command = control::new_tab();
         let request = command.request;
-        control::write_frame(&mut to, &Message::Command(command), request.0).await?;
+        control::send(&mut to, command).await?;
         let after = control::applied(&mut from, request).await?;
         control::new_terminal(&attached.workspace, &after)
             .ok_or_else(|| "the workspace shows no new terminal".to_owned())

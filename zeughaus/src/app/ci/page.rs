@@ -27,8 +27,8 @@ use zeughaus_link::{
     ActivityKind, ActivityState, AgentRole, AgentState, AskView, ClaimSubject, ClaimView, DocGroup,
     DocKind, DocState, DocView, RepoDocsView, SessionKind, SessionState, SessionView, doc_groups,
 };
-use zeughaus_mux::TerminalId;
 use zeughaus_theme::Theme;
+use zeughaus_workspace::TerminalId;
 
 use super::{CiClient, JobRef, Tone, glyph, now, unavailable};
 use crate::app::App;

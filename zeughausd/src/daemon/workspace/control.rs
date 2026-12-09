@@ -2,8 +2,8 @@
 //! on [`WORKSPACE_PATH`](super::WORKSPACE_PATH).
 //!
 //! It opens with `ControlAttach`, answered with `ControlAttached`: the
-//! hello, the whole topology and no terminal heads (a terminal is a kraxn
-//! session its viewers join on their own). Then `Command`s go up, and
+//! hello and the whole topology (a terminal is a kraxn session its viewers
+//! join on their own). Then `Command`s go up, and
 //! `CommandReply`s and a fresh `WorkspaceSnapshot` per new revision come
 //! down. A command resent after a redial is answered from the replies
 //! remembered for its client, not applied twice. A client with view access
@@ -15,14 +15,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use zeughaus_link::route::Access;
-use zeughaus_mux::{
+use zeughaus_route::Duplex;
+use zeughaus_workspace::stream::{ReadError, read_frame, write_frame};
+use zeughaus_workspace::{
     ClientHello, ClientInstanceId, CommandOutcome, CommandReply, ControlAttach, ControlAttached,
     ErrorCode, MAJOR, MINOR, Message, RequestId, RunnerIncarnation, ServerHello, TopologyCommand,
     WireError, WorkspaceSnapshot,
 };
-use zeughaus_route::Duplex;
-
-use super::frames::{ReadError, read_frame, write_frame};
 
 /// Replies remembered per client, for a command resent after a redial.
 const REMEMBERED_REPLIES: usize = 64;
@@ -235,11 +234,10 @@ async fn exchange<C: Control>(
             profiles: control.profiles(),
         },
         workspace,
-        heads: Vec::new(),
     };
     write_frame(to, &Message::ControlAttached(attached), 0)
         .await
-        .map_err(protocol)?;
+        .map_err(|e| protocol(e.to_string()))?;
 
     // Frames are read apart from the loop that answers them: a read cut
     // short by a new revision would lose the part of a frame it had read.
@@ -267,7 +265,7 @@ async fn exchange<C: Control>(
                         sent = snapshot.revision;
                         write_frame(to, &Message::WorkspaceSnapshot(snapshot), 0)
                             .await
-                            .map_err(protocol)?;
+                            .map_err(|e| protocol(e.to_string()))?;
                     }
                 }
                 frame = frames.recv() => {
@@ -301,7 +299,7 @@ async fn exchange<C: Control>(
                     });
                     write_frame(to, &reply, command.request.0)
                         .await
-                        .map_err(protocol)?;
+                        .map_err(|e| protocol(e.to_string()))?;
                 }
             }
         }
@@ -324,7 +322,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf};
-    use zeughaus_mux::Command;
+    use zeughaus_workspace::Command;
 
     use super::super::Workspace;
     use super::*;
@@ -416,13 +414,7 @@ mod tests {
             }))
             .await;
             match self.next().await {
-                Message::ControlAttached(attached) => {
-                    assert!(
-                        attached.heads.is_empty(),
-                        "terminals are viewed on their own"
-                    );
-                    attached.hello
-                }
+                Message::ControlAttached(attached) => attached.hello,
                 other => panic!("not attached: {other:?}"),
             }
         }

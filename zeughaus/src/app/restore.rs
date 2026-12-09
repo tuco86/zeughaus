@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use iced::{Point, Task};
 use serde::{Deserialize, Serialize};
 use zeughaus_core::{GraphDocument, NodeId};
-use zeughaus_mux::{GroupId, PaneId, TabId, TerminalId};
+use zeughaus_workspace::{GroupId, PaneId, TabId, TerminalId};
 
 use super::{App, RENAME_INPUT, Rename};
 use crate::message::Message;

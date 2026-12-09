@@ -1,8 +1,8 @@
 use iced::Element;
 use iced_palette::{Command, command, filter_commands, fuzzy_match};
 use zeughaus_core::NodeDefinition;
-use zeughaus_mux::{Axis, DetachedTerminal};
 use zeughaus_theme::Theme;
+use zeughaus_workspace::{Axis, DetachedTerminal};
 
 use crate::message::Message;
 use crate::workspace::{self, RunnerKey};

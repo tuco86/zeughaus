@@ -20,7 +20,7 @@ weida.workspace = true
 # The route to a host's daemon: its local socket, a direct dial or a CI.
 zeughaus-route.workspace = true
 # `term spawn` speaks the daemon's workspace control codec.
-zeughaus-mux.workspace = true
+zeughaus-workspace = { workspace = true, features = ["tokio"] }
 # `term dump` and `term send` join a terminal's kraxn session as a viewer.
 kraxn.workspace = true
 kraxn-weida.workspace = true

@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use zeughaus_link::ActivityKind;
-use zeughaus_mux::{GroupId, PaneNode, TabId, TerminalId};
+use zeughaus_workspace::{GroupId, PaneNode, TabId, TerminalId};
 
 /// Bumped when a field changes meaning. A file of another version is not
 /// read: the user starts with a fresh workspace, and the shims of the
@@ -121,7 +121,7 @@ fn parse(bytes: &[u8]) -> Result<SavedWorkspace, String> {
 
 #[cfg(test)]
 mod tests {
-    use zeughaus_mux::{PaneId, SurfaceRef};
+    use zeughaus_workspace::{PaneId, SurfaceRef};
 
     use super::*;
 

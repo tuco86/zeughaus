@@ -14,9 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zeughaus_link::daemon::{GraphSync, Placement};
-use zeughaus_mux::codec::{MAX_GROUPS, MAX_LEAVES, MAX_TABS};
-use zeughaus_mux::workspace::{MAX_TITLE_BYTES, MAX_TREE_DEPTH, MIN_RATIO, ProfileId};
-use zeughaus_mux::{
+use zeughaus_workspace::codec::{MAX_GROUPS, MAX_LEAVES, MAX_TABS};
+use zeughaus_workspace::workspace::{MAX_TITLE_BYTES, MAX_TREE_DEPTH, MIN_RATIO, ProfileId};
+use zeughaus_workspace::{
     AttachTarget, Axis, DetachedTerminal, GroupId, GroupSnapshot, PaneId, PaneNode, PaneTarget,
     RunnerIncarnation, SplitId, SurfaceRef, TabId, TabSnapshot, TerminalId, TopologyCommand,
     WorkspaceItem, WorkspaceSnapshot, project_color,
@@ -467,9 +467,8 @@ impl Workspace {
 
     /// Applies a structural command. `spawn` creates the terminal a command
     /// needs; a failure there refuses the command and changes nothing, as
-    /// does every other refusal. `TakeControl`, `ReleaseControl`,
-    /// `ReplayRun` and `OpenProject` are not structural and are refused
-    /// here: the daemon answers them itself.
+    /// does every other refusal. `OpenProject` is not structural and is
+    /// refused here: the daemon answers it itself.
     pub fn apply(
         &mut self,
         command: &TopologyCommand,
@@ -542,11 +541,6 @@ impl Workspace {
                 let pos = self.tab_pos(*tab)?;
                 self.tab_at_mut(pos).accent = *accent_rgba;
                 Applied::default()
-            }
-            TopologyCommand::TakeControl { .. }
-            | TopologyCommand::ReleaseControl { .. }
-            | TopologyCommand::ReplayRun { .. } => {
-                return Err("not a structural command".to_owned());
             }
             TopologyCommand::OpenProject { .. } => {
                 return Err("opening a project is the daemon's".to_owned());
@@ -1166,7 +1160,7 @@ fn set_ratio(node: &mut PaneNode, split: SplitId, ratio: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use zeughaus_mux::{Side, TabSlot};
+    use zeughaus_workspace::{Side, TabSlot};
 
     use super::*;
 

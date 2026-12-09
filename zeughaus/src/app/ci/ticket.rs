@@ -14,8 +14,8 @@ use zeughaus_link::{
     MAX_COMMENTS, SessionKind, TicketSuggestion, Verdict, compose_text, linked_from,
     proposal_heading, ticket_text,
 };
-use zeughaus_mux::TerminalId;
 use zeughaus_theme::Theme;
+use zeughaus_workspace::TerminalId;
 
 use super::plans::{BODY_MAX_WIDTH, EDIT, PlansState, Shown, TRASH, create};
 use super::review::{ReviewDraft, Section, deleted_at, inside};

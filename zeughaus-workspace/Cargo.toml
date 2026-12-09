@@ -1,0 +1,22 @@
+[package]
+name = "zeughaus-workspace"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "A host's workspace on the wire: stable ids, tabs, groups and panes, and the bounded frames of the control exchange that edits them"
+
+[features]
+# Reading and writing frames on a tokio stream. Off for the wasm editor,
+# which has no transport to a host.
+tokio = ["dep:tokio"]
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+tokio = { version = "1", optional = true, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }

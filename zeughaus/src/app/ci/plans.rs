@@ -14,8 +14,8 @@ use zeughaus_link::{
     CiReply, CiRequest, ClaimSubject, DocKind, DocState, DocView, MachineView, SessionKind,
     SessionState, SessionView,
 };
-use zeughaus_mux::TerminalId;
 use zeughaus_theme::Theme;
+use zeughaus_workspace::TerminalId;
 
 use super::{
     CiClient, Notice, SP_1, SP_2, SP_3, SP_4, TEXT_MD, TEXT_SM, TOOLBAR_HEIGHT, UNEXPECTED,

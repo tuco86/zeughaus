@@ -35,8 +35,8 @@ use iced::widget::pane_grid::{self, Configuration, Node, Pane, ResizeEvent, Spli
 use iced::{Color, Point};
 use iced_tabs::{Placement, Target};
 use zeughaus_core::NodeId;
-use zeughaus_mux::workspace::ProfileId;
-use zeughaus_mux::{
+use zeughaus_workspace::workspace::ProfileId;
+use zeughaus_workspace::{
     Axis, DetachedTerminal, GroupId, GroupSnapshot, PaneId, PaneNode, PaneTarget,
     RunnerIncarnation, Side, SplitId, TabId, TabSlot, TabSnapshot, TopologyCommand, WorkspaceItem,
     WorkspaceSnapshot,
@@ -44,7 +44,7 @@ use zeughaus_mux::{
 
 /// What a pane shows. The wire type itself: a mirrored copy would only add a
 /// conversion that can disagree with the snapshot it came from.
-pub use zeughaus_mux::SurfaceRef as Surface;
+pub use zeughaus_workspace::SurfaceRef as Surface;
 
 /// Shortest gap between two [`TopologyCommand::ResizeSplit`] commands for one
 /// drag. A resize is reported per cursor move, which is a command per frame at
@@ -1600,7 +1600,7 @@ pub enum Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeughaus_mux::TerminalId;
+    use zeughaus_workspace::TerminalId;
 
     /// The reverse of [`TabView::pane_id`]. Only tests need it: every id a
     /// message carries came out of the widget, so the editor never looks a

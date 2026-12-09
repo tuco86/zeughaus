@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use iced::Task;
 use zeughaus_link::{ActivityKind, ProjectView, ProjectsReply};
-use zeughaus_mux::{GroupId, GroupSnapshot, TabId, TerminalId, TopologyCommand};
+use zeughaus_workspace::{GroupId, GroupSnapshot, TabId, TerminalId, TopologyCommand};
 
 use super::App;
 use super::PageView;
@@ -482,12 +482,12 @@ impl App {
         let mut order = Vec::new();
         for section in self.workspace.sections() {
             for item in &section.snapshot.items {
-                let tabs: Vec<&zeughaus_mux::TabSnapshot> = match item {
-                    zeughaus_mux::WorkspaceItem::Tab(tab) => vec![tab],
-                    zeughaus_mux::WorkspaceItem::Group(group) if group.project.is_none() => {
+                let tabs: Vec<&zeughaus_workspace::TabSnapshot> = match item {
+                    zeughaus_workspace::WorkspaceItem::Tab(tab) => vec![tab],
+                    zeughaus_workspace::WorkspaceItem::Group(group) if group.project.is_none() => {
                         group.tabs.iter().collect()
                     }
-                    zeughaus_mux::WorkspaceItem::Group(_) => Vec::new(),
+                    zeughaus_workspace::WorkspaceItem::Group(_) => Vec::new(),
                 };
                 order.extend(tabs.into_iter().map(|tab| {
                     BarTab::Runner(TabRef {
@@ -913,7 +913,7 @@ impl App {
             }
             origins.insert(gid, group.origin.clone());
             badge_actions.insert(gid, actions);
-            let [r, g, b, a] = zeughaus_mux::project_color(&group.name);
+            let [r, g, b, a] = zeughaus_workspace::project_color(&group.name);
             items.push(iced_tabs::Item::Group(iced_tabs::Group {
                 id: gid,
                 label: group.name.as_str().into(),
@@ -958,7 +958,7 @@ pub(super) struct ProjectsSection<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeughaus_mux::{PaneId, PaneNode, SurfaceRef, TabSnapshot};
+    use zeughaus_workspace::{PaneId, PaneNode, SurfaceRef, TabSnapshot};
 
     fn key(name: &str) -> RunnerKey {
         RunnerKey::new(name)

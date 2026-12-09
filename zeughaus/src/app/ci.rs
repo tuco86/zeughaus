@@ -30,8 +30,8 @@ use zeughaus_core::NodeId;
 use zeughaus_link::{
     CiOverview, CiReply, CiRequest, JobView, MachineJob, MachineView, PipelineView, QueuedView,
 };
-use zeughaus_mux::TerminalId;
 use zeughaus_theme::Theme;
+use zeughaus_workspace::TerminalId;
 
 use self::cables::{Cables, cable};
 use super::layout::auto_cells;

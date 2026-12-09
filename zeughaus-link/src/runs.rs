@@ -1,13 +1,14 @@
-//! Run files: what an editor asks the runner that produced a run, and the
+//! Run files: what an editor asks the worker that produced a run, and the
 //! hold switch that decides whether new runs start at all.
 //!
-//! A run's bytes never travel through the graph link and never travel between
-//! runners: the output WAL, the exit record and the copied artifacts are files under
-//! the state directory of the process that executed the run, and the only way
-//! to see them is to ask that process. That is what keeps a 400 MB build log
-//! out of the document and out of every editor that did not open it, and it is
-//! what makes several runners work without a shared filesystem -- each serves
-//! its own runs.
+//! A run's files never travel through the graph link and never travel
+//! between workers: the exit record and the copied artifacts are files under
+//! the state directory of the process that executed the run, and the only
+//! way to see them is to ask that process. That keeps large artifacts out of
+//! the document and out of every editor that did not open them, and it is
+//! what makes several workers work without a shared filesystem -- each serves
+//! its own runs. A run's output is its terminal's log, which the shim holds
+//! and the CI archives; it is no file of the run.
 //!
 //! So a fetch is a range read, not a download: an editor asks for `limit`
 //! bytes at `offset`, is told the current size, and pages or tails from there.
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunFileRequest {
     pub run_id: u64,
-    /// `"wal"`, `"exit"` or `"artifacts/<relative path>"`; no `..`, no
+    /// `"exit"` or `"artifacts/<relative path>"`; no `..`, no
     /// absolute path.
     pub name: String,
     pub offset: u64,
@@ -42,7 +43,7 @@ impl RunFileRequest {
 
     /// Refuses everything that is not a file of this run.
     ///
-    /// The run directory is the whole namespace: two fixed names and whatever
+    /// The run directory is the whole namespace: one fixed name and whatever
     /// was copied into `artifacts/`. A component-wise check rather than a
     /// canonicalisation, because it must refuse before any path touches the
     /// filesystem -- and because a symlink the run itself wrote is a question
@@ -55,10 +56,10 @@ impl RunFileRequest {
             return Err("a run file name cannot contain NUL");
         }
         match self.name.as_str() {
-            "wal" | "exit" => Ok(()),
+            "exit" => Ok(()),
             name => {
                 let Some(rel) = name.strip_prefix("artifacts/") else {
-                    return Err("a run holds wal, exit and artifacts/<path>");
+                    return Err("a run holds exit and artifacts/<path>");
                 };
                 if rel.is_empty() {
                     return Err("an artifact path is empty");
@@ -183,6 +184,7 @@ mod tests {
             "/etc/passwd",
             "artifacts//x",
             "logs",
+            "wal",
             "artifacts/a/../../b",
         ] {
             assert!(ask(name).validate().is_err(), "accepted {name}");
@@ -191,14 +193,14 @@ mod tests {
 
     #[test]
     fn the_files_a_run_has_are_accepted() {
-        for name in ["wal", "exit", "artifacts/a/b.txt"] {
+        for name in ["exit", "artifacts/a/b.txt"] {
             assert!(ask(name).validate().is_ok(), "refused {name}");
         }
     }
 
     #[test]
     fn an_oversized_chunk_is_refused() {
-        let mut request = ask("wal");
+        let mut request = ask("exit");
         request.limit = MAX_RUN_CHUNK_BYTES + 1;
         assert!(request.validate().is_err());
     }

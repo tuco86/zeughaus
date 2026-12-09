@@ -37,7 +37,7 @@ const TERMINAL_PADDING_Y: f32 = 4.0;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum TermRef {
     /// Terminal `n` of a host link's user.
-    Host(RunnerKey, zeughaus_mux::TerminalId),
+    Host(RunnerKey, zeughaus_workspace::TerminalId),
     /// The transcript of a CI's job: the CI link's key and the job.
     Job(RunnerKey, JobRef),
 }
@@ -58,12 +58,12 @@ pub(super) struct MuxState {
     /// Whether the last thing the control task said was an attach. Drives
     /// the status bar and decides whether a structural command may be sent.
     pub attached: bool,
-    workspace: Option<zeughaus_mux::WorkspaceSnapshot>,
+    workspace: Option<zeughaus_workspace::WorkspaceSnapshot>,
     /// Commands sent and not yet answered, by their correlation id. Resent
     /// with the same id after a reattach, which the daemon deduplicates, so a
     /// split made while the network blinked happens once rather than twice or
     /// not at all.
-    pending: HashMap<zeughaus_mux::RequestId, zeughaus_mux::TopologyCommand>,
+    pending: HashMap<zeughaus_workspace::RequestId, zeughaus_workspace::TopologyCommand>,
     next_request: u64,
     _control: iced::task::Handle,
 }
@@ -72,7 +72,11 @@ impl App {
     /// Whether the user is looking at `terminal` of host link `key`: the
     /// window has the keyboard, no CI page covers the workspace, and the
     /// focused pane shows it.
-    pub(super) fn watched(&self, key: &RunnerKey, terminal: zeughaus_mux::TerminalId) -> bool {
+    pub(super) fn watched(
+        &self,
+        key: &RunnerKey,
+        terminal: zeughaus_workspace::TerminalId,
+    ) -> bool {
         self.window_focused
             && !self.page.open
             && self.workspace.focused_pane().is_some_and(|pane| {
@@ -145,10 +149,10 @@ impl App {
                 mux.workspace = Some((*workspace).clone());
                 // Sent before the blink and unanswered: the daemon
                 // deduplicates by request id, so this applies at most once.
-                let resend: Vec<zeughaus_mux::message::Command> = mux
+                let resend: Vec<zeughaus_workspace::message::Command> = mux
                     .pending
                     .iter()
-                    .map(|(request, command)| zeughaus_mux::message::Command {
+                    .map(|(request, command)| zeughaus_workspace::message::Command {
                         request: *request,
                         command: command.clone(),
                     })
@@ -176,7 +180,7 @@ impl App {
                     return Task::none();
                 };
                 mux.pending.remove(&reply.request);
-                if let zeughaus_mux::CommandOutcome::Refused { reason } = reply.outcome {
+                if let zeughaus_workspace::CommandOutcome::Refused { reason } = reply.outcome {
                     self.hint = Some((reason, iced::time::Instant::now()));
                     // What this window waited for is not coming; a stale
                     // wait would pull a later, unrelated tab to the front.
@@ -213,7 +217,7 @@ impl App {
         else {
             return Task::none();
         };
-        let mut wanted: BTreeMap<zeughaus_mux::TerminalId, Access> = self
+        let mut wanted: BTreeMap<zeughaus_workspace::TerminalId, Access> = self
             .page_terminals(key)
             .into_iter()
             .map(|terminal| (terminal, Access::View))
@@ -325,7 +329,7 @@ impl App {
     fn terminal_notice(
         &mut self,
         key: &RunnerKey,
-        terminal: zeughaus_mux::TerminalId,
+        terminal: zeughaus_workspace::TerminalId,
         title: String,
         body: String,
     ) {
@@ -361,7 +365,7 @@ impl App {
     fn terminal_show(
         &mut self,
         key: &RunnerKey,
-        terminal: zeughaus_mux::TerminalId,
+        terminal: zeughaus_workspace::TerminalId,
         json: &str,
     ) -> Task<Message> {
         let now_ms = std::time::SystemTime::now()
@@ -448,7 +452,7 @@ impl App {
     pub(super) fn send_topology(
         &mut self,
         key: &RunnerKey,
-        command: zeughaus_mux::TopologyCommand,
+        command: zeughaus_workspace::TopologyCommand,
     ) {
         let refusal = match self.mux.get_mut(key) {
             None if key.is_synthetic() => Some("no host executes these graphs"),
@@ -456,8 +460,8 @@ impl App {
             Some(mux) if !mux.attached => Some("reconnecting: the change was not sent"),
             Some(mux) => {
                 mux.next_request += 1;
-                let request = zeughaus_mux::RequestId(mux.next_request);
-                let wire = zeughaus_mux::message::Command {
+                let request = zeughaus_workspace::RequestId(mux.next_request);
+                let wire = zeughaus_workspace::message::Command {
                     request,
                     command: command.clone(),
                 };
@@ -480,7 +484,7 @@ impl App {
     pub(super) fn terminal_label(
         &self,
         key: &RunnerKey,
-        terminal: zeughaus_mux::TerminalId,
+        terminal: zeughaus_workspace::TerminalId,
     ) -> Option<String> {
         self.runtime
             .activity
@@ -494,7 +498,7 @@ impl App {
     /// Terminals this window has scrolled back, with how many rows above the
     /// live screen their view is: what a restart hands on.
     #[cfg(unix)]
-    pub(super) fn terminal_scrolls(&self) -> Vec<(RunnerKey, zeughaus_mux::TerminalId, i64)> {
+    pub(super) fn terminal_scrolls(&self) -> Vec<(RunnerKey, zeughaus_workspace::TerminalId, i64)> {
         self.terms
             .iter()
             .filter_map(|(term, live)| match term {
@@ -510,7 +514,7 @@ impl App {
     pub(super) fn terminal_has_screen(
         &self,
         key: &RunnerKey,
-        terminal: zeughaus_mux::TerminalId,
+        terminal: zeughaus_workspace::TerminalId,
     ) -> bool {
         self.terms
             .get(&TermRef::Host(key.clone(), terminal))
@@ -521,7 +525,7 @@ impl App {
     pub(super) fn scroll_terminal(
         &mut self,
         key: &RunnerKey,
-        terminal: zeughaus_mux::TerminalId,
+        terminal: zeughaus_workspace::TerminalId,
         rows: i64,
     ) {
         if let Some(live) = self.terms.get_mut(&TermRef::Host(key.clone(), terminal))
@@ -542,7 +546,7 @@ impl App {
         &self,
         pane: Option<PaneRef>,
         key: &RunnerKey,
-        terminal: zeughaus_mux::TerminalId,
+        terminal: zeughaus_workspace::TerminalId,
         read_only: bool,
     ) -> Element<'_, Message, Theme> {
         // The palette or a name field takes the keyboard while it is open; a

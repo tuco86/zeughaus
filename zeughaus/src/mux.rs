@@ -1,9 +1,9 @@
 //! The editor's client for a host's workspace: the tabs, groups and splits
-//! of one user there, on the daemon's [`WORKSPACE_PATH`], in the mux control
-//! codec (`zeughaus-mux`).
+//! of one user there, on the daemon's [`WORKSPACE_PATH`], in the workspace
+//! control codec (`zeughaus-workspace`).
 //!
 //! One long-lived task per host link ([`control`]). It attaches, hands the
-//! app a sender for [`TopologyCommand`](zeughaus_mux::TopologyCommand)s, and
+//! app a sender for [`TopologyCommand`](zeughaus_workspace::TopologyCommand)s, and
 //! reports the workspace, command replies and the exchange's state. The
 //! terminals the workspace names are not part of it: each is a kraxn session
 //! of its own ([`crate::term`]).
@@ -24,15 +24,16 @@ use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream, StreamExt};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use zeughaus_link::daemon::WORKSPACE_PATH;
 use zeughaus_link::route::{Address, Service};
-use zeughaus_mux::message::{Command, ControlAttached};
-use zeughaus_mux::{
-    ClientHello, ClientInstanceId, CodecError, CommandReply, ControlAttach, FrameHeader, MAJOR,
-    MINOR, Message as Wire, RunnerIncarnation, WorkspaceSnapshot,
-};
 use zeughaus_route::Duplex;
+use zeughaus_workspace::message::{Command, ControlAttached};
+use zeughaus_workspace::stream::{ReadError, read_frame, write_frame};
+use zeughaus_workspace::{
+    ClientHello, ClientInstanceId, CommandReply, ControlAttach, MAJOR, MINOR, Message as Wire,
+    RunnerIncarnation, WorkspaceSnapshot,
+};
 
 use crate::transport::{HostRoute, Routing, policy};
 
@@ -178,7 +179,9 @@ async fn attached(
     let attach = Wire::ControlAttach(ControlAttach {
         hello: hello(known),
     });
-    write_frame(to, &attach, 0).await?;
+    write_frame(to, &attach, 0)
+        .await
+        .map_err(|e| e.to_string())?;
     match read_frame(from).await {
         Ok((_, Wire::ControlAttached(attached))) => Ok(attached),
         Ok((_, Wire::Error(error))) => Err(format!("attach refused: {}", error.message)),
@@ -341,62 +344,6 @@ pub async fn user_of(routing: Arc<Routing>, host: String) -> String {
             }
         }
     }
-}
-
-/// Why a frame could not be read.
-#[derive(Debug)]
-enum ReadError {
-    /// The stream ended cleanly between frames.
-    Ended,
-    /// The stream failed or ended inside a frame.
-    Io(std::io::Error),
-    Codec(CodecError),
-}
-
-impl std::fmt::Display for ReadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ReadError::Ended => f.write_str("stream ended"),
-            ReadError::Io(e) => write!(f, "{e}"),
-            ReadError::Codec(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-/// Reads one frame. `Ended` only when the stream finished exactly at a
-/// frame boundary.
-///
-/// The header is decoded -- and its length bounded by the kind -- before a
-/// single body byte is read, so a peer cannot make this process allocate
-/// more than the kind allows.
-async fn read_frame(from: &mut (impl AsyncRead + Unpin)) -> Result<(FrameHeader, Wire), ReadError> {
-    let mut header = [0u8; FrameHeader::LEN];
-    match from.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(ReadError::Ended),
-        Err(e) => return Err(ReadError::Io(e)),
-    }
-    let header = FrameHeader::decode(&header).map_err(ReadError::Codec)?;
-    let mut body = vec![0u8; header.length as usize];
-    from.read_exact(&mut body).await.map_err(ReadError::Io)?;
-    let message = Wire::decode(header.kind, &body).map_err(ReadError::Codec)?;
-    Ok((header, message))
-}
-
-/// Writes one frame. The message is encoded whole first, so a frame is either
-/// written completely or not at all -- a half-written body would desynchronize
-/// the stream for good.
-async fn write_frame(
-    to: &mut (impl AsyncWrite + Unpin),
-    message: &Wire,
-    request_id: u64,
-) -> Result<(), String> {
-    let bytes = message
-        .encode(request_id)
-        .map_err(|e| format!("encode {:?}: {e}", message.kind()))?;
-    to.write_all(&bytes)
-        .await
-        .map_err(|e| format!("write {:?}: {e}", message.kind()))
 }
 
 #[cfg(test)]

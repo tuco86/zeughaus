@@ -35,7 +35,7 @@ zeughaus-job.workspace = true
 # The workspace's wire model: the topology the editor rebuilds its pane grid
 # from and the control codec it is attached with. Pure types, so the wasm
 # editor deserializes the same topology as the native one.
-zeughaus-mux.workspace = true
+zeughaus-workspace.workspace = true
 iced_nodegraph.workspace = true
 iced_palette.workspace = true
 iced_tabs.workspace = true
@@ -62,6 +62,8 @@ iced = { version = "0.14", features = ["advanced", "wgpu", "tokio", "image", "ca
 # `tokio::io` reads a frame off a stream. The QUIC runtime itself is iced's
 # tokio executor, which every feed task already runs on.
 zeughaus-link = { workspace = true, features = ["tokio"] }
+# The workspace frames read and written on the daemon's `/workspace`.
+zeughaus-workspace = { workspace = true, features = ["tokio"] }
 weida.workspace = true
 zeughaus-route.workspace = true
 # Terminals are kraxn sessions: `kraxn-weida` joins them, `iced_kraxn` draws

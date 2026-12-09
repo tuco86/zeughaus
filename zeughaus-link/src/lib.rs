@@ -9,7 +9,7 @@
 //! and pure pixel math, no I/O, so the runtime's server and the editor's
 //! client cannot disagree about the protocol.
 //!
-//! One listener, thirteen paths, each a different weida pattern:
+//! One listener, twelve paths, each a different weida pattern:
 //!
 //! | path | pattern | carries |
 //! |---|---|---|
@@ -19,14 +19,13 @@
 //! | [`TRIGGERS_PATH`] | push/pull | [`events::TriggerRequest`] from an editor |
 //! | [`RUNS_PATH`] | req/rep | [`runs`]: a range of one file of one run |
 //! | [`HOLD_PATH`] | req/rep | [`runs::HoldRequest`]: start no new runs |
-//! | [`ACTIVITY_PATH`] | req/rep | [`activity`]: the runner's terminals, live and archived |
+//! | [`ACTIVITY_PATH`] | one long exchange | [`activity`]: the host's terminals, live and newest closed |
 //! | [`PROJECTS_PATH`] | req/rep | [`projects`]: the repositories the runner's user can open |
 //! | [`CI_PATH`] | req/rep | [`ci`]: channels, pipelines, machines, job transcripts |
 //! | [`ENLIST_PATH`] | one long exchange per runner | [`enlist`]: a runner takes assignments from the CI and streams output |
 //! | [`ARTIFACTS_PATH`] | one exchange per transfer | [`enlist::ArtifactRequest`]: a run's artifact set, streamed as chunks |
 //! | [`MANUAL_PATH`] | one exchange per manual run | [`manual`]: a working-tree snapshot and its bundles |
 //! | [`STATE_PATH`] | one exchange per download | [`ci::StateDownload`]: one version of a job state store |
-//! | [`MUX_PATH`] | req/rep exchanges | the terminal mux (`zeughaus-mux`) |
 //! | [`GRAPH_PATH`] | one long exchange per editor | [`graph`]: the document, edits and changes |
 //!
 //! [`credentials`] is the part both ends must agree on before any of that: the
@@ -63,8 +62,8 @@ pub mod ticket_text;
 pub mod worker;
 
 pub use activity::{
-    ACTIVITY_PATH, AGENT_VAR, ActivityEntry, ActivityKind, ActivityReply, ActivityRequest,
-    ActivityState, AgentRole, AgentState, AgentStatus, MAX_ACTIVITY_ENTRIES, SHOW_VAR, ShowTicket,
+    ACTIVITY_PATH, AGENT_VAR, ActivityEntry, ActivityKind, ActivityState, AgentRole, AgentState,
+    AgentStatus, SHOW_VAR, ShowTicket,
 };
 pub use advice::{AdviceView, Card, MAX_CARDS, MAX_FACTS_BYTES, NewTicket, parse_plan};
 pub use ask::{
@@ -129,13 +128,6 @@ pub const HOLD_PATH: &str = "/hold";
 /// pipelines, machines and job transcripts. Served only by a runner that
 /// runs CI.
 pub const CI_PATH: &str = "/ci";
-
-/// Req/Rep endpoint carrying every terminal-mux exchange: the control
-/// stream, one stream per attached terminal and the short scrollback
-/// fetches. One path so weida pools them onto one QUIC connection -- the
-/// pool key includes the path, so splitting them would cost a handshake
-/// each and a warm attach would stop being warm.
-pub const MUX_PATH: &str = "/mux";
 
 /// The graph document exchange: an editor attaches, receives the runner's
 /// whole document and then its changes, and sends edits on the same exchange.

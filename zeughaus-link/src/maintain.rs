@@ -72,7 +72,7 @@ pub struct State {
     pub code: Option<i32>,
     #[serde(default)]
     pub killed: bool,
-    /// The run directory holding the task's `wal`; `None` when the task never
+    /// The run directory holding the task's exit record; `None` when the task never
     /// started.
     #[serde(default)]
     pub run: Option<String>,

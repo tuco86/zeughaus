@@ -31,7 +31,8 @@ pub const DAEMON_GRAPHS_PATH: &str = "/daemon/graphs";
 /// the daemon went away: the daemon writes nothing on it, so its end is the
 /// daemon's. Nothing in, nothing out.
 pub const DAEMON_WATCH_PATH: &str = "/daemon/watch";
-/// A user's workspace: the zeughaus-mux control exchange; any access of the user.
+/// A user's workspace: the `zeughaus-workspace` control exchange; any access
+/// of the user.
 pub const WORKSPACE_PATH: &str = "/workspace";
 
 /// The most one frame of the local API carries: a spec holds an

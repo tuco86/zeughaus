@@ -1,24 +1,18 @@
-//! What a runner's own processes are doing: every terminal it owns (shells,
-//! agent sessions, job runs, CI jobs, maintenance), live or archived under
-//! `<state-dir>/runs/`.
+//! What a host's terminals are doing: every terminal of one user there
+//! (shells, agent sessions, job runs, CI jobs, maintenance), live or among
+//! the newest closed ones the daemon holds in memory.
 //!
-//! An editor asks [`ACTIVITY_PATH`] for the newest entries once and then
-//! follows [`crate::events::RuntimeEvent::Activity`], which carries every
-//! change of one entry. JSON, so a field added later is
-//! `#[serde(default)]` and older peers keep reading.
+//! An editor opens [`ACTIVITY_PATH`] on the daemon and reads
+//! [`ActivityUpdate`] frames from it: the full list first, then every change
+//! of one entry. JSON, so a field added later is `#[serde(default)]` and
+//! older peers keep reading.
 
 use serde::{Deserialize, Serialize};
 
-/// Req/Rep endpoint a runner answers [`ActivityRequest`]s on.
+/// The daemon's stream of [`ActivityUpdate`]s, on `Service::Daemon`.
 pub const ACTIVITY_PATH: &str = "/activity";
 
-/// The most entries one reply carries.
-pub const MAX_ACTIVITY_ENTRIES: u32 = 200;
-
-/// The largest request a runner reads.
-pub const MAX_ACTIVITY_REQUEST_BYTES: usize = 1024;
-
-/// The largest reply an editor reads.
+/// The largest update frame either side reads.
 pub const MAX_ACTIVITY_REPLY_BYTES: usize = 1 << 20;
 
 /// What a terminal of the runner is.
@@ -223,48 +217,6 @@ impl ShowTicket {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivityRequest {
-    /// The most entries wanted, capped at [`MAX_ACTIVITY_ENTRIES`].
-    pub limit: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivityReply {
-    /// Newest first.
-    pub entries: Vec<ActivityEntry>,
-}
-
-impl ActivityRequest {
-    pub fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_else(|_| b"{}".to_vec())
-    }
-
-    /// `None` for anything malformed or larger than
-    /// [`MAX_ACTIVITY_REQUEST_BYTES`].
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > MAX_ACTIVITY_REQUEST_BYTES {
-            return None;
-        }
-        serde_json::from_slice(bytes).ok()
-    }
-}
-
-impl ActivityReply {
-    pub fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(self).unwrap_or_else(|_| b"{}".to_vec())
-    }
-
-    /// `None` for anything malformed or larger than
-    /// [`MAX_ACTIVITY_REPLY_BYTES`].
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > MAX_ACTIVITY_REPLY_BYTES {
-            return None;
-        }
-        serde_json::from_slice(bytes).ok()
-    }
-}
-
 /// One frame of a host daemon's [`ACTIVITY_PATH`] stream: the full list
 /// first (live terminals, then the newest closed ones), then every change of
 /// one entry.
@@ -298,32 +250,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reply_round_trips_and_older_entries_still_read() {
-        let reply = ActivityReply {
-            entries: vec![ActivityEntry {
-                terminal: 7,
-                run: Some(12),
-                kind: ActivityKind::CiJob,
-                label: "zeughaus/check #3".to_owned(),
-                state: ActivityState::Closed,
-                started: 100,
-                ended: Some(160),
-                code: Some(0),
-                killed: false,
-                agent: None,
-            }],
-        };
-        assert_eq!(ActivityReply::decode(&reply.encode()), Some(reply));
-        let minimal = br#"{"entries":[{"terminal":1,"kind":"shell","label":"bash","state":"running","started":5}]}"#;
-        let decoded = ActivityReply::decode(minimal).expect("decodes");
-        assert_eq!(decoded.entries[0].kind, ActivityKind::Shell);
-        assert_eq!(decoded.entries[0].run, None);
-        assert_eq!(decoded.entries[0].agent, None);
+    fn an_update_round_trips_and_older_entries_still_read() {
+        let update = ActivityUpdate::Entry(ActivityEntry {
+            terminal: 7,
+            run: Some(12),
+            kind: ActivityKind::CiJob,
+            label: "zeughaus/check #3".to_owned(),
+            state: ActivityState::Closed,
+            started: 100,
+            ended: Some(160),
+            code: Some(0),
+            killed: false,
+            agent: None,
+        });
+        let json = serde_json::to_vec(&update).expect("encodes");
         assert_eq!(
-            ActivityRequest::decode(&ActivityRequest { limit: 20 }.encode()),
-            Some(ActivityRequest { limit: 20 })
+            serde_json::from_slice::<ActivityUpdate>(&json).expect("decodes"),
+            update
         );
-        assert_eq!(ActivityRequest::decode(b"nope"), None);
+        let minimal =
+            br#"{"full":[{"terminal":1,"kind":"shell","label":"bash","state":"running","started":5}]}"#;
+        let ActivityUpdate::Full(entries) =
+            serde_json::from_slice::<ActivityUpdate>(minimal).expect("decodes")
+        else {
+            panic!("not the full list");
+        };
+        assert_eq!(entries[0].kind, ActivityKind::Shell);
+        assert_eq!(entries[0].run, None);
+        assert_eq!(entries[0].agent, None);
     }
 
     #[test]

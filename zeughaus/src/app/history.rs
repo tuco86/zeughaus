@@ -15,8 +15,8 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Length, Padding, Point, Rectangle, Task, mouse};
 use iced_tabs::scroll;
 use serde::{Deserialize, Serialize};
-use zeughaus_mux::TabId;
 use zeughaus_theme::Theme;
+use zeughaus_workspace::TabId;
 
 use super::{App, PageView, TITLEBAR_HEIGHT, ci};
 use crate::history::{History, Mark, Row};
