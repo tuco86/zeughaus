@@ -39,6 +39,12 @@ weida-openbao.workspace = true
 # shares, `zeughaus-terminal` the PTYs and screens only this process holds.
 zeughaus-mux.workspace = true
 zeughaus-terminal.workspace = true
+# A terminal's shim records its PTY with kraxn, in memory, and serves the
+# recording through exchanges it parks at the daemon.
+kraxn.workspace = true
+kraxn-weida.workspace = true
+portable-pty.workspace = true
+zeughaus-route.workspace = true
 # `workspace.json` and the graph files under `graphs/`: the tabs, splits,
 # terminals and graphs a restarted runner brings back.
 serde.workspace = true

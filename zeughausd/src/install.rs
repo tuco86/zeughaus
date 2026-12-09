@@ -180,11 +180,7 @@ fn file_steps(profile: Profile, dirs: &Dirs) -> Vec<FileStep> {
                 dirs.env.home.join(".ssh/config"),
                 0o600,
             ));
-            steps.push(step(
-                "deploy/runner/zeughausd.service",
-                dirs.unit(),
-                0o644,
-            ));
+            steps.push(step("deploy/runner/zeughausd.service", dirs.unit(), 0o644));
             steps
         }
         Profile::Windows => vec![step(

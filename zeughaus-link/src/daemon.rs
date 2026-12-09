@@ -7,7 +7,7 @@
 //! `Result<_, String>`. Frames are those of [`crate::frame`], bounded by
 //! [`MAX_DAEMON_FRAME_BYTES`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,10 +24,24 @@ pub const DAEMON_CLOSE_PATH: &str = "/daemon/close";
 pub const DAEMON_RUNNER_PATH: &str = "/daemon/runner";
 /// A shim asks what to run: [`ShimSpecRequest`] in, [`ShimSpec`] out.
 pub const DAEMON_SHIM_SPEC_PATH: &str = "/daemon/shim-spec";
+/// The worker tells the daemon which graphs its document holds, for the
+/// tabs that show them: [`GraphSync`] in, `()` out.
+pub const DAEMON_GRAPHS_PATH: &str = "/daemon/graphs";
 
 /// The most one frame of the local API carries: a spec holds an
 /// environment and the secrets a log masks.
 pub const MAX_DAEMON_FRAME_BYTES: usize = 1 << 20;
+
+/// What a user's graph document says about the graphs a pane may show.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphSync {
+    /// The top-level graphs the worker executes, in id order.
+    pub owned: Vec<u64>,
+    /// Every node's display name: any container may be open in a pane.
+    pub names: BTreeMap<u64, String>,
+    /// Every node id the document holds.
+    pub exists: BTreeSet<u64>,
+}
 
 /// How a terminal's size follows its viewers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,11 +128,43 @@ pub struct WaitRequest {
     pub terminal: u64,
 }
 
+/// The log annotation a shim records when its child exits: [`RunExit`] in
+/// the format of a run's exit record (`code=<n|none>`, `killed=<bool>`).
+pub const EXIT_ANNOTATION: &str = "exit";
+
 /// How a terminal's child ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunExit {
     pub code: Option<i32>,
     pub killed: bool,
+}
+
+impl RunExit {
+    /// The value of the [`EXIT_ANNOTATION`].
+    pub fn annotation(&self) -> String {
+        let code = self
+            .code
+            .map_or_else(|| "none".to_owned(), |c| c.to_string());
+        format!("code={code}\nkilled={}\n", self.killed)
+    }
+
+    /// An [`EXIT_ANNOTATION`] value; `None` when it names no `code=`.
+    pub fn from_annotation(text: &str) -> Option<RunExit> {
+        let mut exit = RunExit {
+            code: None,
+            killed: false,
+        };
+        let mut seen = false;
+        for line in text.lines() {
+            if let Some(code) = line.strip_prefix("code=") {
+                exit.code = code.parse().ok();
+                seen = true;
+            } else if let Some(killed) = line.strip_prefix("killed=") {
+                exit.killed = killed == "true";
+            }
+        }
+        seen.then_some(exit)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,5 +271,22 @@ mod tests {
         );
         let text = format!("{spec:?}");
         assert!(!text.contains("s3cr3t-value"), "{text}");
+    }
+
+    #[test]
+    fn an_exit_annotation_reads_back_as_written() {
+        for exit in [
+            RunExit {
+                code: Some(3),
+                killed: false,
+            },
+            RunExit {
+                code: None,
+                killed: true,
+            },
+        ] {
+            assert_eq!(RunExit::from_annotation(&exit.annotation()), Some(exit));
+        }
+        assert_eq!(RunExit::from_annotation("killed=true\n"), None);
     }
 }

@@ -20,6 +20,7 @@ mod graphs;
 mod image_lock;
 mod install;
 mod jobs;
+mod local;
 mod maintain;
 mod mux;
 mod proc;
@@ -27,6 +28,7 @@ mod proc;
 mod projects;
 mod runner;
 mod runs;
+mod shim;
 mod timeout;
 mod transport;
 #[cfg(windows)]
@@ -84,15 +86,25 @@ const TRIGGER_BACKLOG: usize = 32;
 const MAX_PRESSES_PER_TURN: usize = 8;
 
 fn main() -> ExitCode {
-    // A terminal's shim is this binary too, started by the mux with the
-    // terminal's directory. It must be the first thing that happens: the
-    // shim forks, and nothing may have started a thread before that.
+    // A terminal's shim is this binary too. The daemon starts it with the
+    // terminal it serves and the socket to reach it at; it must be the first
+    // thing that happens, before the serving flags are read.
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) == Some("shim")
+            && args.get(1).is_some_and(|a| a.starts_with("--"))
+        {
+            return shim::main(&args[1..]);
+        }
+    }
+    // The shim of the worker's own mux, started with the terminal's
+    // directory: it forks, and nothing may have started a thread before.
     #[cfg(unix)]
     {
         let mut args = std::env::args_os().skip(1);
         if args.next().as_deref() == Some(std::ffi::OsStr::new("shim")) {
             let Some(dir) = args.next() else {
-                eprintln!("[shim] usage: zeughausd shim <terminal-dir>");
+                eprintln!("[shim] usage: zeughausd shim --terminal <n> --connect <address>");
                 return ExitCode::FAILURE;
             };
             return zeughaus_terminal::shim::run(std::path::Path::new(&dir));

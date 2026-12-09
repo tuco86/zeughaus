@@ -7804,7 +7804,10 @@ version = "0.3.0-dev"
 dependencies = [
  "base64 0.23.1",
  "hex",
+ "kraxn",
+ "kraxn-weida",
  "libc",
+ "portable-pty",
  "serde",
  "serde_json",
  "tokio",
@@ -7824,6 +7827,7 @@ dependencies = [
  "zeughaus-ml",
  "zeughaus-mux",
  "zeughaus-record",
+ "zeughaus-route",
  "zeughaus-runtime",
  "zeughaus-terminal",
  "zeughaus-transform",
