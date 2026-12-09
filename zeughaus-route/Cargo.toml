@@ -1,0 +1,23 @@
+[package]
+name = "zeughaus-route"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Routed exchanges of zeughaus: parked backends, the front that forwards to them, and the route an editor picks to a host"
+
+[dependencies]
+# The frames of a routed exchange.
+zeughaus-link = { workspace = true, features = ["tokio"] }
+weida.workspace = true
+# A routed stream is kraxn-weida's `Duplex`, so a kraxn viewer or replica
+# opens its streams through a route (`Dial`).
+kraxn-weida.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "macros"] }
+serde = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "io-util", "macros"] }
+tempfile = "3"

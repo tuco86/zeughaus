@@ -9,7 +9,8 @@
 //!   directions then carry raw bytes.
 //! - [`ROUTE_PARK_PATH`] is where backends park. A backend opens an exchange,
 //!   writes a [`Park`] frame and waits. The router's reply to it begins with
-//!   a [`Forward`] frame. The backend writes an [`Answer`] frame on its
+//!   a [`Parked`] frame: the [`Forward`] that uses it, or why the park was
+//!   refused. After a forward the backend writes an [`Answer`] frame on its
 //!   request half. After that the request half carries backend-to-caller
 //!   bytes and the reply carries caller-to-backend bytes.
 //!
@@ -88,6 +89,15 @@ pub enum Backend {
     Worker,
     /// The shim of terminal `n` parking at its host's daemon.
     Session(u64),
+}
+
+/// The router's first frame on the reply of a parked exchange.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Parked {
+    /// A caller uses the exchange.
+    Forward(Forward),
+    /// The park was not taken.
+    Refused { reason: Refusal, message: String },
 }
 
 /// What the router hands a parked exchange: who asked, for what, with which
@@ -239,15 +249,21 @@ mod tests {
                 on_behalf: None,
             },
         ] {
-            round_trip(Forward {
+            let forward = Forward {
                 caller,
                 to: to.clone(),
                 access: Access::View,
                 path: "/kraxn/replicate".into(),
-            })
-            .await;
+            };
+            round_trip(forward.clone()).await;
+            round_trip(Parked::Forward(forward)).await;
         }
         round_trip(Answer::Accepted).await;
+        round_trip(Parked::Refused {
+            reason: Refusal::Busy,
+            message: "16 parked".into(),
+        })
+        .await;
         for reason in [
             Refusal::Unreachable,
             Refusal::Denied,
