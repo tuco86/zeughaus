@@ -38,6 +38,7 @@ pub mod advice;
 pub mod ask;
 pub mod ci;
 pub mod credentials;
+pub mod daemon;
 pub mod enlist;
 pub mod events;
 pub mod feed;
