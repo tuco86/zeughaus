@@ -18,6 +18,7 @@
 //! A shim never exits because the daemon went away: weida dials the socket
 //! again and the parked exchanges come back.
 
+mod batch;
 mod locale;
 pub mod mask;
 mod secrets;
@@ -25,7 +26,7 @@ mod secrets;
 use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kraxn::{Dimensions, Input, LogId, MemStore, Options, Output, Recorder, Signal, SizePolicy};
 use kraxn_weida::{Access, CATALOG_PATH, Event, REPLICATE_PATH, Server, Session, VIEW_PATH};
@@ -41,6 +42,7 @@ use zeughaus_link::route::{self, Backend, Caller, Forward, Park, ROUTE_MAJOR, Re
 use zeughaus_route::Pending;
 
 use crate::local::Daemon;
+use batch::Batcher;
 use mask::Masker;
 
 /// The path a forward closes the terminal on.
@@ -528,10 +530,19 @@ impl Shim {
         let mut drained: Option<tokio::time::Instant> = None;
         let mut close_requested = false;
         let mut closable = true;
+        let mut batcher = Batcher::new();
         loop {
+            if eof && !batcher.is_empty() {
+                let bytes = batcher.take(Instant::now());
+                self.output(&bytes, &pty);
+            }
             if let (Some(code), false) = (exited, finished)
                 && (eof || drained.is_some_and(|at| tokio::time::Instant::now() >= at))
             {
+                if !batcher.is_empty() {
+                    let bytes = batcher.take(Instant::now());
+                    self.output(&bytes, &pty);
+                }
                 self.finish(RunExit { code, killed }, &pty);
                 finished = true;
                 if close_requested {
@@ -549,11 +560,28 @@ impl Shim {
                 (false, _, Some(at)) => at,
                 _ => tokio::time::Instant::now() + Duration::from_secs(3600),
             };
+            let due = batcher.due().map(tokio::time::Instant::from_std);
             tokio::select! {
                 chunk = output_rx.recv(), if !eof => match chunk {
-                    Some(bytes) => self.output(&bytes, &pty),
+                    Some(bytes) => {
+                        let now = Instant::now();
+                        let mut batch = batcher.push(&bytes, now);
+                        // What the reader queued meanwhile joins it.
+                        while batch.is_none()
+                            && let Ok(more) = output_rx.try_recv()
+                        {
+                            batch = batcher.push(&more, now);
+                        }
+                        if let Some(batch) = batch {
+                            self.output(&batch, &pty);
+                        }
+                    }
                     None => eof = true,
                 },
+                () = tokio::time::sleep_until(due.unwrap_or(wake)), if due.is_some() => {
+                    let bytes = batcher.take(Instant::now());
+                    self.output(&bytes, &pty);
+                }
                 code = &mut exit_rx, if exited.is_none() => {
                     exited = Some(code.unwrap_or(None));
                     drained = Some(tokio::time::Instant::now() + EOF_WAIT);
