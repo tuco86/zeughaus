@@ -1442,6 +1442,7 @@ fn process_gone(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use zeughaus_link::AgentState;
 
     use super::*;

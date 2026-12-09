@@ -356,7 +356,8 @@ impl LiveTerminal {
         self.finished
     }
 
-    /// Lines scrolled up from the live screen.
+    /// Lines scrolled up from the live screen, which a restart hands on.
+    #[cfg(unix)]
     pub fn scrolled(&self) -> i64 {
         self.scrolled
     }

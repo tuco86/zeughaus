@@ -355,7 +355,9 @@ fn restart(_exe: &Path) -> Result<(), String> {
 }
 
 /// Readable by everyone as root (`local.json` tells every user's clients
-/// where the socket is), by the user alone otherwise.
+/// where the socket is), by the user alone otherwise. Windows keeps the
+/// directory's inherited ACL.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn create_state_dir(dir: &Path, root: bool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     #[cfg(unix)]

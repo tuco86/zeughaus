@@ -12,7 +12,9 @@
 //! refused, as a terminal endpoint must never be served anonymously.
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use weida::{Fingerprint, Identity, Listener, ServerTls, Trust};
 use zeughaus_route::client::LocalInfo;
@@ -20,10 +22,12 @@ use zeughaus_route::client::LocalInfo;
 use super::config::Config;
 
 /// The socket every user's processes reach a root daemon at.
+#[cfg(unix)]
 pub const ROOT_SOCKET: &str = "/run/zeughausd/sock";
 
 /// `weida+unix://<percent-encoded path>/`: every byte but `A-Za-z0-9-._~`
 /// percent-encoded, as weida writes it.
+#[cfg(unix)]
 pub fn unix_url(path: &Path) -> String {
     let mut url = String::from("weida+unix://");
     for b in path.as_os_str().as_encoded_bytes() {
@@ -147,7 +151,7 @@ pub fn write_local(state_dir: &Path, info: &LocalInfo) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -264,6 +264,7 @@ async fn a_canceled_caller_cancels_the_backend() {
         .unwrap();
 }
 
+#[cfg(unix)]
 mod io {
     use super::*;
     use crate::Duplex;

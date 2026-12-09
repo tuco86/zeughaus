@@ -837,6 +837,7 @@ mod tests {
 
         use super::*;
 
+        #[cfg(not(target_os = "macos"))]
         use crate::editor::Editor;
         use crate::manifest::{Artifact, Manifest};
         use crate::replace::{replace_aside, restore_aside};
