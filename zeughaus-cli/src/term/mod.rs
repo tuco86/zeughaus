@@ -7,6 +7,7 @@
 //! ```text
 //! zeughaus-cli term list [--host H] [--user U]
 //! zeughaus-cli term dump [--host H] [--user U] <n> [--rows N]
+//! zeughaus-cli term dump --ci <session> [--rows N]
 //! zeughaus-cli term send [--host H] [--user U] <n> <text>
 //! zeughaus-cli term spawn [--host H] [--user U]
 //! ```
@@ -14,7 +15,9 @@
 //! - `list` prints one line per terminal, `<n> <kind> <state> <label>`: the
 //!   live ones, then the newest closed ones.
 //! - `dump` joins as a viewer and prints the last N history rows (none
-//!   without `--rows`), then the screen, as plain text.
+//!   without `--rows`), then the screen, as plain text. With `--ci` it
+//!   joins a log the CI archived instead, at the CI's `/kraxn/view`, by its
+//!   session there: `session-<id>` of an agent session, the run of a job.
 //! - `send` joins with control, takes it if another viewer holds it, pastes
 //!   the text and presses Enter, and leaves once the session wrote
 //!   something or after 2 s. Leaving hands control back.
@@ -37,6 +40,7 @@ use zeughaus_link::route::Service;
 use zeughaus_route::Duplex;
 
 use crate::hosts::{Args, Hosts, Reached, Selector, run};
+use crate::mcp::client::{Client, Link};
 
 /// How long a step of a session may take: the restore, a page of rows, the
 /// lease.
@@ -52,13 +56,24 @@ const SPAWN_WAIT: Duration = Duration::from_secs(15);
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     List,
-    Dump { terminal: u64, rows: u64 },
-    Send { terminal: u64, text: String },
+    Dump {
+        terminal: u64,
+        rows: u64,
+    },
+    /// A log the CI archived, by its session at the CI.
+    Archived {
+        session: String,
+        rows: u64,
+    },
+    Send {
+        terminal: u64,
+        text: String,
+    },
     Spawn,
 }
 
 const USAGE: &str = "term takes list, dump <n> [--rows N], send <n> <text> or spawn, \
-                     each with [--host H] [--user U]";
+                     each with [--host H] [--user U], or dump --ci <session> [--rows N]";
 
 fn terminal_id(text: &str) -> Result<u64, String> {
     text.parse::<u64>()
@@ -70,24 +85,36 @@ fn parse(args: &[String]) -> Result<(Selector, Command), String> {
         return Err(USAGE.to_owned());
     };
     let extra: &[&'static str] = if subcommand == "dump" {
-        &["--rows"]
+        &["--rows", "--ci"]
     } else {
         &[]
     };
     let parsed = Args::parse(rest, extra)?;
+    let rows = match parsed.flag("--rows") {
+        None => 0,
+        Some(rows) => rows
+            .parse::<u64>()
+            .map_err(|_| format!("--rows {rows:?} is no number"))?,
+    };
     let command = match (subcommand.as_str(), parsed.operands.as_slice()) {
         ("list", []) => Command::List,
         ("list", _) => return Err("term list takes no operands".to_owned()),
-        ("dump", [terminal]) => Command::Dump {
+        ("dump", []) if parsed.flag("--ci").is_some() => {
+            if parsed.on != Selector::default() {
+                return Err("term dump --ci reads the CI, on no host and as no user".to_owned());
+            }
+            Command::Archived {
+                session: parsed.flag("--ci").unwrap_or_default().to_owned(),
+                rows,
+            }
+        }
+        ("dump", [terminal]) if parsed.flag("--ci").is_none() => Command::Dump {
             terminal: terminal_id(terminal)?,
-            rows: match parsed.flag("--rows") {
-                None => 0,
-                Some(rows) => rows
-                    .parse::<u64>()
-                    .map_err(|_| format!("--rows {rows:?} is no number"))?,
-            },
+            rows,
         },
-        ("dump", _) => return Err("term dump takes one terminal number".to_owned()),
+        ("dump", _) => {
+            return Err("term dump takes one terminal number, or --ci and a session".to_owned());
+        }
         ("send", [terminal, text]) => Command::Send {
             terminal: terminal_id(terminal)?,
             text: text.clone(),
@@ -110,12 +137,16 @@ pub fn run_term(args: &[String], state_dir: &Path) -> ExitCode {
         }
     };
     run("term", async move {
+        if let Command::Archived { session, rows } = command {
+            return archived(state_dir, &session, rows).await;
+        }
         let (hosts, reached) = Hosts::reach(state_dir, &on).await?;
         let answer = match command {
             Command::List => list(&hosts, &reached).await,
             Command::Dump { terminal, rows } => dump(&hosts, &reached, terminal, rows).await,
             Command::Send { terminal, text } => send(&hosts, &reached, terminal, text).await,
             Command::Spawn => spawn(&hosts, &reached).await,
+            Command::Archived { .. } => unreachable!("read from the CI above"),
         };
         hosts.shutdown().await;
         answer
@@ -198,7 +229,7 @@ async fn join(
     let dial = hosts
         .dial(reached, Service::Session(terminal), VIEW_PATH)
         .await?;
-    let mut view = View::join(
+    let view = View::join(
         hosts.runtime(),
         &dial,
         &terminal.to_string(),
@@ -209,6 +240,11 @@ async fn join(
     )
     .await
     .map_err(|e| format!("terminal {terminal}: {e}"))?;
+    restored(view).await
+}
+
+/// `view` and the restore it begins with.
+async fn restored(mut view: View) -> Result<(View, Down), String> {
     loop {
         match next(&mut view, STEP_WAIT, "restore").await? {
             restore @ Down::Restore { .. } => return Ok((view, restore)),
@@ -223,12 +259,43 @@ async fn dump(
     terminal: u64,
     wanted: u64,
 ) -> Result<String, String> {
-    let (mut view, restore) = join(hosts, reached, terminal, Access::View).await?;
+    let (view, restore) = join(hosts, reached, terminal, Access::View).await?;
+    text_of(view, restore, wanted).await
+}
+
+/// `term dump --ci <session>`: the CI's own viewer of one of its logs, as an
+/// editor joins it, on the CI `zeughaus.toml` names first.
+async fn archived(state_dir: &Path, session: &str, wanted: u64) -> Result<String, String> {
+    let client = Client::new(Link::resolve(None, state_dir));
+    let answer = async {
+        let (runtime, requester) = client.stream(VIEW_PATH).await?;
+        let view = View::join(
+            &runtime,
+            requester.as_ref(),
+            session,
+            Target::BASIC,
+            0,
+            None,
+            Access::View,
+        )
+        .await
+        .map_err(|e| format!("{session}: {e}"))?;
+        let (view, restore) = restored(view).await?;
+        text_of(view, restore, wanted).await
+    }
+    .await;
+    client.shutdown().await;
+    answer
+}
+
+/// The last `wanted` history rows of a joined session, then its screen, as
+/// plain text.
+async fn text_of(mut view: View, restore: Down, wanted: u64) -> Result<String, String> {
     let Down::Restore {
         bytes, dims, rows, ..
     } = restore
     else {
-        unreachable!("join answers the restore");
+        unreachable!("a joined view begins with its restore");
     };
     let mut lines = Vec::new();
     let mut start = rows.end.saturating_sub(wanted).max(rows.start);
@@ -377,12 +444,23 @@ mod tests {
             )
         );
         assert_eq!(parse(&args(&["spawn"])).unwrap().1, Command::Spawn);
+        assert_eq!(
+            parse(&args(&["dump", "--ci", "session-3", "--rows", "40"]))
+                .unwrap()
+                .1,
+            Command::Archived {
+                session: "session-3".into(),
+                rows: 40
+            }
+        );
         for bad in [
             &[][..],
             &["list", "x"][..],
             &["dump"][..],
             &["dump", "x"][..],
             &["dump", "3", "--rows", "many"][..],
+            &["dump", "3", "--ci", "session-3"][..],
+            &["dump", "--ci", "session-3", "--host", "home-b"][..],
             &["send", "3"][..],
             &["send", "3", "a", "b"][..],
             &["send", "3", "--rows", "1"][..],

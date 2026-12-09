@@ -284,6 +284,21 @@ impl Client {
         got
     }
 
+    /// A requester connected to the CI's `path` and the runtime it dials
+    /// on, for an exchange the caller speaks itself: a kraxn view of a log
+    /// the CI archived.
+    pub async fn stream(&self, path: &'static str) -> Result<(Runtime, Arc<Requester>), String> {
+        let (requester, _) = self.requester(path).await?;
+        let runtime = self
+            .state
+            .lock()
+            .await
+            .runtime
+            .clone()
+            .ok_or("the CI's runtime is gone")?;
+        Ok((runtime, requester))
+    }
+
     /// Closes the connections this client opened, so the CI sees it leave.
     pub async fn shutdown(&self) {
         let mut state = self.state.lock().await;

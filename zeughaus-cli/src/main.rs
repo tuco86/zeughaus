@@ -64,6 +64,7 @@ usage: zeughaus-cli [--state-dir <dir>] <subcommand>
        zeughaus-cli hosts
        zeughaus-cli term list [--host <host>] [--user <user>]
        zeughaus-cli term dump [--host <host>] [--user <user>] <n> [--rows <N>]
+       zeughaus-cli term dump --ci <session> [--rows <N>]
        zeughaus-cli term send [--host <host>] [--user <user>] <n> <text>
        zeughaus-cli term spawn [--host <host>] [--user <user>]
        zeughaus-cli maintain
