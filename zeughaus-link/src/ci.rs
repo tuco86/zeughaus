@@ -32,6 +32,16 @@ pub fn report_text(text: &str) -> &str {
     text[..text.floor_char_boundary(MAX_REPORT_BYTES)].trim_end()
 }
 
+/// `5m`, `3h`, `2d`: whole minutes below an hour, whole hours below a day,
+/// else whole days.
+pub fn age(seconds: u64) -> String {
+    match seconds {
+        0..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
+}
+
 /// The most comments one ticket takes; with [`MAX_COMMENT_BYTES`] a ticket
 /// with its texts still fits [`MAX_CI_REPLY_BYTES`].
 pub const MAX_COMMENTS: usize = 100;
@@ -1791,6 +1801,16 @@ impl CiReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ages_step_at_each_unit_boundary() {
+        assert_eq!(age(0), "0m");
+        assert_eq!(age(3599), "59m");
+        assert_eq!(age(3600), "1h");
+        assert_eq!(age(86_399), "23h");
+        assert_eq!(age(86_400), "1d");
+        assert_eq!(age(10 * 86_400), "10d");
+    }
 
     #[test]
     fn a_plan_is_titled_by_its_first_heading() {

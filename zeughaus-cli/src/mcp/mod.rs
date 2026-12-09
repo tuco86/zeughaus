@@ -40,6 +40,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::io::BufReader;
 use zeughaus_link::ci::{includes_named, plan_title, runs_on_named};
+use zeughaus_link::names::valid_name;
 use zeughaus_link::{
     AskQuestion, AskReply, CiReply, CiRequest, ClaimHolder, ClaimSubject, ClaimView, MachineView,
     Planner, RepoView, SessionView,
@@ -182,7 +183,7 @@ pub fn cli(args: &[String], state_dir: &Path) -> ExitCode {
     let command = match parse_ci(args) {
         Ok(command) => command,
         Err(e) => {
-            eprintln!("{e}\n{}", crate::cli::USAGE);
+            eprintln!("{e}\n{}", crate::USAGE);
             return ExitCode::from(EXIT_BAD_INPUT);
         }
     };
@@ -292,7 +293,7 @@ pub(crate) fn holder_of(
     terminal: Option<&str>,
     session: Option<&str>,
 ) -> Option<ClaimHolder> {
-    let runner = runner.filter(|name| crate::names::valid_name(name))?;
+    let runner = runner.filter(|name| valid_name(name))?;
     let terminal = terminal?.parse::<u64>().ok()?;
     Some(ClaimHolder {
         runner: runner.to_owned(),
@@ -424,7 +425,7 @@ fn parse_ci(args: &[String]) -> Result<CiCommand, String> {
                 }
             };
             let job = match rest.first() {
-                Some(job) if !crate::names::valid_name(job) => {
+                Some(job) if !valid_name(job) => {
                     return Err(format!("{job:?} is not a job name"));
                 }
                 job => job.map(|job| (*job).clone()),
@@ -445,7 +446,7 @@ fn parse_ci(args: &[String]) -> Result<CiCommand, String> {
                 Ok(number) if number >= 1 => number,
                 _ => return Err(format!("{number:?} is no pipeline number")),
             };
-            if !crate::names::valid_name(job) {
+            if !valid_name(job) {
                 return Err(format!("{job:?} is not a job name"));
             }
             Ok(CiCommand::Overdue {
@@ -764,7 +765,7 @@ async fn ci_answer(client: &Arc<Client>, command: CiCommand) -> Result<String, F
                 let all = read_docs(client, &repo).await.unwrap_or_default();
                 Ok(format!(
                     "{}\n",
-                    docs::doc_text(&doc, &all, crate::enlist::now_secs()).trim_end()
+                    docs::doc_text(&doc, &all, crate::now_secs()).trim_end()
                 ))
             }
         }
@@ -789,7 +790,7 @@ async fn ci_answer(client: &Arc<Client>, command: CiCommand) -> Result<String, F
                 match &doc.suggestion {
                     Some(suggestion) => Ok(format!(
                         "#{number} {}",
-                        docs::suggestion_text(suggestion, crate::enlist::now_secs())
+                        docs::suggestion_text(suggestion, crate::now_secs())
                     )),
                     None => Err(Failure::no_answer("the CI kept no suggestion".to_owned())),
                 }
@@ -810,7 +811,7 @@ async fn ci_answer(client: &Arc<Client>, command: CiCommand) -> Result<String, F
             // its file by canonical path, or an omp session id as given.
             let runner = std::env::var("ZEUGHAUS_RUNNER")
                 .ok()
-                .filter(|name| crate::names::valid_name(name));
+                .filter(|name| valid_name(name));
             let planner = runner.zip(omp_session).and_then(|(runner, session)| {
                 let omp_session = match std::fs::canonicalize(&session) {
                     Ok(file) if file.is_file() => file.to_string_lossy().into_owned(),

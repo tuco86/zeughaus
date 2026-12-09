@@ -57,8 +57,6 @@ tokio = { version = "1", features = [
     "net",
     # The enlist exchanges are tokio streams: frames and artifact bytes.
     "io-util",
-    # `mcp` speaks JSON-RPC on stdin and stdout.
-    "io-std",
     # Stopping drains: the signal that used to kill this process now holds it
     # and waits for the live runs.
     "signal",
@@ -70,11 +68,9 @@ base64 = "0.23"
 # Artifact sets leave and enter the runner by content: manifests, the blob
 # cache and its sweep.
 zeughaus-blobs.workspace = true
-# Release bundles and the self-update: the manifest and the updater live in
-# `zeughaus-update`; `release keygen` draws its seed from `ring` and writes
-# it as hex.
+# The self-update: the manifest and the updater live in `zeughaus-update`.
 zeughaus-update.workspace = true
-ring = "0.17"
+# A blob's content address in an artifact error.
 hex = "0.4"
 
 [target.'cfg(unix)'.dependencies]

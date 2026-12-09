@@ -16,6 +16,7 @@ members = [
     "zeughaus-link",
     "zeughaus-route",
     "zeughausd",
+    "zeughaus-cli",
     "zeughaus-ci",
     "zeughaus-blobs",
     "zeughaus-update",

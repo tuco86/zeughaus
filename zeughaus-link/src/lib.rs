@@ -32,9 +32,15 @@
 //! [`credentials`] is the part both ends must agree on before any of that: the
 //! files that hold the runner's identity and the client keys it trusts, and
 //! the endpoint file through which a local editor finds its runner.
+//!
+//! [`names`], [`files`], [`maintain`] and [`agents`] are what the worker and
+//! `zeughaus-cli` share on one host besides: the shape of a name, atomic
+//! files, `maintain.toml` with the records of its tasks, and the clones agent
+//! sessions work in.
 
 pub mod activity;
 pub mod advice;
+pub mod agents;
 pub mod ask;
 pub mod ci;
 pub mod credentials;
@@ -42,10 +48,13 @@ pub mod daemon;
 pub mod enlist;
 pub mod events;
 pub mod feed;
+pub mod files;
 #[cfg(feature = "tokio")]
 pub mod frame;
 pub mod graph;
+pub mod maintain;
 pub mod manual;
+pub mod names;
 pub mod projects;
 pub mod route;
 pub mod runs;

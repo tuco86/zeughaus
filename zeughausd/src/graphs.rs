@@ -501,7 +501,7 @@ impl GraphService {
         let mut failed = Vec::new();
         for (id, doc) in writes {
             let path = self.file_of(id);
-            if let Err(e) = crate::files::write_json(&path, &doc) {
+            if let Err(e) = zeughaus_link::files::write_json(&path, &doc) {
                 eprintln!("[graph] cannot write {}: {e}", path.display());
                 failed.push(id);
             }

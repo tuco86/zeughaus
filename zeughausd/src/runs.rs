@@ -34,7 +34,7 @@ pub struct RunActivity {
 pub const ACTIVITY_FILE: &str = "activity.json";
 
 pub fn write_activity(run_dir: &Path, activity: &RunActivity) -> Result<(), String> {
-    crate::files::write_json(&run_dir.join(ACTIVITY_FILE), activity)
+    zeughaus_link::files::write_json(&run_dir.join(ACTIVITY_FILE), activity)
 }
 
 pub fn read_activity(run_dir: &Path) -> Option<RunActivity> {

@@ -76,6 +76,14 @@ struct EditorFile {
     ci: Vec<String>,
 }
 
+/// The part of the worker's `enlist.toml` this process reads: the CI the
+/// worker enlists into. Not strict: the file is the worker's, which checks
+/// it.
+#[derive(Deserialize)]
+struct EnlistFile {
+    ci: Option<String>,
+}
+
 impl Link {
     /// The CI is `ci`, else `$ZEUGHAUS_CI` (an agent session's), else the
     /// first of `ci = [..]` in the state directory's `zeughaus.toml`, else
@@ -94,10 +102,12 @@ impl Link {
         let config = state_dir.join("zeughaus.toml");
         let url = match ci {
             Some(url) => url,
-            None => match first_ci(&config)? {
+            None => match read_toml::<EditorFile>(&config)?
+                .and_then(|file| file.ci.into_iter().next())
+            {
                 Some(url) => url,
-                None => crate::enlist::config::load(state_dir)?
-                    .map(|enlist| enlist.ci)
+                None => read_toml::<EnlistFile>(&state_dir.join("enlist.toml"))?
+                    .and_then(|file| file.ci)
                     .ok_or_else(|| {
                         format!("no CI configured: add ci = [..] to {}", config.display())
                     })?,
@@ -133,14 +143,16 @@ impl Link {
     }
 }
 
-fn first_ci(path: &Path) -> Result<Option<String>, String> {
+/// The TOML file at `path`; `None` when there is none.
+fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let file: EditorFile = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(file.ci.into_iter().next())
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// What is built on first use.
@@ -282,7 +294,7 @@ impl Client {
     /// The connected requester for `path`, made now if there is none.
     async fn requester(&self, path: &'static str) -> Result<(Arc<Requester>, String), String> {
         let link = self.link.as_ref().map_err(Clone::clone)?;
-        let url = crate::cli::url_of(&link.url, path)?;
+        let url = crate::endpoint::url_of(&link.url, path)?;
         // Held across the dial: two calls that both find nothing would dial
         // twice.
         let mut state = self.state.lock().await;
@@ -712,7 +724,7 @@ mod tests {
 
         /// A fake CI under `server`, admitting `client`, that answers an
         /// overview and refuses everything else. Built on a runtime of
-        /// its own, because a [`crate::transport::Transport`] keeps its port
+        /// its own, because a [`crate::sim::Endpoint`] keeps its port
         /// until the process exits and a restart needs the same one.
         struct FakeCi {
             runtime: Runtime,
@@ -731,7 +743,7 @@ mod tests {
                 let fingerprint = server.fingerprint().expect("fingerprint");
                 let trust =
                     Trust::by_address().and_pin(client.fingerprint().expect("client fingerprint"));
-                let runtime = Runtime::new(crate::transport::sim::config(net)).expect("runtime");
+                let runtime = Runtime::new(crate::sim::config(net)).expect("runtime");
                 let listener = runtime.listener();
                 let binding = listener
                     .bind_quic(bind, weida::ServerTls::new(server).require_client(trust))

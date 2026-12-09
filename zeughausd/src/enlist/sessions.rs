@@ -58,7 +58,7 @@ fn load(state_dir: &Path) -> Vec<Record> {
 }
 
 fn store(state_dir: &Path, records: &[Record]) {
-    if let Err(e) = crate::files::write_json(&path(state_dir), &records) {
+    if let Err(e) = zeughaus_link::files::write_json(&path(state_dir), &records) {
         eprintln!("[enlist] sessions: {e}");
     }
 }

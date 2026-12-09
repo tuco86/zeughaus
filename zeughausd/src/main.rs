@@ -13,27 +13,20 @@
 
 mod activity;
 mod agents;
-mod claude;
 mod cli;
 mod enlist;
 mod feed;
-mod files;
 mod graphs;
 mod image_lock;
 mod install;
 mod jobs;
 mod maintain;
-mod mcp;
 mod mux;
-mod names;
 mod proc;
 #[cfg(unix)]
 mod projects;
-mod release;
 mod runner;
 mod runs;
-#[cfg(unix)]
-mod tidy;
 mod timeout;
 mod transport;
 #[cfg(windows)]
@@ -113,11 +106,6 @@ fn main() -> ExitCode {
     }
     // The lock a container job's image build holds: a subcommand for the same reason as timeout.
     if let Some(code) = cli::image_lock(&std::env::args().skip(1).collect::<Vec<_>>()) {
-        return code;
-    }
-    // Making and checking release bundles: a subcommand for the same reason,
-    // and one that must not take the state directory's lock.
-    if let Some(code) = cli::release(&std::env::args().skip(1).collect::<Vec<_>>()) {
         return code;
     }
     // Every shell and job inherits the runner's environment, which may name

@@ -16,9 +16,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
+use zeughaus_link::names::valid_name;
+
 use super::run::safe_run;
 use super::{Executor, ci_dir, cleanup, lock, stage};
-use crate::names::valid_name;
 
 /// Where fetched sets wait for their job: a directory per consumer run and
 /// one per need in it.

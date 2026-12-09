@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use zeughaus_link::enlist::MAX_ADDRESSES;
-
-use crate::names::valid_name;
+use zeughaus_link::names::valid_name;
 
 pub const CONFIG_FILE: &str = "enlist.toml";
 

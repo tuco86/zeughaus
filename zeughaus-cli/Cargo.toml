@@ -1,0 +1,58 @@
+[package]
+name = "zeughaus-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The zeughaus command line: the CI and manual job runs as tools of an agent, questions to the CI from a script, the agent sessions a worker opens, and the signed release bundles"
+
+[dependencies]
+# The CI's `/ci`, `/manual` and `/state` exchanges, a worker's trigger and
+# hold, and what the worker shares on one host: names, files,
+# `maintain.toml` and the agent sessions' clones. The `tokio` feature adds
+# the frame helpers of an upload and a state download.
+zeughaus-link = { workspace = true, features = ["tokio"] }
+# The transport every one of those exchanges travels on.
+weida.workspace = true
+# A state download arrives as blobs by content and is materialized from
+# them.
+zeughaus-blobs.workspace = true
+# `release` makes and checks the bundles an updater reads, and `version`
+# answers with the build stamped into this binary; `release keygen` draws
+# its seed from `ring` and writes it as hex.
+zeughaus-update.workspace = true
+ring = "0.17"
+hex = "0.4"
+serde.workspace = true
+serde_json = "1"
+# The `ci = [..]` of the editor's `zeughaus.toml`, and the `ci` of the
+# worker's `enlist.toml`.
+toml.workspace = true
+tokio = { version = "1", features = [
+    "rt",
+    # `mcp` serves an agent's calls in parallel.
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "io-util",
+    # `mcp` speaks JSON-RPC on stdin and stdout.
+    "io-std",
+] }
+
+[target.'cfg(windows)'.dependencies]
+# Job objects: a plan or master session's process tree ends with the
+# session (`winjob`).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+# The client tests run against endpoints on weida's simulated network
+# (`weida::SimNet`), so no test opens a UDP socket.
+weida = { workspace = true, features = ["test-util"] }

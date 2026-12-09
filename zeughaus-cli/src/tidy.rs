@@ -27,9 +27,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use zeughaus_link::agents::{agent_root, checkout_of, master_dir, plan_clone_dir, work_root};
 use zeughaus_link::{CiReply, CiRequest, RepoDocsView, normalize_origin};
 
-use crate::agents::{SESSION_LOCK, checkout_of, master_dir, plan_clone_dir, work_root};
+use crate::agents::SESSION_LOCK;
 use crate::mcp::client::{Client, Link};
 
 /// How long a cargo `target/` may go without a build.
@@ -148,7 +149,7 @@ fn targets(origin: &str, state_dir: &Path, work: Option<&Path>) -> Vec<Target> {
             plan: None,
         });
     }
-    let agents = crate::agents::agent_root(state_dir);
+    let agents = agent_root(state_dir);
     let plan = plan_clone_dir(state_dir, origin).ok();
     if let Some(plan) = &plan
         && plan.join(".git").is_dir()

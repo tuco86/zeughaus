@@ -7399,6 +7399,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeughaus-cli"
+version = "0.3.0-dev"
+dependencies = [
+ "hex",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "weida",
+ "windows-sys 0.61.2",
+ "zeughaus-blobs",
+ "zeughaus-link",
+ "zeughaus-update",
+]
+
+[[package]]
 name = "zeughaus-core"
 version = "0.3.0-dev"
 dependencies = [
@@ -7460,6 +7477,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "weida",
  "zeughaus-core",
 ]
@@ -7787,7 +7805,6 @@ dependencies = [
  "base64 0.23.1",
  "hex",
  "libc",
- "ring",
  "serde",
  "serde_json",
  "tokio",

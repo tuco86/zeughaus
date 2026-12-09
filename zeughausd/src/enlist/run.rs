@@ -29,7 +29,9 @@ use zeughaus_link::enlist::{
     MAX_STATES, Place, RunEnd, SESSION_REQUEST_FILE, SessionRequest, StateOutcome, StateResult,
     StateSave, Upload, parse_run_id, run_id,
 };
+use zeughaus_link::files::{read_json, write_atomic, write_json};
 use zeughaus_link::manual::{MAX_MANUAL_DIRS, valid_dir_name};
+use zeughaus_link::names::valid_name;
 
 use super::cleanup;
 use super::launch::{self, Launch, Target};
@@ -38,8 +40,6 @@ use super::stage;
 use super::{
     Executor, RunCtl, artifacts_dir, assigned_dir, git, lock, mirror_dir, now_secs, work_dir,
 };
-use crate::files::{read_json, write_atomic, write_json};
-use crate::names::valid_name;
 
 /// How often a run's log is looked at for new bytes.
 const LOG_POLL: Duration = Duration::from_millis(200);

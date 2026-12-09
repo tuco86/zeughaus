@@ -18,9 +18,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ring::rand::{SecureRandom, SystemRandom};
+use zeughaus_link::files::write_atomic;
 use zeughaus_update::manifest::{self, Artifact, FORMAT, Manifest};
-
-use crate::files::write_atomic;
 
 /// The environment variable that holds the signing key's seed: 64 hex
 /// characters, as `keygen` writes them.

@@ -16,6 +16,7 @@ use zeughaus_link::ci::{
     LineSpan, MAX_LOG_CONTEXT, MAX_PIPELINES_PER_REQUEST, MAX_TIMING_LINES, TIMING_READ_BYTES,
 };
 use zeughaus_link::manual::{MAX_MANUAL_JOBS, RunReply};
+use zeughaus_link::names::valid_name;
 use zeughaus_link::{
     CiOverview, CiReply, CiRequest, ClaimHolder, ClaimSubject, DocKind, DocView, JobTiming,
     JobView, MachineView, OnboardSpec, PipelineView, StateView, TransferView,
@@ -26,7 +27,6 @@ use super::docs;
 use super::repo;
 use super::rpc::{ResourceError, Tools};
 use super::snapshot;
-use crate::names::valid_name;
 
 const INSTRUCTIONS: &str = "zeughaus is this person's CI: its runners are the machines they own. \
 run_jobs runs named jobs of the repository's pipeline (for example build-windows-amd64 and \
@@ -1348,7 +1348,7 @@ fn given_secs(expected_minutes: Option<u64>) -> Result<Option<u64>, String> {
 }
 
 fn now() -> u64 {
-    crate::enlist::now_secs()
+    crate::now_secs()
 }
 
 pub(crate) fn unexpected(reply: &CiReply) -> String {
@@ -2414,7 +2414,7 @@ mod tests {
 
     use crate::mcp::client::Link;
     use crate::mcp::{CiCommand, ci_answer};
-    use crate::transport::Transport;
+    use crate::sim::Endpoint;
 
     /// The omp plugin ports the late report of `ci overdue`; both are held
     /// to the same cases.
@@ -3219,7 +3219,7 @@ mod tests {
     /// with a pipeline that runs for `running_looks` looks, then ends as
     /// `outcome`.
     struct FakeCi {
-        _transport: Transport,
+        _endpoint: Endpoint,
         net: SimNet,
         client: Identity,
         url: String,
@@ -3228,19 +3228,19 @@ mod tests {
 
     async fn fake_ci(running_looks: u32, refuse: Option<&str>) -> FakeCi {
         let net = SimNet::new();
-        let (transport, client) = crate::transport::sim::transport(&net).await;
+        let (endpoint, client) = crate::sim::endpoint(&net).await;
         let seen = Arc::new(Seen::default());
-        let ci = transport.listener().replier(CI_PATH).expect("/ci");
+        let ci = endpoint.listener().replier(CI_PATH).expect("/ci");
         tokio::spawn(serve_ci(ci, Arc::clone(&seen), running_looks));
-        let manual = transport.listener().replier(MANUAL_PATH).expect("/manual");
+        let manual = endpoint.listener().replier(MANUAL_PATH).expect("/manual");
         tokio::spawn(serve_manual(
             manual,
             Arc::clone(&seen),
             refuse.map(str::to_owned),
         ));
         FakeCi {
-            url: transport.url().to_owned(),
-            _transport: transport,
+            url: endpoint.url().to_owned(),
+            _endpoint: endpoint,
             net,
             client,
             seen,
@@ -4066,7 +4066,7 @@ mod tests {
             std::fs::write(src.join("seeds/a"), b"first seed").unwrap();
             std::fs::write(src.join("log"), b"pipeline 1\npipeline 2\n").unwrap();
             let replier = ci
-                ._transport
+                ._endpoint
                 .listener()
                 .replier(zeughaus_link::STATE_PATH)
                 .expect("/state");

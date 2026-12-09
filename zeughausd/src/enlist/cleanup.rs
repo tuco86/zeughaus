@@ -281,7 +281,8 @@ pub fn prune_images(used: &HashSet<String>, record: &Path) {
         return;
     }
     // A missing or unreadable record is an empty one.
-    let mut last_used: BTreeMap<String, u64> = crate::files::read_json(record).unwrap_or_default();
+    let mut last_used: BTreeMap<String, u64> =
+        zeughaus_link::files::read_json(record).unwrap_or_default();
     let stale = stale_images(
         &String::from_utf8_lossy(&output.stdout),
         used,
@@ -302,7 +303,7 @@ pub fn prune_images(used: &HashSet<String>, record: &Path) {
             eprintln!("[enlist] removed image {tag}");
         }
     }
-    if let Err(e) = crate::files::write_json(record, &last_used) {
+    if let Err(e) = zeughaus_link::files::write_json(record, &last_used) {
         eprintln!("[enlist] images: {e}");
     }
     let prune: &[&str] = match engine {

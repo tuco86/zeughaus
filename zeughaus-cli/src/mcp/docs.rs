@@ -1,19 +1,10 @@
 //! Tickets as an agent and a script read them. Pure: the clock is an
 //! argument.
 
+use zeughaus_link::ci::age;
 use zeughaus_link::{
     DocState, DocView, LinkKind, TicketComment, TicketSuggestion, doc_groups, linked_from,
 };
-
-/// `5m`, `3h`, `2d`: whole minutes below an hour, whole hours below a day,
-/// else whole days.
-pub fn age(seconds: u64) -> String {
-    match seconds {
-        0..3600 => format!("{}m", seconds / 60),
-        3600..86_400 => format!("{}h", seconds / 3600),
-        _ => format!("{}d", seconds / 86_400),
-    }
-}
 
 /// The comments of a ticket as a Markdown section, or nothing without
 /// any:
@@ -244,16 +235,6 @@ mod tests {
             suggestion: None,
             report: None,
         }
-    }
-
-    #[test]
-    fn ages_step_at_each_unit_boundary() {
-        assert_eq!(age(0), "0m");
-        assert_eq!(age(3599), "59m");
-        assert_eq!(age(3600), "1h");
-        assert_eq!(age(86_399), "23h");
-        assert_eq!(age(86_400), "1d");
-        assert_eq!(age(10 * 86_400), "10d");
     }
 
     #[test]

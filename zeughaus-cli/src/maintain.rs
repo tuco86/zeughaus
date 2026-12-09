@@ -1,0 +1,119 @@
+//! `maintain`: the state of `<state-dir>/maintain.toml`'s tasks, one line
+//! each, from the records the worker writes when it runs them. It only reads
+//! files, so it runs beside a serving worker.
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use zeughaus_link::maintain::{self, Outcome};
+
+pub fn run(args: &[String], state_dir: &Path) -> ExitCode {
+    if !args.is_empty() {
+        eprintln!("[maintain] maintain takes no arguments\n{}", crate::USAGE);
+        return ExitCode::FAILURE;
+    }
+    match report(state_dir, crate::now_secs()) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("[maintain] {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// One line per task at `now`. An error is a `maintain.toml` that cannot be
+/// read or does not hold.
+fn report(state_dir: &Path, now: u64) -> Result<String, String> {
+    let Some(tasks) = maintain::load(state_dir)? else {
+        return Ok(format!(
+            "no tasks: {} does not exist",
+            state_dir.join(maintain::CONFIG_FILE).display()
+        ));
+    };
+    let mut lines = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        let mut line = format!("{}  every {} min  ", task.name, task.every_minutes);
+        match maintain::load_state(state_dir, &task.name) {
+            None => line.push_str("never"),
+            Some(state) => {
+                let status = state
+                    .outcome()
+                    .map_or_else(|| "running".to_owned(), Outcome::label);
+                line.push_str(&format!(
+                    "{status}  {} ago",
+                    age(now.saturating_sub(state.started))
+                ));
+                if let Some(run) = &state.run {
+                    line.push_str(&format!("  {run}"));
+                }
+            }
+        }
+        lines.push(line);
+    }
+    Ok(lines.join("\n"))
+}
+
+/// `5 s`, `3 min`, `2 h`, `4 d`.
+pub(crate) fn age(seconds: u64) -> String {
+    match seconds {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3_600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3_600),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tests that touch the filesystem, network, processes or real time: the
+    /// integration tier (`.config/nextest.toml`).
+    mod io {
+        use zeughaus_link::files;
+        use zeughaus_link::maintain::State;
+
+        use super::*;
+
+        fn state(started: u64) -> State {
+            State {
+                started,
+                finished: Some(started + 5),
+                code: Some(0),
+                killed: false,
+                run: Some("/runs/7".to_owned()),
+            }
+        }
+
+        #[test]
+        fn the_report_names_every_task() {
+            let dir =
+                std::env::temp_dir().join(format!("zeughaus-maintain-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            assert!(report(&dir, 0).unwrap().starts_with("no tasks"));
+            std::fs::write(
+                dir.join(maintain::CONFIG_FILE),
+                "[[task]]\nname = \"ok\"\ncommand = [\"a\"]\nevery_minutes = 5\n\
+             [[task]]\nname = \"bad\"\ncommand = [\"b\"]\nevery_minutes = 5\n\
+             [[task]]\nname = \"new\"\ncommand = [\"c\"]\nevery_minutes = 5\n",
+            )
+            .unwrap();
+            files::write_json(&maintain::state_path(&dir, "ok"), &state(1_000)).unwrap();
+            let mut failed = state(1_000);
+            failed.code = Some(3);
+            files::write_json(&maintain::state_path(&dir, "bad"), &failed).unwrap();
+            let text = report(&dir, 1_000 + 7_300).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines[0], "ok  every 5 min  ok  2 h ago  /runs/7");
+            assert_eq!(lines[1], "bad  every 5 min  exit 3  2 h ago  /runs/7");
+            assert_eq!(lines[2], "new  every 5 min  never");
+            std::fs::write(dir.join(maintain::CONFIG_FILE), "[[task]]\nname = \"x\"\n").unwrap();
+            assert!(report(&dir, 0).is_err());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

@@ -361,7 +361,7 @@ fn discover(state_dir: &Path) -> ProjectsReply {
             }
         }
     }
-    let local = crate::agents::work_root()
+    let local = zeughaus_link::agents::work_root()
         .map(|root| local_checkouts(&root))
         .unwrap_or_default();
     ProjectsReply {
@@ -404,7 +404,7 @@ pub async fn serve(replier: Replier, state_dir: PathBuf) {
                         &origin,
                         listed.as_ref(),
                         &config,
-                        crate::agents::work_root().as_deref(),
+                        zeughaus_link::agents::work_root().as_deref(),
                     )
                 })
                 .await
