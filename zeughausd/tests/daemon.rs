@@ -1,11 +1,11 @@
 //! The host daemon through the built binary, in user mode: it starts its
 //! user's worker, starts a terminal's shim as a run asks it to, masks the
 //! run's secrets in the log, answers the run's end, and routes a viewer to
-//! the shim and a client to the worker.
+//! the shim and a client to the worker. On unix over its socket, on Windows
+//! over its pipe.
 
 /// Tests that touch the filesystem, network, processes or real time: the
 /// integration tier (`.config/nextest.toml`).
-#[cfg(unix)]
 mod io {
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -28,16 +28,22 @@ mod io {
     struct Host {
         dir: PathBuf,
         daemon: Child,
+        /// Every daemon this host started: the roots of what to end.
+        #[cfg_attr(unix, allow(dead_code))]
+        started: Vec<u32>,
     }
 
     impl Drop for Host {
         fn drop(&mut self) {
+            // The worker and the shims run detached from the daemon, and a
+            // shim of a terminal nobody closed outlives a failed test.
+            #[cfg(windows)]
+            end_descendants(&self.started);
             let _ = self.daemon.kill();
             let _ = self.daemon.wait();
-            // The worker and the shims run detached from the daemon, and a
-            // shim of a terminal nobody closed outlives a failed test. Each
-            // names the directory in its arguments, percent-encoding leaves
-            // the name as it is, and no other process carries it.
+            // Each names the directory in its arguments, percent-encoding
+            // leaves the name as it is, and no other process carries it.
+            #[cfg(unix)]
             if let Some(name) = self.dir.file_name().and_then(|n| n.to_str()) {
                 let _ = Command::new("pkill").args(["-f", name]).status();
             }
@@ -45,20 +51,129 @@ mod io {
         }
     }
 
-    fn start(tag: &str) -> Host {
-        // Short: a unix socket path is at most 107 bytes.
-        let dir = PathBuf::from(format!("/tmp/zhd-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let daemon = Command::new(env!("CARGO_BIN_EXE_zeughausd"))
+    impl Host {
+        /// Restarts the daemon with its shims running: `SIGUSR1` makes a
+        /// unix daemon save and `exec` itself; on Windows, where the
+        /// service manager starts the service again, it is ended and
+        /// started again.
+        fn restart(&mut self) {
+            #[cfg(unix)]
+            assert!(
+                Command::new("kill")
+                    .args(["-USR1", &self.daemon.id().to_string()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            #[cfg(windows)]
+            {
+                self.daemon.kill().unwrap();
+                self.daemon.wait().unwrap();
+                self.daemon = daemon(&self.dir);
+                self.started.push(self.daemon.id());
+            }
+        }
+    }
+
+    /// Ends every process descended from `roots`, which are left alone: the
+    /// workers and shims the daemons started and what runs in them. A
+    /// process keeps its parent's id after the parent is gone.
+    #[cfg(windows)]
+    fn end_descendants(roots: &[u32]) {
+        use std::collections::BTreeSet;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+
+        // SAFETY: a snapshot of every process, closed below.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut parents = Vec::new();
+        // SAFETY: `entry` is sized as the walk requires.
+        let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+        while more {
+            parents.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        }
+        // SAFETY: the snapshot is closed once.
+        unsafe { CloseHandle(snapshot) };
+        let mut tree: BTreeSet<u32> = roots.iter().copied().collect();
+        loop {
+            let before = tree.len();
+            for (pid, parent) in &parents {
+                if tree.contains(parent) {
+                    tree.insert(*pid);
+                }
+            }
+            if tree.len() == before {
+                break;
+            }
+        }
+        for pid in tree.into_iter().filter(|pid| !roots.contains(pid)) {
+            // SAFETY: a process handle opened for terminating, closed once.
+            unsafe {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !process.is_null() {
+                    TerminateProcess(process, 1);
+                    CloseHandle(process);
+                }
+            }
+        }
+    }
+
+    /// A daemon serving the state directory `dir`, whose worker keeps its
+    /// state in `dir` too.
+    fn daemon(dir: &Path) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_zeughausd"))
             .args(["serve", "--state-dir"])
             .arg(dir.join("zeughausd"))
             // The worker's state directory is the user's, which this names.
-            .env("ZEUGHAUS_STATE_DIR", &dir)
+            .env("ZEUGHAUS_STATE_DIR", dir)
             .stdin(Stdio::null())
             .spawn()
-            .expect("start the daemon");
-        Host { dir, daemon }
+            .expect("start the daemon")
+    }
+
+    fn start(tag: &str) -> Host {
+        // Short: a unix socket path is at most 107 bytes.
+        #[cfg(unix)]
+        let dir = PathBuf::from(format!("/tmp/zhd-{tag}-{}", std::process::id()));
+        #[cfg(windows)]
+        let dir = std::env::temp_dir().join(format!("zhd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = daemon(&dir);
+        Host {
+            started: vec![daemon.id()],
+            dir,
+            daemon,
+        }
+    }
+
+    /// A shell command line as the platform's shell takes it.
+    fn shell(script: &str) -> (String, Vec<String>) {
+        #[cfg(unix)]
+        return (
+            "/bin/sh".to_owned(),
+            vec!["-c".to_owned(), script.to_owned()],
+        );
+        #[cfg(windows)]
+        return (
+            "cmd.exe".to_owned(),
+            vec!["/d".to_owned(), "/c".to_owned(), script.to_owned()],
+        );
     }
 
     fn local_info(dir: &Path) -> LocalInfo {
@@ -166,18 +281,23 @@ mod io {
     /// shim outlives it, parks again and is the same terminal afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_terminal_outlives_the_daemons_restart() {
-        let host = start("restart");
+        let mut host = start("restart");
         let info = local_info(&host.dir);
         let runtime = Runtime::new(RuntimeConfig::default()).unwrap();
         let requester = connect(&runtime, &info).await;
+        let (program, args) = if cfg!(windows) {
+            shell("echo before-restart& ping -n 60 127.0.0.1 >nul")
+        } else {
+            shell("echo before-restart; sleep 60")
+        };
         let SpawnReply { terminal } = call(
             &requester,
             DAEMON_SPAWN_PATH,
             &SpawnRequest {
                 kind: ActivityKind::Job,
                 label: "long".to_owned(),
-                program: "/bin/sh".to_owned(),
-                args: vec!["-c".to_owned(), "echo before-restart; sleep 60".to_owned()],
+                program,
+                args,
                 cwd: None,
                 env: Vec::new(),
                 cols: 80,
@@ -200,14 +320,7 @@ mod io {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        let pid = host.daemon.id().to_string();
-        assert!(
-            Command::new("kill")
-                .args(["-USR1", &pid])
-                .status()
-                .unwrap()
-                .success()
-        );
+        host.restart();
         let requester = connect(&runtime, &info).await;
         let deadline = Instant::now() + Duration::from_secs(20);
         let after = loop {
@@ -256,14 +369,19 @@ mod io {
         let runtime = Runtime::new(RuntimeConfig::default()).unwrap();
         let requester = connect(&runtime, &info).await;
 
+        let (program, args) = if cfg!(windows) {
+            shell("echo x %S% y& exit 3")
+        } else {
+            shell("echo \"x $S y\"; exit 3")
+        };
         let SpawnReply { terminal } = call(
             &requester,
             DAEMON_SPAWN_PATH,
             &SpawnRequest {
                 kind: ActivityKind::Job,
                 label: "e2e".to_owned(),
-                program: "/bin/sh".to_owned(),
-                args: vec!["-c".to_owned(), "echo \"x $S y\"; exit 3".to_owned()],
+                program,
+                args,
                 cwd: None,
                 env: vec![("S".to_owned(), "s3cr3t-value".to_owned())],
                 cols: 80,
