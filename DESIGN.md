@@ -869,9 +869,10 @@ the node would have, then writes `exit` and copies the artifacts
 old process, so its `ok`/`failed` pins do not fire for an adopted run;
 adopted runs count as live for a drain.
 
-**One process per state directory.** A worker holds an exclusive `flock` on
-`<state-dir>/runner.lock` (with its pid in it; Unix) and refuses to start
-when another holds it: both would run the same graphs and adopt the same
+**One process per state directory.** A worker holds an exclusive lock on
+`<state-dir>/runner.lock` (with its pid in it) and refuses to start when
+another holds it: both would run the same graphs and adopt the same runs, and
+a Windows service that restarts starts a worker while the one before still
 runs. A daemon holds `zeughausd.lock` of its state directory the same way:
 a second one would take the first one's shims. The files are close-on-exec,
 so a restart's `exec` releases them to the new image. Arguments a mode does
