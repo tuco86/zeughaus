@@ -90,11 +90,7 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
 /// The daemon's socket on this machine: the system daemon's, else the one of
 /// this user's own daemon.
 fn local_socket(state_dir: &Path) -> Result<String, String> {
-    let candidates = [
-        PathBuf::from("/var/lib/zeughausd/local.json"),
-        state_dir.join("zeughausd").join("local.json"),
-    ];
-    candidates
+    zeughaus_route::client::local_json_candidates(state_dir)
         .iter()
         .find_map(|path| {
             let text = std::fs::read(path).ok()?;

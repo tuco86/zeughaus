@@ -236,20 +236,9 @@ impl SourceFiles {
     }
 }
 
-/// Where a daemon of this machine writes `local.json`, in the order they
-/// are taken: the system daemon's state directory, then the one a user
-/// daemon keeps under this user's state directory.
-fn local_candidates(dir: &Path) -> Vec<PathBuf> {
-    vec![
-        #[cfg(unix)]
-        PathBuf::from("/var/lib/zeughausd/local.json"),
-        dir.join("zeughausd").join("local.json"),
-    ]
-}
-
 /// Every file the lists are read from.
 fn watched(dir: &Path) -> Vec<PathBuf> {
-    let mut paths = local_candidates(dir);
+    let mut paths = zeughaus_route::client::local_json_candidates(dir).to_vec();
     paths.push(dir.join(CONFIG));
     paths
 }
@@ -275,7 +264,7 @@ fn read_sources(dir: &Path) -> Sources {
 
 /// This machine's daemon, from the first `local.json` that reads.
 fn read_local(dir: &Path) -> Option<LocalInfo> {
-    for path in local_candidates(dir) {
+    for path in zeughaus_route::client::local_json_candidates(dir) {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

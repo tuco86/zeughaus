@@ -8,6 +8,9 @@
 //! take the direct route once one connects.
 
 use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,6 +33,58 @@ pub struct LocalInfo {
     pub alias: String,
     /// `weida+unix://<percent-encoded path>/` (a pipe URL on Windows).
     pub socket: String,
+}
+
+/// The file a host's daemon writes [`LocalInfo`] to, in its state
+/// directory.
+pub const LOCAL_JSON: &str = "local.json";
+
+/// The Windows service the system daemon runs as by default; it also names
+/// the service's pipe and its state directory under `%ProgramData%`.
+pub const SERVICE: &str = "zeughausd";
+
+/// Where this machine's system daemon keeps its state: the root daemon's
+/// `/var/lib/zeughausd`, on Windows the service's `%ProgramData%\zeughausd`.
+pub fn system_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    return service_state_dir(SERVICE);
+    #[cfg(not(windows))]
+    return PathBuf::from("/var/lib/zeughausd");
+}
+
+/// The state directory of the Windows service `service`.
+#[cfg(windows)]
+pub fn service_state_dir(service: &str) -> PathBuf {
+    program_data().join(service)
+}
+
+/// `%ProgramData%`.
+#[cfg(windows)]
+pub fn program_data() -> PathBuf {
+    program_data_in(std::env::var_os("ProgramData"))
+}
+
+/// [`program_data`] for the variable's value: `C:\ProgramData` when it is
+/// unset or empty.
+#[cfg(windows)]
+fn program_data_in(value: Option<OsString>) -> PathBuf {
+    value
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
+}
+
+/// Where a daemon of this machine writes `local.json`, in the order a client
+/// takes them: the system daemon's, then the one a daemon of this user keeps
+/// under the user's `state_dir`.
+pub fn local_json_candidates(state_dir: &Path) -> [PathBuf; 2] {
+    local_json_in(&system_state_dir(), state_dir)
+}
+
+fn local_json_in(system: &Path, state_dir: &Path) -> [PathBuf; 2] {
+    [
+        system.join(LOCAL_JSON),
+        state_dir.join("zeughausd").join(LOCAL_JSON),
+    ]
 }
 
 /// A host as a CI's overview lists it.
@@ -351,6 +406,35 @@ mod tests {
             }
             .describe(),
             "ci weida://sha256:cd@10.77.0.2:7450"
+        );
+    }
+
+    #[test]
+    fn the_system_daemons_local_json_is_taken_before_the_users_own() {
+        let state = Path::new("state");
+        let [system, user] = local_json_in(Path::new("system"), state);
+        assert_eq!(system, Path::new("system").join("local.json"));
+        assert_eq!(user, state.join("zeughausd").join("local.json"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_system_daemon_is_the_root_daemon_outside_windows() {
+        let [system, _] = local_json_candidates(Path::new("/home/u/.local/state/zeughaus"));
+        assert_eq!(system, Path::new("/var/lib/zeughausd/local.json"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_system_daemon_on_windows_is_the_service_under_program_data() {
+        assert_eq!(
+            program_data_in(Some(r"D:\Data".into())).join(SERVICE),
+            Path::new(r"D:\Data\zeughausd")
+        );
+        assert_eq!(program_data_in(None), Path::new(r"C:\ProgramData"));
+        assert_eq!(
+            program_data_in(Some("".into())),
+            Path::new(r"C:\ProgramData")
         );
     }
 }

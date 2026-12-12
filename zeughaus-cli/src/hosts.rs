@@ -18,7 +18,7 @@
 //! route as `local <socket>`, `direct <address>`, `ci <url>`, or `-` for a
 //! host no route reaches now.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,17 +156,6 @@ struct Sources {
     ci: Vec<String>,
 }
 
-/// Where a daemon of this machine writes `local.json`, in the order they
-/// are taken: the system daemon's state directory, then the one a user
-/// daemon keeps under this user's state directory.
-fn local_candidates(state_dir: &Path) -> Vec<PathBuf> {
-    let user = state_dir.join("zeughausd").join("local.json");
-    #[cfg(unix)]
-    return vec![PathBuf::from("/var/lib/zeughausd/local.json"), user];
-    #[cfg(not(unix))]
-    return vec![user];
-}
-
 /// A fingerprint in the one spelling every list of hosts is compared in.
 fn fingerprint(text: &str) -> Option<String> {
     text.parse::<weida::Fingerprint>()
@@ -184,7 +173,7 @@ fn parse_local(text: &str) -> Result<LocalInfo, String> {
 
 /// This machine's daemon, from the first `local.json` that reads.
 fn read_local(state_dir: &Path) -> Option<LocalInfo> {
-    for path in local_candidates(state_dir) {
+    for path in zeughaus_route::client::local_json_candidates(state_dir) {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
