@@ -1,17 +1,17 @@
 # Installs the latest build of a release channel on a Windows host, once;
-# every later update comes from the installed daemon itself.
-# deploy/setup-windows.sh copies this into $Root\src and runs it over ssh as
-# the daemon's account.
+# every later update comes from the installed service itself.
+# deploy/setup-windows.sh copies this into C:\zeughaus\src and runs it over
+# ssh as an administrator.
 #
 #   1. the build number from <Url>/<Channel>/latest, SHA256SUMS of that
 #      build, and the windows-amd64 archive checked against its line;
 #   2. the archive unpacked into a temporary directory (tar.exe reads zip);
-#   3. the boot task, its wrapper and the daemon stopped;
-#   4. `zeughausd.exe install windows` of the unpacked build: zeughausd,
-#      zeughaus-cli and the editor into $Root\bin, update.toml and
-#      install.toml in the daemon's $Root\state\zeughausd, maintain.toml in
-#      the worker's $Root\state;
-#   5. the boot task started, and a wait for the daemon's local.json.
+#   3. `zeughausd.exe install windows` of the unpacked build: zeughausd,
+#      zeughaus-cli and the editor into C:\Program Files\zeughaus,
+#      update.toml, install.toml and share\maintain.toml in the service's
+#      %ProgramData%\<Service>, the service registered or updated, and
+#      started, or stopped and started again;
+#   4. a wait for the service's local.json.
 #
 # This is the only download that is not checked against a signature: it
 # trusts HTTPS to our own host. Every later update is checked against the
@@ -19,7 +19,7 @@
 param(
     [string]$Channel = 'dev',
     [string]$Url = 'https://zeughaus.doodleshnookie.net/updates',
-    [string]$Root = 'C:\zeughaus'
+    [string]$Service = 'zeughausd'
 )
 $ErrorActionPreference = 'Stop'
 # Windows PowerShell 5.1 negotiates TLS 1.0 by default.
@@ -53,8 +53,7 @@ function Get-Text([string]$Uri) {
     return $content
 }
 
-$bin = Join-Path $Root 'bin'
-$exe = Join-Path $bin 'zeughausd.exe'
+$state = Join-Path $env:ProgramData $Service
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zeughaus-bootstrap-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
@@ -92,27 +91,11 @@ try {
         throw "the archive has no $new"
     }
 
-    # The boot task's wrapper starts the daemon again whenever it exits, so
-    # the wrapper goes first; then the daemon, found by its path.
-    Write-Host '[deploy] stopping the daemon'
-    Stop-ScheduledTask -TaskName 'zeughausd'
-    Get-CimInstance Win32_Process -Filter "Name = 'cmd.exe'" |
-        Where-Object { $_.CommandLine -like '*\bin\zeughausd.cmd*' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Get-Process -Name 'zeughausd' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $exe } |
-        ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit(30000) | Out-Null }
-
-    # The account's state directory, as the boot task's wrapper sets it: the
-    # daemon's is its zeughausd\, the worker's the directory itself.
-    $env:ZEUGHAUS_STATE_DIR = Join-Path $Root 'state'
-    Run $new @('install', 'windows', '--bin-dir', $bin, '--channel', $Channel)
-
-    # The daemon writes local.json anew at every start, once it is bound.
-    Write-Host '[deploy] starting the daemon'
-    $local = Join-Path $Root 'state\zeughausd\local.json'
+    # The service writes local.json anew at every start, once it is bound.
+    $local = Join-Path $state 'local.json'
     $before = if (Test-Path $local) { (Get-Item $local).LastWriteTimeUtc } else { [DateTime]::MinValue }
-    Start-ScheduledTask -TaskName 'zeughausd'
+    Run $new @('install', 'windows', '--channel', $Channel, '--service', $Service)
+
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
         if ((Test-Path $local) -and (Get-Item $local).LastWriteTimeUtc -gt $before) {
@@ -121,7 +104,7 @@ try {
         }
         Start-Sleep -Seconds 1
     }
-    Write-Host "[deploy] the daemon did not come up; see $(Join-Path $Root 'state\zeughausd.log')"
+    Write-Host "[deploy] the service did not come up; see $(Join-Path $state 'zeughausd.log')"
     exit 1
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
