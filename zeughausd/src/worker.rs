@@ -129,14 +129,17 @@ fn serve(args: Args, state_dir: &Path) -> Result<ExitCode, String> {
 
     // Windows ends no child with its parent: what this worker starts itself
     // (git, container engines, VMs) is in a job that ends with the process.
+    // The job holds this process too, so its handle stays open until the
+    // process ends: a drop on an early return would end the worker before
+    // it says why, and with exit code 0.
     #[cfg(windows)]
-    let _children = crate::winjob::Job::kill_on_close()
-        .and_then(|job| job.assign_self().map(|()| job))
-        .map_err(|e| eprintln!("[worker] children will outlive this process: {e}"))
-        .ok();
-    // Held for the life of the process, released by `exec` (the file is
-    // close-on-exec) and taken again by the image that replaces it.
-    #[cfg(unix)]
+    if let Err(e) = crate::winjob::Job::kill_on_close()
+        .and_then(|job| job.assign_self().map(|()| std::mem::forget(job)))
+    {
+        eprintln!("[worker] children will outlive this process: {e}");
+    }
+    // Held for the life of the process; on unix released by `exec` (the
+    // file is close-on-exec) and taken again by the image that replaces it.
     let _state_lock = lock_state_dir(state_dir)?;
     // A malformed `enlist.toml` is refused before anything is served: a
     // worker that silently stays out of the CI would leave its jobs waiting.
@@ -561,11 +564,10 @@ fn restart(_exe: &Path) {
 
 /// Takes `<state-dir>/runner.lock`, or says which process holds it: two
 /// workers on one state directory would run the same graphs and adopt the
-/// same runs.
-#[cfg(unix)]
+/// same runs. A Windows service that restarts starts a worker while the one
+/// before still runs and parks again.
 fn lock_state_dir(state_dir: &Path) -> Result<std::fs::File, String> {
     use std::io::{Read, Seek, Write};
-    use std::os::fd::AsRawFd;
 
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("cannot create {}: {e}", state_dir.display()))?;
@@ -577,19 +579,24 @@ fn lock_state_dir(state_dir: &Path) -> Result<std::fs::File, String> {
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    // SAFETY: flock on a descriptor this function owns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(format!("cannot lock {}: {err}", path.display()));
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut holder = String::new();
+            // Windows refuses to read what another process holds locked.
+            let _ = file.read_to_string(&mut holder);
+            let holder = match holder.trim() {
+                "" => String::new(),
+                pid => format!(" (pid {pid})"),
+            };
+            return Err(format!(
+                "another worker{holder} serves {}",
+                state_dir.display()
+            ));
         }
-        let mut holder = String::new();
-        let _ = file.read_to_string(&mut holder);
-        return Err(format!(
-            "another worker (pid {}) serves {}",
-            holder.trim(),
-            state_dir.display()
-        ));
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(format!("cannot lock {}: {e}", path.display()));
+        }
     }
     let _ = file.set_len(0);
     let _ = file.rewind();
