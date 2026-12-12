@@ -6,13 +6,13 @@
 //! `zeughaus-cli`'s.
 //!
 //! ```text
-//! zeughausd serve [--state-dir <dir>] [--config <file>]
+//! zeughausd serve [--state-dir <dir>] [--config <file>] [--service <name>]
 //! zeughausd worker [--state-dir <dir>] [--connect <socket>] [--keep-runs <n>]
 //! zeughausd timeout <seconds> -- <program> [args..]
 //! zeughausd image-lock <file> -- <program> [args..]
 //! zeughausd version
 //! zeughausd update status|rollback
-//! zeughausd install <system|desktop|macos|windows> [--channel <c>] [--bin-dir <dir>] [--from <dir>] [--no-service]
+//! zeughausd install <system|desktop|macos|windows> [--channel <c>] [--bin-dir <dir>] [--from <dir>] [--service <name>] [--no-service]
 //! ```
 
 use std::path::Path;
@@ -22,13 +22,13 @@ use std::process::ExitCode;
 /// second worker on the same state directory would run the first one's
 /// graphs.
 pub(crate) const USAGE: &str = "\
-usage: zeughausd serve [--state-dir <dir>] [--config <file>]
+usage: zeughausd serve [--state-dir <dir>] [--config <file>] [--service <name>]
        zeughausd worker [--state-dir <dir>] [--connect <socket>] [--keep-runs <n>]
        zeughausd timeout <seconds> -- <program> [args..]
        zeughausd image-lock <file> -- <program> [args..]
        zeughausd version
        zeughausd update status|rollback
-       zeughausd install <system|desktop|macos|windows> [--channel <c>] [--bin-dir <dir>] [--from <dir>] [--no-service]";
+       zeughausd install <system|desktop|macos|windows> [--channel <c>] [--bin-dir <dir>] [--from <dir>] [--service <name>] [--no-service]";
 
 /// Runs the subcommand `args` name.
 ///
@@ -48,12 +48,11 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The daemon follows the release channel and owns the install; a worker
-    // keeps its user's own state directory.
-    let daemon_dir = explicit
+    // The installed daemon follows the release channel and owns the
+    // install; a worker keeps its user's own state directory.
+    let worker_dir = explicit
         .clone()
-        .unwrap_or_else(|| crate::daemon::default_state_dir(crate::daemon::users::is_root()));
-    let worker_dir = explicit.unwrap_or_else(zeughaus_link::credentials::state_dir);
+        .unwrap_or_else(zeughaus_link::credentials::state_dir);
     let mut positional: Vec<String> = Vec::with_capacity(args.len());
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -74,8 +73,11 @@ pub fn run(args: &[String]) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        Some("update") => update(&positional[1..], &daemon_dir),
-        Some("install") => match crate::install::run(&positional[1..], &daemon_dir) {
+        Some("update") => update(
+            &positional[1..],
+            &explicit.unwrap_or_else(crate::daemon::installed_state_dir),
+        ),
+        Some("install") => match crate::install::run(&positional[1..], explicit.as_deref()) {
             Ok(line) => {
                 println!("{line}");
                 ExitCode::SUCCESS

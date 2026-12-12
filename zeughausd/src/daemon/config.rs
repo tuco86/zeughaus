@@ -14,9 +14,9 @@
 //! access = "control"                      # "control" or "view"
 //! ```
 //!
-//! Every user named must exist. A daemon that does not run as root (and
-//! every daemon on macOS and Windows) serves its own user only, so only that
-//! user may be named.
+//! Every user named must exist. A daemon that runs as neither root nor the
+//! Windows service (and every daemon on macOS) serves its own user only, so
+//! only that user may be named.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;

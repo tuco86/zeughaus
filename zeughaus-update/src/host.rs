@@ -246,7 +246,7 @@ pub fn restart_hint(profile: Option<&str>) -> &'static str {
         Some("desktop") => "systemctl --user reload zeughausd",
         Some("system") => "sudo systemctl reload zeughausd",
         Some("macos") => "launchctl kill SIGUSR1 gui/$(id -u)/net.doodleshnookie.zeughausd",
-        Some("windows") => "schtasks /End /TN zeughausd && schtasks /Run /TN zeughausd",
+        Some("windows") => "sc.exe stop zeughausd && sc.exe start zeughausd",
         Some("ci") => "sudo systemctl --user -M zeughaus-ci@ restart zeughaus-ci",
         _ => "restart it",
     }

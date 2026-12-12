@@ -116,8 +116,9 @@ pub struct Forward {
 pub enum Caller {
     /// A peer's client key, by fingerprint.
     Key(String),
-    /// A process of the host, by its Unix user id.
-    Local { uid: u32 },
+    /// A process of the host, by the served user its kernel-proven uid or
+    /// account SID resolved to at the daemon's front.
+    Local { user: String },
     /// A CI, by fingerprint, for the client key it forwards, or for itself.
     Ci {
         ci: String,
@@ -240,7 +241,9 @@ mod tests {
         }
         for caller in [
             Caller::Key("sha256:01".into()),
-            Caller::Local { uid: 1000 },
+            Caller::Local {
+                user: "hannes".into(),
+            },
             Caller::Ci {
                 ci: "sha256:02".into(),
                 on_behalf: Some("sha256:03".into()),

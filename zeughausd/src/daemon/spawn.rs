@@ -10,31 +10,69 @@
 //! - **direct** (root without systemd, or when the user's manager does not
 //!   answer): fork, a session of its own, the user's groups, gid and uid,
 //!   their home, a clean environment, a second fork, exec.
-//! - **plain** (a daemon that runs as its user): the same forks without
-//!   changing user, with the daemon's environment.
+//! - **service** (the Windows service, as LocalSystem): the user's logon
+//!   (`logon`), made at their first start and kept; the process writes its
+//!   errors to `zeughausd.log` in the user's state directory, which a
+//!   worker's start moves aside beyond 10 MB.
+//! - **plain** (a daemon that runs as its user): on unix the same forks
+//!   without changing user, with the daemon's environment; on Windows a
+//!   detached process.
 
+#[cfg(windows)]
+use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::Arc;
+use std::sync::{Mutex, PoisonError};
 
+#[cfg(windows)]
+use super::logon::Session;
 use super::users::User;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
+    #[cfg(unix)]
     Systemd,
+    #[cfg(unix)]
     Direct,
     Plain,
+    #[cfg(windows)]
+    Service,
 }
 
 impl How {
     /// What this host offers this process.
     pub fn detect(root: bool) -> How {
-        match root {
+        #[cfg(unix)]
+        return match root {
             true if Path::new("/run/systemd/system").exists() => How::Systemd,
             true => How::Direct,
             false => How::Plain,
+        };
+        #[cfg(windows)]
+        return if root { How::Service } else { How::Plain };
+    }
+}
+
+/// What a started process is to its user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Worker,
+    /// The shim of a terminal.
+    Shim(u64),
+}
+
+impl Role {
+    /// The unit it runs in where units are used.
+    #[cfg(unix)]
+    pub fn unit(self) -> String {
+        match self {
+            Role::Worker => "zeughaus-worker".to_owned(),
+            Role::Shim(terminal) => format!("zeughaus-shim-{terminal}"),
         }
     }
 }
@@ -43,7 +81,11 @@ pub struct Spawner {
     exe: PathBuf,
     how: How,
     /// Users whose systemd manager was found unavailable, said once each.
+    #[cfg(unix)]
     unmanaged: Mutex<BTreeSet<String>>,
+    /// The served users' logons, by name.
+    #[cfg(windows)]
+    sessions: Mutex<BTreeMap<String, Arc<Session>>>,
 }
 
 impl Spawner {
@@ -51,22 +93,25 @@ impl Spawner {
         Spawner {
             exe,
             how,
+            #[cfg(unix)]
             unmanaged: Mutex::new(BTreeSet::new()),
+            #[cfg(windows)]
+            sessions: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Starts this binary with `args` as `user`, in unit `unit` where units
-    /// are used. Returns once the process runs; the daemon does not wait for
-    /// it.
-    pub fn spawn_as(&self, user: &User, args: &[OsString], unit: &str) -> Result<(), String> {
-        if self.how == How::Systemd {
-            match self.systemd(user, args, unit) {
-                Ok(()) => return Ok(()),
+    /// Starts this binary with `args` as `user`, in `role`. Returns once the
+    /// process runs; the daemon does not wait for it.
+    pub fn spawn_as(&self, user: &User, args: &[OsString], role: Role) -> Result<(), String> {
+        match self.how {
+            #[cfg(unix)]
+            How::Systemd => match self.systemd(user, args, &role.unit()) {
+                Ok(()) => Ok(()),
                 Err(e) => {
                     let first = self
                         .unmanaged
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .insert(user.name.clone());
                     if first {
                         eprintln!(
@@ -74,14 +119,45 @@ impl Spawner {
                             user.name
                         );
                     }
+                    self.detached(user, args, true)
                 }
-            }
+            },
+            #[cfg(unix)]
+            How::Direct => self.detached(user, args, true),
+            How::Plain => self.detached(user, args, false),
+            #[cfg(windows)]
+            How::Service => self.as_service(user, args, role),
         }
-        self.detached(user, args, self.how != How::Plain)
+    }
+
+    /// The logon of `user`, made at the first call for them and kept.
+    #[cfg(windows)]
+    pub fn session(&self, user: &User) -> Result<Arc<Session>, String> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(session) = sessions.get(&user.name) {
+            return Ok(Arc::clone(session));
+        }
+        let session = Arc::new(Session::open(user)?);
+        sessions.insert(user.name.clone(), Arc::clone(&session));
+        Ok(session)
+    }
+
+    /// Starts the process through the user's logon, its errors going to the
+    /// log in their state directory.
+    #[cfg(windows)]
+    fn as_service(&self, user: &User, args: &[OsString], role: Role) -> Result<(), String> {
+        let session = self.session(user)?;
+        let log = session.state_dir.join(super::log::LOG);
+        if role == Role::Worker {
+            super::log::rotate(&log);
+        }
+        let stderr = super::log::open(&log)?;
+        session.spawn(&self.exe, args, &stderr)
     }
 
     /// A transient unit of the user's manager: through the machine
     /// interface, else through `runuser` with the user's bus.
+    #[cfg(unix)]
     fn systemd(&self, user: &User, args: &[OsString], unit: &str) -> Result<(), String> {
         let tail = |command: &mut Command| {
             command
@@ -193,6 +269,7 @@ impl Spawner {
         Ok(())
     }
 
+    /// A process of the daemon's own user, in a process group of its own.
     #[cfg(windows)]
     fn detached(&self, _user: &User, args: &[OsString], _switch: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
@@ -218,6 +295,7 @@ impl Spawner {
     }
 }
 
+#[cfg(unix)]
 fn run(mut command: Command) -> Result<(), String> {
     let output = command
         .stdin(Stdio::null())
@@ -258,11 +336,3 @@ pub fn worker_args(socket: &str, state_dir: &Path) -> Vec<OsString> {
     args.push(state_dir.as_os_str().to_owned());
     args
 }
-
-/// The unit a terminal's shim runs in.
-pub fn shim_unit(terminal: u64) -> String {
-    format!("zeughaus-shim-{terminal}")
-}
-
-/// The unit a user's worker runs in.
-pub const WORKER_UNIT: &str = "zeughaus-worker";

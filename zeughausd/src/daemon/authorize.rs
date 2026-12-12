@@ -28,10 +28,9 @@ pub fn authorize(
     user: &str,
     service: Service,
     path: &str,
-    uid_of: impl Fn(&str) -> Option<u32>,
 ) -> Option<Access> {
-    if let Caller::Local { uid } = caller {
-        return (uid_of(user) == Some(*uid)).then_some(Access::Control);
+    if let Caller::Local { user: own } = caller {
+        return (own == user).then_some(Access::Control);
     }
     if is_local_api(path) {
         return None;
@@ -89,21 +88,15 @@ access = "view"
         parse(&text, &Mode::Root, |_| true).unwrap()
     }
 
-    fn uid(user: &str) -> Option<u32> {
-        match user {
-            "hannes" => Some(1000),
-            "zeughaus" => Some(1001),
-            _ => None,
-        }
-    }
-
     fn check(caller: Caller, user: &str, service: Service, path: &str) -> Option<Access> {
-        authorize(&config(), &caller, user, service, path, uid)
+        authorize(&config(), &caller, user, service, path)
     }
 
     #[test]
     fn a_local_process_controls_its_own_user_only() {
-        let local = Caller::Local { uid: 1000 };
+        let local = Caller::Local {
+            user: "hannes".into(),
+        };
         assert_eq!(
             check(local.clone(), "hannes", Service::Session(3), "/kraxn/view"),
             Some(Access::Control)

@@ -3,9 +3,12 @@
 //!
 //! The local socket is the one place a kernel proves who asks: a root daemon
 //! serves `/run/zeughausd/sock` to every user (the directory `0755`, the
-//! socket `0666`) and tells them apart by uid; a daemon of one user serves
-//! `<state-dir>/sock` to that user alone. `local.json` beside the identity
-//! tells clients on the machine the host's fingerprint, alias and socket.
+//! socket `0666`) and tells them apart by uid; the Windows service serves
+//! the pipe its name names (`\\.\pipe\zeughausd`) to every account and
+//! tells them apart by SID; a daemon of one user serves `<state-dir>/sock`
+//! (on Windows a pipe named for the user and the state directory) to that
+//! user alone. `local.json` beside the identity tells clients on the
+//! machine the host's fingerprint, alias and socket.
 //!
 //! The QUIC listener admits only pinned keys: every `allow` key and every
 //! configured CI. A bind on a routable address with nobody pinned is
@@ -42,17 +45,19 @@ pub fn unix_url(path: &Path) -> String {
 }
 
 /// Binds the local socket: `/run/zeughausd/sock` for every user when
-/// `root`, else `<state-dir>/sock` for this user, or a named pipe on
-/// Windows. Returns the binding and its URL base.
+/// `root`, else `<state-dir>/sock` for this user; on Windows the pipe
+/// `service` for every account when `root`, else [`user_pipe`]. Returns the
+/// binding and its URL base.
 pub fn bind_local(
     listener: &Listener,
     state_dir: &Path,
     root: bool,
     user: &str,
+    service: &str,
 ) -> Result<(Box<dyn std::any::Any + Send>, String), String> {
     #[cfg(unix)]
     {
-        let _ = user;
+        let _ = (user, service);
         let path = if root {
             let path = PathBuf::from(ROOT_SOCKET);
             let dir = path.parent().expect("the socket has a directory");
@@ -74,13 +79,34 @@ pub fn bind_local(
     }
     #[cfg(windows)]
     {
-        let _ = (state_dir, root);
-        let name = format!("zeughausd-{user}");
+        let name = if root {
+            service.to_owned()
+        } else {
+            user_pipe(user, state_dir)
+        };
         let binding = listener
             .bind_pipe(&name)
             .map_err(|e| format!("cannot bind the pipe {name}: {e}"))?;
         Ok((Box::new(binding), format!("weida+pipe://{name}/")))
     }
+}
+
+/// The pipe of a daemon that serves `user` alone from `state_dir`:
+/// `zeughausd-<user>-<hash of the state directory>`, so two daemons of one
+/// user on two state directories each have their own, as their sockets
+/// would on unix.
+#[cfg(any(windows, test))]
+pub fn user_pipe(user: &str, state_dir: &Path) -> String {
+    let dir = std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_owned());
+    // FNV-1a: a name, not a secret; the pipe's DACL admits the user alone.
+    let hash = dir
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("zeughausd-{user}-{hash:016x}")
 }
 
 #[cfg(unix)]
@@ -141,25 +167,42 @@ fn refuse_anonymous_exposure(bind: SocketAddr, trust: &Trust) -> Result<(), Stri
 }
 
 /// Writes `<state-dir>/local.json` atomically, readable by every user.
-pub fn write_local(state_dir: &Path, info: &LocalInfo) -> Result<(), String> {
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn write_local(state_dir: &Path, info: &LocalInfo, root: bool) -> Result<(), String> {
     let path = state_dir.join("local.json");
     let json = serde_json::to_vec_pretty(info).map_err(|e| e.to_string())?;
     let tmp = state_dir.join(format!("local.json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, json).map_err(|e| format!("{}: {e}", tmp.display()))?;
     #[cfg(unix)]
     set_mode(&tmp, 0o644)?;
+    // The service's directory admits nobody else; this file every account.
+    #[cfg(windows)]
+    if root {
+        super::win::set_dacl(&tmp, super::win::LOCAL_JSON_SDDL)
+            .map_err(|e| format!("cannot open {} to every user: {e}", tmp.display()))?;
+    }
     std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn a_socket_path_becomes_a_percent_encoded_url() {
         assert_eq!(
             unix_url(Path::new("/run/zeughausd/sock")),
             "weida+unix://%2Frun%2Fzeughausd%2Fsock/"
         );
+    }
+
+    #[test]
+    fn a_users_pipe_is_named_for_the_user_and_the_state_directory() {
+        let root = Path::new(if cfg!(windows) { r"C:\" } else { "/" });
+        let pipe = user_pipe("hannes", &root.join("zh-a"));
+        assert!(pipe.starts_with("zeughausd-hannes-"), "{pipe}");
+        assert_eq!(pipe, user_pipe("hannes", &root.join("zh-a")));
+        assert_ne!(pipe, user_pipe("hannes", &root.join("zh-b")));
     }
 }

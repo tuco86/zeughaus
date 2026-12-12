@@ -4,18 +4,27 @@
 //! activity, the start of shims and workers as their users, and the router
 //! between all of them.
 //!
-//! Runs as root for every mapped user, or as one user for that user alone
-//! (and always so on macOS and Windows).
+//! Runs for every mapped user as root on Linux and as the Windows service
+//! (LocalSystem, `--service`), or as one user for that user alone (and
+//! always so on macOS).
 
 pub mod authorize;
 pub mod close;
 pub mod config;
+#[cfg(windows)]
+pub mod log;
+#[cfg(windows)]
+pub mod logon;
 pub mod net;
 pub mod router;
+#[cfg(windows)]
+pub mod service;
 pub mod sessions;
 pub mod spawn;
 pub mod upstream;
 pub mod users;
+#[cfg(windows)]
+pub mod win;
 pub mod workspace;
 
 use std::collections::BTreeMap;
@@ -29,7 +38,7 @@ use weida::{Runtime, RuntimeConfig};
 use zeughaus_link::credentials;
 use zeughaus_link::route::{ROUTE_OPEN_PATH, ROUTE_PARK_PATH, Service};
 use zeughaus_route::Pool;
-use zeughaus_route::client::LocalInfo;
+use zeughaus_route::client::{LocalInfo, SERVICE};
 
 use config::{Config, Mode};
 use sessions::UserHost;
@@ -70,9 +79,9 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// The served user whose uid this is.
-    pub fn user_of_uid(&self, uid: u32) -> Option<&Arc<UserHost>> {
-        self.users.values().find(|host| host.user().uid == uid)
+    /// The users this host serves.
+    pub fn served(&self) -> impl Iterator<Item = &User> {
+        self.users.values().map(|host| host.user())
     }
 }
 
@@ -84,17 +93,34 @@ const WORKER_CHECK: Duration = Duration::from_secs(5);
 /// still run and park again by themselves.
 const REEXEC_ENV: &str = "ZEUGHAUSD_REEXEC";
 
-const USAGE: &str = "usage: zeughausd serve [--state-dir <dir>] [--config <file>]";
+const USAGE: &str =
+    "usage: zeughausd serve [--state-dir <dir>] [--config <file>] [--service <name>]";
 
-/// `zeughausd serve [--state-dir D] [--config F]`.
+/// What a daemon serves with.
+pub struct Serve {
+    /// Whether it serves every mapped user: root, or LocalSystem.
+    pub root: bool,
+    pub state_dir: PathBuf,
+    pub config: PathBuf,
+    /// The Windows service's name, which also names the pipe of a daemon
+    /// that serves every user: `zeughausd` unless `--service` names another.
+    pub name: String,
+    /// This binary, resolved before anything can replace it: a restart
+    /// executes this path.
+    pub exe: PathBuf,
+}
+
+/// `zeughausd serve [--state-dir D] [--config F] [--service NAME]`.
 pub fn main(args: &[String]) -> ExitCode {
     let mut state_dir = None;
     let mut config_path = None;
+    let mut service = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let slot = match arg.as_str() {
             "--state-dir" => &mut state_dir,
             "--config" => &mut config_path,
+            "--service" => &mut service,
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -104,12 +130,38 @@ pub fn main(args: &[String]) -> ExitCode {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         };
-        *slot = Some(PathBuf::from(value));
+        *slot = Some(value.clone());
     }
+    if cfg!(not(windows)) && service.is_some() {
+        eprintln!("[daemon] --service runs the Windows service\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("[daemon] cannot locate this binary: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let root = users::is_root();
-    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(root));
-    let config_path = config_path.unwrap_or_else(|| state_dir.join("zeughausd.toml"));
-    match serve(root, &state_dir, &config_path) {
+    let name = service.clone().unwrap_or_else(|| SERVICE.to_owned());
+    let state_dir = state_dir.map_or_else(|| default_state_dir(root, &name), PathBuf::from);
+    let serve = Serve {
+        root,
+        config: config_path.map_or_else(|| state_dir.join("zeughausd.toml"), PathBuf::from),
+        state_dir,
+        name,
+        exe,
+    };
+    #[cfg(windows)]
+    if service.is_some() {
+        return service::run(serve);
+    }
+    let stopped = run(&serve, Controls::Signals).and_then(|signal| match signal {
+        Signal::Restart => restart(&serve.exe),
+        Signal::Stop => Ok(()),
+    });
+    match stopped {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("[daemon] {e}");
@@ -118,27 +170,62 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
-/// `/var/lib/zeughausd` for root, else `<state-dir>/zeughausd` of the
-/// user's own state directory.
-pub fn default_state_dir(root: bool) -> PathBuf {
-    if root {
-        PathBuf::from("/var/lib/zeughausd")
-    } else {
-        credentials::state_dir().join("zeughausd")
+/// The daemon's state directory when `--state-dir` names none: as root
+/// `/var/lib/zeughausd`, as the Windows service `name` its directory under
+/// `%ProgramData%`, else `<state-dir>/zeughausd` of the user's own state
+/// directory.
+fn default_state_dir(root: bool, name: &str) -> PathBuf {
+    if !root {
+        return credentials::state_dir().join("zeughausd");
     }
+    #[cfg(windows)]
+    return zeughaus_route::client::service_state_dir(name);
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        zeughaus_route::client::system_state_dir()
+    }
+}
+
+/// The state directory of the daemon this host installed, which the
+/// updater keeps: on Windows the service's, else the one this user's daemon
+/// would take.
+pub fn installed_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    return zeughaus_route::client::system_state_dir();
+    #[cfg(not(windows))]
+    return default_state_dir(users::is_root(), SERVICE);
 }
 
 /// The state directory a user's worker keeps its graphs, runs and keys in:
-/// the user's own, as their processes resolve it.
-fn worker_state_dir(root: bool, user: &User) -> PathBuf {
-    if root {
-        credentials::state_dir_from(|key| (key == "HOME").then(|| user.home.clone().into()))
-    } else {
-        credentials::state_dir()
+/// the user's own, as their processes resolve it. The Windows service takes
+/// it from the user's logon, which also names their profile as their home.
+fn worker_state_dir(shared: &Shared, user: &mut User) -> Result<PathBuf, String> {
+    if !shared.root {
+        return Ok(credentials::state_dir());
+    }
+    #[cfg(unix)]
+    return Ok(credentials::state_dir_from(|key| {
+        (key == "HOME").then(|| user.home.clone().into())
+    }));
+    #[cfg(windows)]
+    {
+        let session = shared.spawner.session(user)?;
+        user.home = session.home.clone();
+        Ok(session.state_dir.clone())
     }
 }
 
-fn serve(root: bool, state_dir: &Path, config_path: &Path) -> Result<(), String> {
+/// Serves until a stop or a restart is asked for, and answers which.
+fn run(serve: &Serve, controls: Controls) -> Result<Signal, String> {
+    let Serve {
+        root,
+        state_dir,
+        config: config_path,
+        name: service,
+        exe,
+    } = serve;
+    let root = *root;
     let own = users::current().ok_or("this process's user is not in the user database")?;
     let mode = if root {
         Mode::Root
@@ -156,12 +243,28 @@ fn serve(root: bool, state_dir: &Path, config_path: &Path) -> Result<(), String>
         .fingerprint()
         .map_err(|e| format!("cannot fingerprint the host identity: {e}"))?
         .to_string();
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this binary: {e}"))?;
-    let cli = sibling_or_path(&exe, "zeughaus-cli");
+    let cli = sibling_or_path(exe, "zeughaus-cli");
     // A build on trial counts this start, and one that failed to come up
     // too often is replaced by the previous build here, before anything is
     // bound.
-    zeughaus_update::boot(state_dir, &exe, zeughaus_update::Product::Daemon);
+    zeughaus_update::boot(state_dir, exe, zeughaus_update::Product::Daemon);
+    #[cfg(windows)]
+    if root {
+        use windows_sys::Win32::Security::{
+            SE_ASSIGNPRIMARYTOKEN_NAME, SE_BACKUP_NAME, SE_INCREASE_QUOTA_NAME, SE_RESTORE_NAME,
+            SE_TCB_NAME,
+        };
+        // A logon without a password, loading a profile and starting a
+        // process with another user's token; LocalSystem holds all of them.
+        win::enable_privileges(&[
+            SE_TCB_NAME,
+            SE_ASSIGNPRIMARYTOKEN_NAME,
+            SE_INCREASE_QUOTA_NAME,
+            SE_BACKUP_NAME,
+            SE_RESTORE_NAME,
+        ])
+        .map_err(|e| format!("cannot enable the privileges of the service: {e}"))?;
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -177,7 +280,7 @@ fn serve(root: bool, state_dir: &Path, config_path: &Path) -> Result<(), String>
     let park = listener
         .replier(ROUTE_PARK_PATH)
         .map_err(|e| format!("{ROUTE_PARK_PATH}: {e}"))?;
-    let (local_binding, socket) = net::bind_local(&listener, state_dir, root, &own.name)?;
+    let (local_binding, socket) = net::bind_local(&listener, state_dir, root, &own.name, service)?;
     let quic = rt.block_on(net::bind_quic(&listener, &config, &identity))?;
 
     // Every user a key or a CI reaches, and in user mode the user itself.
@@ -200,9 +303,9 @@ fn serve(root: bool, state_dir: &Path, config_path: &Path) -> Result<(), String>
     });
     let mut served = BTreeMap::new();
     for name in names {
-        let user = users::by_name(&name).ok_or_else(|| format!("no user {name:?}"))?;
+        let mut user = users::by_name(&name).ok_or_else(|| format!("no user {name:?}"))?;
         let dir = state_dir.join("users").join(&name);
-        let worker_state = worker_state_dir(root, &user);
+        let worker_state = worker_state_dir(&shared, &mut user)?;
         let host = UserHost::new(Arc::clone(&shared), user, dir, worker_state)?;
         served.insert(name, host);
     }
@@ -222,6 +325,7 @@ fn serve(root: bool, state_dir: &Path, config_path: &Path) -> Result<(), String>
             alias: shared.alias.clone(),
             socket: socket.clone(),
         },
+        root,
     )?;
     let _upstream = upstream::start(&daemon);
     supervise_workers(&daemon);
@@ -244,15 +348,12 @@ fn serve(root: bool, state_dir: &Path, config_path: &Path) -> Result<(), String>
         daemon.users.keys().cloned().collect::<Vec<_>>().join(", ")
     );
 
-    let stop = rt.block_on(wait_for_signal(&updated));
+    let stop = rt.block_on(wait_for_signal(&updated, controls));
     for host in daemon.users.values() {
         host.save();
     }
     drop((quic, local_binding));
-    match stop {
-        Signal::Restart => restart(&exe),
-        Signal::Stop => Ok(()),
-    }
+    Ok(stop)
 }
 
 /// Starts each user's worker, and again when its parks have been missing
@@ -271,7 +372,7 @@ fn supervise_workers(daemon: &Arc<Daemon>) {
                 tokio::task::spawn_blocking(move || {
                     let user = host.user();
                     let args = spawn::worker_args(&shared.socket, host.worker_state_dir());
-                    match shared.spawner.spawn_as(user, &args, spawn::WORKER_UNIT) {
+                    match shared.spawner.spawn_as(user, &args, spawn::Role::Worker) {
                         Ok(()) => eprintln!("[daemon] started the worker of {}", user.name),
                         Err(e) => {
                             eprintln!("[daemon] cannot start the worker of {}: {e}", user.name)
@@ -298,14 +399,38 @@ fn supervise_workers(daemon: &Arc<Daemon>) {
     }
 }
 
-enum Signal {
+/// Why a daemon stops serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// To start again: a new build, or a reload asked for.
     Restart,
     Stop,
 }
 
-/// A stop (Ctrl-C, `SIGTERM`) or a restart (`SIGUSR1`, or the updater once
-/// it installed a new build).
-async fn wait_for_signal(updated: &tokio::sync::Notify) -> Signal {
+/// Where stops and restarts come from.
+pub enum Controls {
+    /// The process's signals: Ctrl-C and `SIGTERM` stop, `SIGUSR1` restarts.
+    Signals,
+    /// The service manager's controls, as the service's handler passes
+    /// them on.
+    #[cfg(windows)]
+    Service(tokio::sync::mpsc::UnboundedReceiver<Signal>),
+}
+
+/// A stop or a restart, from `controls` or from the updater once it
+/// installed a new build.
+async fn wait_for_signal(updated: &tokio::sync::Notify, controls: Controls) -> Signal {
+    match controls {
+        Controls::Signals => signals(updated).await,
+        #[cfg(windows)]
+        Controls::Service(mut asked) => tokio::select! {
+            Some(signal) = asked.recv() => signal,
+            () = updated.notified() => Signal::Restart,
+        },
+    }
+}
+
+async fn signals(updated: &tokio::sync::Notify) -> Signal {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -347,7 +472,8 @@ fn restart(exe: &Path) -> Result<(), String> {
     Err(format!("restart failed: {e}"))
 }
 
-/// Windows: the service's loop starts the binary again.
+/// Windows outside the service: whatever started the daemon starts it
+/// again.
 #[cfg(not(unix))]
 fn restart(_exe: &Path) -> Result<(), String> {
     eprintln!("[daemon] restarting");
@@ -355,10 +481,12 @@ fn restart(_exe: &Path) -> Result<(), String> {
 }
 
 /// Readable by everyone as root (`local.json` tells every user's clients
-/// where the socket is), by the user alone otherwise. Windows keeps the
-/// directory's inherited ACL.
+/// where the socket is), by the user alone otherwise. The Windows service's
+/// is LocalSystem's and the administrators' alone, `local.json` excepted;
+/// a daemon of one user on Windows keeps the inherited ACL of its user's
+/// directory.
 #[cfg_attr(not(unix), allow(unused_variables))]
-fn create_state_dir(dir: &Path, root: bool) -> Result<(), String> {
+pub fn create_state_dir(dir: &Path, root: bool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -366,6 +494,11 @@ fn create_state_dir(dir: &Path, root: bool) -> Result<(), String> {
         let mode = if root { 0o755 } else { 0o700 };
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
+    }
+    #[cfg(windows)]
+    if root {
+        win::set_dacl(dir, win::STATE_DIR_SDDL)
+            .map_err(|e| format!("cannot restrict {}: {e}", dir.display()))?;
     }
     Ok(())
 }

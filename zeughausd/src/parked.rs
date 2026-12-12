@@ -70,7 +70,7 @@ impl Exchange {
 }
 
 /// How a caller is named: its key's fingerprint, the CI it came through, or
-/// the local user id.
+/// the local user.
 pub fn principal(caller: &Caller) -> String {
     match caller {
         Caller::Key(key)
@@ -82,7 +82,7 @@ pub fn principal(caller: &Caller) -> String {
             ci,
             on_behalf: None,
         } => format!("ci {ci}"),
-        Caller::Local { uid } => format!("local:{uid}"),
+        Caller::Local { user } => format!("local:{user}"),
     }
 }
 

@@ -1043,7 +1043,9 @@ mod tests {
             let (reply, request) = tokio::io::split(near);
             let (far_from, far_to) = tokio::io::split(far);
             tokio::spawn(graphs.clone().serve(Exchange {
-                caller: zeughaus_link::route::Caller::Local { uid: 1000 },
+                caller: zeughaus_link::route::Caller::Local {
+                    user: "hannes".to_owned(),
+                },
                 access,
                 from: Box::new(far_from),
                 to: Box::new(far_to),

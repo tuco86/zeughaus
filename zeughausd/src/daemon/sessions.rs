@@ -336,7 +336,7 @@ impl UserHost {
             let args = spawn::shim_args(terminal, &shared.socket);
             shared
                 .spawner
-                .spawn_as(&user, &args, &spawn::shim_unit(terminal))
+                .spawn_as(&user, &args, spawn::Role::Shim(terminal))
         })
         .await
         .unwrap_or_else(|e| Err(format!("the start failed: {e}")));
@@ -637,7 +637,9 @@ impl UserHost {
     /// A forward of the daemon itself, as the user, to `terminal`'s shim.
     fn forward(&self, terminal: u64, access: Access, path: &str) -> Forward {
         Forward {
-            caller: Caller::Local { uid: self.user.uid },
+            caller: Caller::Local {
+                user: self.user.name.clone(),
+            },
             to: Address {
                 user: Some(self.user.name.clone()),
                 service: Service::Session(terminal),
@@ -710,7 +712,7 @@ fn principal_of(caller: &Caller) -> String {
             on_behalf: Some(key),
             ..
         } => key.clone(),
-        Caller::Local { uid } => format!("local:{uid}"),
+        Caller::Local { user } => format!("local:{user}"),
         Caller::Ci {
             ci,
             on_behalf: None,

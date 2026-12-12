@@ -15,6 +15,7 @@ use zeughaus_route::{Duplex, PARK_WAIT, Refused, refuse_park};
 
 use super::authorize::authorize;
 use super::sessions::UserHost;
+use super::users::caller_of;
 use super::{Daemon, upstream};
 
 /// Serves the front on `open` and the parks on `park`.
@@ -30,17 +31,6 @@ pub fn serve(daemon: &Arc<Daemon>, open: Replier, park: Replier) {
     });
 }
 
-/// Who a proved peer of the front is.
-pub fn caller_of(peer: Option<&PeerIdentity>) -> Option<Caller> {
-    match peer? {
-        PeerIdentity::Key(fp) => Some(Caller::Key(fp.to_string())),
-        PeerIdentity::Local(local) => Some(Caller::Local { uid: local.uid }),
-        // A pipe admits the daemon's own user alone, whose uid stands in as
-        // 0 there (see `users`).
-        PeerIdentity::Windows(_) => Some(Caller::Local { uid: 0 }),
-    }
-}
-
 impl Daemon {
     /// Where an `Open` from the front goes.
     async fn resolve(
@@ -48,8 +38,13 @@ impl Daemon {
         peer: Option<PeerIdentity>,
         open: Open,
     ) -> Result<Duplex, Refused> {
-        let caller = caller_of(peer.as_ref())
-            .ok_or_else(|| (Refusal::Denied, "an anonymous caller".to_owned()))?;
+        let peer = peer.ok_or_else(|| (Refusal::Denied, "an anonymous caller".to_owned()))?;
+        let caller = caller_of(&peer, self.served()).ok_or_else(|| {
+            (
+                Refusal::Denied,
+                format!("{peer} is no user this host serves"),
+            )
+        })?;
         match open.node {
             Some(node) if node != self.shared.fingerprint => {
                 upstream::relay(&self, &caller, &node, &open.path).await
@@ -61,7 +56,7 @@ impl Daemon {
     /// The user an address without one means for `caller`.
     fn default_user(&self, caller: &Caller) -> Option<String> {
         match caller {
-            Caller::Local { uid } => self.user_of_uid(*uid).map(|h| h.user().name.clone()),
+            Caller::Local { user } => Some(user.clone()),
             Caller::Key(key)
             | Caller::Ci {
                 on_behalf: Some(key),
@@ -92,15 +87,8 @@ impl Daemon {
                 format!("this host serves no user {user:?}"),
             )
         })?;
-        let access = authorize(
-            &self.shared.config,
-            &caller,
-            &user,
-            to.service,
-            &path,
-            |name| self.users.get(name).map(|h| h.user().uid),
-        )
-        .ok_or_else(|| (Refusal::Denied, format!("{} of {user} is not yours", path)))?;
+        let access = authorize(&self.shared.config, &caller, &user, to.service, &path)
+            .ok_or_else(|| (Refusal::Denied, format!("{} of {user} is not yours", path)))?;
         match to.service {
             Service::Daemon => in_process(host, path, access, caller),
             service => {
@@ -133,21 +121,27 @@ impl Daemon {
         let refuse = |request, reason: Refusal, message: String| {
             tokio::spawn(refuse_park(request, reason, message));
         };
-        let Some(Caller::Local { uid }) = caller_of(peer.as_ref()) else {
-            let message = "only this host's processes park here".to_owned();
+        let peer = match peer {
+            Some(PeerIdentity::Key(_)) | None => {
+                let message = "only this host's processes park here".to_owned();
+                return refuse(request, Refusal::Denied, message);
+            }
+            Some(peer) => peer,
+        };
+        let Some(Caller::Local { user: name }) = caller_of(&peer, self.served()) else {
+            let message = format!("{peer} is no user this host serves");
             return refuse(request, Refusal::Denied, message);
         };
-        let Some(host) = self.user_of_uid(uid) else {
-            let message = format!("uid {uid} is no user this host serves");
+        let Some(host) = self.users.get(&name) else {
+            let message = format!("{name} is no user this host serves");
             return refuse(request, Refusal::Denied, message);
         };
-        let name = host.user().name.clone();
         match park.backend {
             Backend::Worker { build } => {
                 let key = (name.clone(), Service::Worker);
                 self.shared.pool.park(key, request, from, park);
                 if build != self.shared.build && self.restart_due(&name) {
-                    tokio::spawn(ask_restart(Arc::clone(&self.shared), name, uid));
+                    tokio::spawn(ask_restart(Arc::clone(&self.shared), name));
                 }
             }
             Backend::Session(n) if host.knows(n) => {
@@ -192,9 +186,9 @@ impl Daemon {
 }
 
 /// Asks a user's worker of another build to persist and `exec` itself.
-async fn ask_restart(shared: Arc<super::Shared>, user: String, uid: u32) {
+async fn ask_restart(shared: Arc<super::Shared>, user: String) {
     let forward = Forward {
-        caller: Caller::Local { uid },
+        caller: Caller::Local { user: user.clone() },
         to: Address {
             user: Some(user.clone()),
             service: Service::Worker,

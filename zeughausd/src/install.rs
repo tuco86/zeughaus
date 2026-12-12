@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! zeughausd [--state-dir D] install <system|desktop|macos|windows>
-//!     [--channel C] [--bin-dir B] [--from DIR] [--no-service]
+//!     [--channel C] [--bin-dir B] [--from DIR] [--service NAME] [--no-service]
 //! ```
 //!
 //! - `system` (Linux, as root): the daemon of every user `zeughausd.toml`
@@ -19,8 +19,15 @@
 //! - `desktop` (Linux): one user's own daemon as a systemd user unit,
 //!   binaries in `~/.cargo/bin`, the menu entry and icon.
 //! - `macos`: one user's daemon as a launchd agent, `Zeughaus.app`.
-//! - `windows`: binaries in `--bin-dir`, `maintain.toml` for the worker; the
-//!   boot task (`deploy/windows/setup.ps1`) starts `zeughausd serve`.
+//! - `windows` (as an administrator): the service of every user
+//!   `zeughausd.toml` maps, `zeughausd serve --service <name>` as
+//!   LocalSystem (`zeughausd` unless `--service` names another, for a second
+//!   one beside it). Binaries in `C:\Program Files\zeughaus`, which only
+//!   LocalSystem and the administrators may write, since the service runs
+//!   them; its state in `%ProgramData%\<name>`, and `maintain.toml` in
+//!   `share\` there, which every served user's worker reads. The service is
+//!   registered or updated (automatic start, started again 5 s after it
+//!   stopped for a restart or failed) and started or restarted.
 //!
 //! Every profile puts `zeughausd` and `zeughaus-cli` side by side: the
 //! daemon's workers start the client from there, and the updater replaces
@@ -40,7 +47,7 @@ use zeughaus_update::Product;
 use zeughaus_update::host::{self, FileStep, InstallConfig};
 
 const USAGE: &str = "usage: zeughausd [--state-dir D] install \
-<system|desktop|macos|windows> [--channel C] [--bin-dir B] [--from DIR] [--no-service]";
+<system|desktop|macos|windows> [--channel C] [--bin-dir B] [--from DIR] [--service NAME] [--no-service]";
 
 /// The systemd unit of the system and the desktop profile.
 const UNIT: &str = "zeughausd.service";
@@ -77,7 +84,7 @@ enum Profile {
     Desktop,
     /// A macOS user's daemon and `Zeughaus.app`: launchd agent.
     Macos,
-    /// The Windows daemon, started by its boot task.
+    /// The Windows service of every mapped user.
     Windows,
 }
 
@@ -123,14 +130,20 @@ struct Env {
     data: PathBuf,
     /// `$CARGO_HOME`, where the desktop and macos binaries go by default.
     cargo_home: Option<PathBuf>,
-    /// The state directory of this user's worker, which reads
-    /// `maintain.toml` from it.
-    worker_state: PathBuf,
+    /// `%ProgramData%`, where the Windows service keeps its state.
+    program_data: PathBuf,
+    /// `%ProgramFiles%`, where its binaries go by default.
+    program_files: PathBuf,
 }
 
 impl Env {
     fn from_process() -> Result<Env, String> {
         let home = host::home_dir()?;
+        let windows = |var: &str, default: &str| {
+            std::env::var_os(var)
+                .filter(|dir| !dir.is_empty())
+                .map_or_else(|| PathBuf::from(default), PathBuf::from)
+        };
         Ok(Env {
             root: PathBuf::from("/"),
             config: host::config_home(&home),
@@ -138,7 +151,8 @@ impl Env {
             cargo_home: std::env::var_os("CARGO_HOME")
                 .map(PathBuf::from)
                 .filter(|dir| dir.is_absolute()),
-            worker_state: zeughaus_link::credentials::state_dir(),
+            program_data: windows("ProgramData", r"C:\ProgramData"),
+            program_files: windows("ProgramFiles", r"C:\Program Files"),
             home,
         })
     }
@@ -149,6 +163,8 @@ struct Dirs<'a> {
     profile: Profile,
     env: &'a Env,
     bin: &'a Path,
+    /// The daemon's state directory.
+    state: &'a Path,
 }
 
 impl Dirs<'_> {
@@ -211,6 +227,12 @@ impl Dirs<'_> {
             .root
             .join("etc/ssh/ssh_config.d/zeughaus-win11.conf")
     }
+
+    /// What every served user's worker reads, in the Windows service's
+    /// state directory.
+    fn share(&self) -> PathBuf {
+        self.state.join("share")
+    }
 }
 
 /// The files of the release's `share/` a profile writes, and where.
@@ -258,7 +280,7 @@ fn file_steps(dirs: &Dirs) -> Vec<FileStep> {
         )],
         Profile::Windows => vec![step(
             "deploy/windows/maintain.toml",
-            dirs.env.worker_state.join("maintain.toml"),
+            dirs.share().join("maintain.toml"),
             0o644,
         )],
     }
@@ -306,6 +328,8 @@ struct Request {
     channel: String,
     bin_dir: Option<PathBuf>,
     from: Option<PathBuf>,
+    /// The Windows service's name.
+    service: String,
     /// Leaves the service alone: for a caller that controls it itself.
     no_service: bool,
 }
@@ -318,6 +342,7 @@ fn parse(args: &[String]) -> Result<Request, String> {
         channel: "dev".to_owned(),
         bin_dir: None,
         from: None,
+        service: zeughaus_route::client::SERVICE.to_owned(),
         no_service: false,
     };
     let mut rest = rest.iter();
@@ -333,15 +358,16 @@ fn parse(args: &[String]) -> Result<Request, String> {
             "--channel" => request.channel = value.clone(),
             "--bin-dir" => request.bin_dir = Some(PathBuf::from(value)),
             "--from" => request.from = Some(PathBuf::from(value)),
+            "--service" => request.service = value.clone(),
             _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
         }
     }
     Ok(request)
 }
 
-/// `install`, from the command line: answers the line to print. `state_dir`
-/// is the daemon's.
-pub fn run(args: &[String], state_dir: &Path) -> Result<String, String> {
+/// `install`, from the command line: answers the line to print.
+/// `state_dir` is the daemon's when `--state-dir` named it.
+pub fn run(args: &[String], state_dir: Option<&Path>) -> Result<String, String> {
     let request = parse(args)?;
     if !request.profile.fits_host() {
         return Err(format!(
@@ -370,29 +396,52 @@ pub fn run(args: &[String], state_dir: &Path) -> Result<String, String> {
             .map(Path::to_path_buf)
             .ok_or("this executable has no directory")?,
     };
-    install(&request, state_dir, &from, &Env::from_process()?)
+    let env = Env::from_process()?;
+    let state_dir = state_dir.map_or_else(|| default_state_dir(&request, &env), Path::to_path_buf);
+    install(&request, &state_dir, &from, &env)
+}
+
+/// The daemon's state directory a profile records itself in: the root
+/// daemon's, the Windows service's under `%ProgramData%`, or the one of this
+/// user's daemon.
+fn default_state_dir(request: &Request, env: &Env) -> PathBuf {
+    match request.profile {
+        Profile::System => zeughaus_route::client::system_state_dir(),
+        Profile::Desktop | Profile::Macos => {
+            zeughaus_link::credentials::state_dir().join("zeughausd")
+        }
+        Profile::Windows => env.program_data.join(&request.service),
+    }
+}
+
+/// Where a profile puts its binaries unless `--bin-dir` says.
+fn bin_dir(request: &Request, env: &Env) -> PathBuf {
+    if let Some(bin) = &request.bin_dir {
+        return bin.clone();
+    }
+    match request.profile {
+        Profile::System => env.root.join("usr/local/bin"),
+        Profile::Desktop | Profile::Macos => env
+            .cargo_home
+            .clone()
+            .unwrap_or_else(|| env.home.join(".cargo"))
+            .join("bin"),
+        // The service runs these files as LocalSystem: a directory a user
+        // may write would be theirs to run as LocalSystem.
+        Profile::Windows => env.program_files.join("zeughaus"),
+    }
 }
 
 fn install(request: &Request, state_dir: &Path, from: &Path, env: &Env) -> Result<String, String> {
     let profile = request.profile;
-    let bin = match &request.bin_dir {
-        Some(bin) => bin.clone(),
-        None => match profile {
-            Profile::System => env.root.join("usr/local/bin"),
-            Profile::Desktop | Profile::Macos => env
-                .cargo_home
-                .clone()
-                .unwrap_or_else(|| env.home.join(".cargo"))
-                .join("bin"),
-            Profile::Windows => return Err("install windows needs --bin-dir <dir>".into()),
-        },
-    };
+    let bin = bin_dir(request, env);
     std::fs::create_dir_all(&bin).map_err(|e| format!("cannot create {}: {e}", bin.display()))?;
     let bin = std::path::absolute(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
     let dirs = Dirs {
         profile,
         env,
         bin: &bin,
+        state: state_dir,
     };
 
     // Everything is read before anything is written: a release that lacks a
@@ -400,11 +449,15 @@ fn install(request: &Request, state_dir: &Path, from: &Path, env: &Env) -> Resul
     // would refuse, changes nothing.
     let files = render(&dirs, from)?;
     let users = match profile {
-        Profile::System => mapped_users(state_dir)?,
-        Profile::Desktop | Profile::Macos | Profile::Windows => Vec::new(),
+        Profile::System | Profile::Windows => mapped_users(state_dir)?,
+        Profile::Desktop | Profile::Macos => Vec::new(),
     };
     let build = host::release_build(from, Product::Daemon)?;
 
+    if profile == Profile::Windows {
+        // The service's own directory, before anything is written into it.
+        crate::daemon::create_state_dir(state_dir, true)?;
+    }
     host::install_all(&binaries(&dirs, from))?;
     let changed = host::write_rendered(&files)?;
     after_files(&dirs, &changed, true);
@@ -414,8 +467,17 @@ fn install(request: &Request, state_dir: &Path, from: &Path, env: &Env) -> Resul
         feed_addr: None,
     };
     host::record(state_dir, &config, &request.channel)?;
+    #[cfg(windows)]
+    if profile == Profile::Windows {
+        let daemon = bin.join(format!(
+            "{}{}",
+            Product::Daemon.binary(),
+            std::env::consts::EXE_SUFFIX
+        ));
+        crate::daemon::service::register(&request.service, &daemon)?;
+    }
     if !request.no_service {
-        service(&dirs, &users)?;
+        service(&dirs, &users, &request.service)?;
     }
     Ok(format!("[install] {} from build {build}", profile.name()))
 }
@@ -463,7 +525,19 @@ fn after_files(dirs: &Dirs, changed: &[PathBuf], always: bool) {
                 eprintln!("[install] cannot create {}: {e}", logs.display());
             }
         }
-        Profile::Windows => {}
+        Profile::Windows => {
+            // Readable by every served user's worker, written by the
+            // service's updater and the installer alone.
+            #[cfg(windows)]
+            if let Err(e) =
+                crate::daemon::win::set_dacl(&dirs.share(), crate::daemon::win::SHARE_SDDL)
+            {
+                eprintln!(
+                    "[install] cannot open {} to its users: {e}",
+                    dirs.share().display()
+                );
+            }
+        }
     }
 }
 
@@ -497,7 +571,7 @@ fn quiet(command: &mut Command, failed: &str) {
 /// installed, and restarts the editors that run the old one. `users` are
 /// the system profile's mapped users.
 #[cfg(unix)]
-fn service(dirs: &Dirs, users: &[String]) -> Result<(), String> {
+fn service(dirs: &Dirs, users: &[String], _windows_service: &str) -> Result<(), String> {
     match dirs.profile {
         Profile::System => {
             // The daemon starts each mapped user's worker and shims in that
@@ -553,16 +627,17 @@ fn service(dirs: &Dirs, users: &[String]) -> Result<(), String> {
             );
             zeughaus_update::editor::restart_app_editors(&dirs.app());
         }
-        // The boot task is stopped and started by the bootstrap script.
         Profile::Windows => {}
     }
     Ok(())
 }
 
-/// The Windows profile's boot task is stopped and started by the bootstrap
-/// script; the others are refused on this host before anything runs.
-#[cfg(not(unix))]
-fn service(_: &Dirs, _: &[String]) -> Result<(), String> {
+/// Starts the Windows service, or stops it first so that it runs the binary
+/// just installed; editors keep their build until they are opened again.
+#[cfg(windows)]
+fn service(_: &Dirs, _: &[String], name: &str) -> Result<(), String> {
+    let done = crate::daemon::service::restart(name)?;
+    eprintln!("[install] {done} {name}");
     Ok(())
 }
 
@@ -598,6 +673,7 @@ fn refresh_with(state_dir: &Path, from: &Path, env: &Env) {
         profile,
         env,
         bin: &config.bin_dir,
+        state: state_dir,
     };
     let changed = match render(&dirs, from).and_then(|files| host::write_rendered(&files)) {
         Ok(changed) => changed,
@@ -637,12 +713,18 @@ mod tests {
             config: PathBuf::from("/home/u/.config"),
             data: PathBuf::from("/home/u/.local/share"),
             cargo_home: None,
-            worker_state: PathBuf::from("/home/u/.local/state/zeughaus"),
+            program_data: PathBuf::from("/ProgramData"),
+            program_files: PathBuf::from("/Program Files"),
         }
     }
 
     fn dirs<'a>(profile: Profile, env: &'a Env, bin: &'a Path) -> Dirs<'a> {
-        Dirs { profile, env, bin }
+        Dirs {
+            profile,
+            env,
+            bin,
+            state: Path::new("/var/lib/zeughausd"),
+        }
     }
 
     #[test]
@@ -695,6 +777,42 @@ mod tests {
             )
         );
         assert!(!steps.iter().any(|step| step.share.starts_with("vm/")));
+    }
+
+    #[test]
+    fn the_windows_profile_is_a_service_with_its_state_under_program_data() {
+        let env = env();
+        let args = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let request = parse(&args("windows")).unwrap();
+        assert_eq!(request.service, "zeughausd");
+        // LocalSystem runs these binaries: only the administrators write
+        // there.
+        assert_eq!(bin_dir(&request, &env), env.program_files.join("zeughaus"));
+        let state = default_state_dir(&request, &env);
+        assert_eq!(state, env.program_data.join("zeughausd"));
+        let bin = bin_dir(&request, &env);
+        let steps = file_steps(&Dirs {
+            profile: Profile::Windows,
+            env: &env,
+            bin: &bin,
+            state: &state,
+        });
+        assert_eq!(
+            steps,
+            [FileStep {
+                share: "deploy/windows/maintain.toml",
+                to: state.join("share").join("maintain.toml"),
+                mode: 0o644,
+            }]
+        );
+        // A second service beside it keeps its own state and binaries.
+        let trial = parse(&args("windows --service zeughausd-try --bin-dir /try/bin")).unwrap();
+        assert_eq!(trial.service, "zeughausd-try");
+        assert_eq!(
+            default_state_dir(&trial, &env),
+            env.program_data.join("zeughausd-try")
+        );
+        assert_eq!(bin_dir(&trial, &env), Path::new("/try/bin"));
     }
 
     #[test]
@@ -764,6 +882,7 @@ mod tests {
         // The daemon listens where zeughausd.toml says.
         assert!(parse(&args("desktop --feed-addr 10.8.0.1:7443")).is_err());
         assert!(parse(&args("service")).is_err());
+        assert!(parse(&args("windows --service")).is_err());
         assert!(parse(&args("desktop --channel")).is_err());
         assert!(parse(&[]).is_err());
     }
@@ -827,7 +946,8 @@ mod tests {
                     config: home.join(".config"),
                     data: home.join(".local/share"),
                     cargo_home: None,
-                    worker_state: home.join(".local/state/zeughaus"),
+                    program_data: self.root.join("ProgramData"),
+                    program_files: self.root.join("Program Files"),
                     home,
                 }
             }

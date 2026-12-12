@@ -85,14 +85,29 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # Job objects: the runner's children and a CI job's process tree end with
-# the process that holds them (`winjob`).
+# the process that holds them (`winjob`). The service: its users' accounts
+# and S4U logons, their profiles, environments and window stations, the
+# processes it starts as them, and the DACLs of its files.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    # `CreateDesktopW` takes a `DEVMODEW`.
+    "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
     "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
 ] }
+# The daemon as a Windows service: the dispatcher, its controls, and the
+# registration `install windows` makes.
+windows-service = "0.8"
 
 [dev-dependencies]
 # Endpoint tests run on weida's simulated network (`weida::SimNet`), so

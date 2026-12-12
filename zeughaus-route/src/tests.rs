@@ -69,7 +69,9 @@ impl Router {
                     let pool = pool.clone();
                     async move {
                         let forward = Forward {
-                            caller: Caller::Local { uid: 1000 },
+                            caller: Caller::Local {
+                                user: "hannes".into(),
+                            },
                             to: open.to,
                             access: Access::Control,
                             path: open.path,
@@ -306,7 +308,9 @@ mod io {
                     let pool = pool.clone();
                     async move {
                         let forward = Forward {
-                            caller: Caller::Local { uid: 0 },
+                            caller: Caller::Local {
+                                user: "zeughaus".into(),
+                            },
                             to: open.to,
                             access: Access::Control,
                             path: open.path,

@@ -119,7 +119,7 @@ pub async fn relay(
     node: &str,
     path: &str,
 ) -> Result<Duplex, Refused> {
-    let Caller::Local { uid } = caller else {
+    let Caller::Local { user } = caller else {
         return Err((
             Refusal::Denied,
             "only this host's processes relay".to_owned(),
@@ -131,16 +131,10 @@ pub async fn relay(
             format!("no CI {node} is configured here"),
         ));
     };
-    let Some(host) = daemon.user_of_uid(*uid) else {
-        return Err((
-            Refusal::Denied,
-            format!("uid {uid} is no user this host serves"),
-        ));
-    };
-    let user = host.user().name.clone();
-    if !ci.users.contains(&user) {
+    if !ci.users.contains(user) {
         return Err((Refusal::Denied, format!("the CI may not reach {user} here")));
     }
+    let user = user.clone();
     let unreachable = |e: String| (Refusal::Unreachable, e);
     let relays = &daemon.shared.relays;
     let key = (ci.fingerprint.to_string(), path.to_owned());

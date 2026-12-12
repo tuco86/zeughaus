@@ -810,6 +810,11 @@ mod tests {
             }),
             key(&a)
         );
-        assert_eq!(peer_of(&Caller::Local { uid: 1000 }), None);
+        assert_eq!(
+            peer_of(&Caller::Local {
+                user: "hannes".to_owned()
+            }),
+            None
+        );
     }
 }
