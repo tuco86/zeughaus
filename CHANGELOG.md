@@ -15,9 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sessions) and one shim per terminal (`zeughausd shim`) as that user. As
   root it serves every user its `zeughausd.toml` maps (`[[allow]]` client
   keys with `control` or `view` access, `[[ci]]` with the users a CI may
-  run as), on systemd each worker and shim in the user's own manager;
-  otherwise it serves the user it runs as. Clients on the machine find it
-  through `local.json` in its state directory.
+  run as), on systemd each worker and shim in the user's own manager; on
+  Windows the service `zeughausd` (LocalSystem, `install windows`) does the
+  same, logging each user on without a password (S4U, the right "Log on as
+  a batch job"); otherwise it serves the user it runs as. Clients on the
+  machine find it through `local.json` in its state directory.
 
 - Terminals record with kraxn. A shim holds the PTY and the terminal's log
   in memory, outlives restarts of the daemon and the worker, and serves
@@ -336,11 +338,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Windows. `ci.toml` marks such a runner `os = "windows"`; the CI places
   only `.ps1` jobs there and refuses a runner whose host is not the one
   configured.
-- `deploy/install-windows.sh` sets up a Windows runner host over ssh
-  (`C:\zeughaus` for its account only, the boot task, the firewall rule,
-  the toolchain) and builds and installs a commit there. The
-  `windows-amd64` release archive is built on such a host, `wohnzimmer`,
-  instead of the `win11` VM.
+- `deploy/setup-windows.sh` sets up a Windows runner host over ssh
+  (`C:\zeughaus` for the building account only, the move from a boot task
+  to the service, the batch logon right, the firewall rule, the toolchain)
+  and installs the newest dev build there. The `windows-amd64` release
+  archive is built on such a host, `wohnzimmer`, instead of the `win11` VM.
 - CI: a job with `needs` may name the `channels` it runs in, so a publish
   step that depends on a build job runs for `nightly` or `release` pipelines
   only. `zeughaus-ci check` refuses a channel that is neither in

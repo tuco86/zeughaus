@@ -50,12 +50,17 @@ the one on the same machine, one on another continent, one in a browser --
 the same thing, a remote view, and what keeps a side effect from happening
 twice: a screen capture fires once per worker, not once per open window.
 
-**The daemon** runs as root for every user it maps (Linux, the `system`
+**The daemon** runs for every user it maps as root on Linux (the `system`
 profile: state `/var/lib/zeughausd`, socket `/run/zeughausd/sock` with mode
-`0666` in a directory of mode `0755`), or as one user for that user alone
-(the `desktop`, `macos` and `windows` profiles: state `<state-dir>/zeughausd`
-of the user's state directory, socket `<state>/sock`, the named pipe
-`zeughausd-<user>` on Windows). `zeughausd.toml` in its state directory
+`0666` in a directory of mode `0755`) and as the Windows service `zeughausd`
+under LocalSystem (the `windows` profile, `serve --service <name>`: state
+`%ProgramData%\<name>`, which LocalSystem and the administrators alone may
+open, and the named pipe `<name>`, which every authenticated account may
+open but none may create an instance of), or as one user for that user
+alone (the `desktop` and `macos` profiles: state `<state-dir>/zeughausd` of
+the user's state directory, socket `<state>/sock`; on Windows the pipe
+`zeughausd-<user>-<hash of the state directory>`, which that user alone may
+open). `zeughausd.toml` in its state directory
 (`daemon/config.rs`, unknown keys refused; a missing file serves the local
 user alone) names the host's `alias` (the hostname by default), `listen`
 (QUIC addresses for direct dials), `announce` (the addresses a CI tells
@@ -66,7 +71,9 @@ key's fingerprint, the `user` it reaches and `access`, `control` or
 other. At start the daemon takes `<state>/zeughausd.lock`, creates
 `host.pem` on first use, binds the socket and its listeners, and writes
 `local.json` (`fingerprint`, `alias`, `socket`) atomically, readable by
-every user: that file is how the clients on the machine find it.
+every user: that file is how the clients on the machine find it, the system
+daemon's (`/var/lib/zeughausd`, `%ProgramData%\zeughausd`) before the one
+under the user's own state directory.
 
 **Starting a user's processes** (`daemon/spawn.rs`). A root daemon on a host
 with systemd starts each worker and shim as a transient unit of the user's
@@ -80,9 +87,26 @@ directly`, once per user), it forks twice into a session of its own with the
 user's groups, gid, uid and home and a clean environment. A daemon of one
 user forks the same way without changing user and with its own environment;
 on Windows it starts the process detached, out of its own job where Windows
-allows. The daemon starts each user's worker at its start (not after an
-`exec` of its own: its workers still run) and again once the worker's parks
-have been missing for 30 s.
+allows. The Windows service logs each user on without a password (an S4U
+logon through the LSA, logon type batch, as Task Scheduler makes one for a
+task that stores no password: the account needs the right "Log on as a
+batch job", and the logon carries no network credentials and opens no DPAPI
+secrets). It loads the user's profile at the user's first start and never
+unloads it, so `HKCU` stays for the workers and shims across the service's
+restarts (and a served account's profile can be deleted only after a
+reboot; an account that never logged on gets its profile here). It starts
+the worker and the shims with `CreateProcessAsUserW` in an environment made
+from that logon for every start, so what the user set in their environment
+since, `ZEUGHAUS_STATE_DIR` among it, reaches the next process; they run on
+the window station `zeughaus-<user>`, which admits SYSTEM and that user,
+because session 0's service desktop admits LocalSystem alone and a console
+program fails to start there. Their errors go to `zeughausd.log` in the
+user's state directory, the service's to `zeughausd.log` in its own; each
+keeps one previous file beyond 10 MB. The daemon starts each user's worker
+at its start (not after an `exec` of its own: its workers still run; after
+a restart of the Windows service, a new process, the worker it starts finds
+the one before holding `runner.lock` and exits) and again once the worker's
+parks have been missing for 30 s.
 
 **Routing** (`zeughaus-route`, wire in `zeughaus-link/src/route.rs`). Every
 exchange with a process of a host is routed: one weida request/reply stream
@@ -672,8 +696,11 @@ weida's redial (`Relink` on a local socket), and the tabs and splits come
 back with the same ids, so an editor keeps its active tab and focus. A
 worker whose park names another build is asked through `/worker/restart` to
 save its graphs and `exec` itself, at most once a minute. SIGINT/SIGTERM
-stop the daemon and leave shims and workers for the next one. On Windows the
-daemon restarts by exiting, and its boot task's wrapper starts it again.
+stop the daemon and leave shims and workers for the next one. The Windows
+service restarts on the control code 128 (`sc.exe control zeughausd 128`)
+the same way, except that it ends: it reports itself stopped with the
+service-specific exit code 1, which its failure actions answer by starting
+it again 5 s later. Stop and Shutdown stop it as SIGTERM does.
 
 **Lease and size.** Any number of viewers join a terminal; one holds its
 lease, and only its input reaches the program. kraxn's session hub decides
@@ -745,9 +772,9 @@ results keyed by (pin, tier, sequence).
 
 | what | where |
 |---|---|
-| hosts to reach | this machine's daemon by its `local.json` (`/var/lib/zeughausd/local.json`, else `<state-dir>/zeughausd/local.json`), direct daemon URLs in `remotes = ["weida://..."]` and CIs in `ci = [..]` of `<state-dir>/zeughaus.toml`, and the hosts the CIs list; the editor re-reads the files when they change. A graph lives on the worker it was created on and in that user's `<state-dir>/graphs/<id>.zgh` |
-| a host's daemon | `zeughausd serve [--state-dir D] [--config F]`; its state directory is `/var/lib/zeughausd` as root, else `<state-dir>/zeughausd`, and holds `zeughausd.toml` (section 1), `host.pem`, `local.json`, `zeughausd.lock`, a user daemon's `sock`, and per user `users/<user>/workspace.json` |
-| credentials | `<state-dir>` is `ZEUGHAUS_STATE_DIR`, else `$XDG_STATE_HOME/zeughaus`, else `~/.local/state/zeughaus` (`%LOCALAPPDATA%\zeughaus\state` on Windows; a root daemon takes a user's from the user's home). `client.pem` there is what the user's editor, `zeughaus-cli` and MCP server present: a host lets it in through `[[allow]]`, a CI through its certificate under the CI's `clients/` |
+| hosts to reach | this machine's daemon by its `local.json` (`/var/lib/zeughausd/local.json` or on Windows `%ProgramData%\zeughausd\local.json`, else `<state-dir>/zeughausd/local.json`), direct daemon URLs in `remotes = ["weida://..."]` and CIs in `ci = [..]` of `<state-dir>/zeughaus.toml`, and the hosts the CIs list; the editor re-reads the files when they change. A graph lives on the worker it was created on and in that user's `<state-dir>/graphs/<id>.zgh` |
+| a host's daemon | `zeughausd serve [--state-dir D] [--config F] [--service NAME]`; its state directory is `/var/lib/zeughausd` as root, `%ProgramData%\<NAME>` as the Windows service `NAME`, else `<state-dir>/zeughausd`, and holds `zeughausd.toml` (section 1), `host.pem`, `local.json`, `zeughausd.lock`, a user daemon's `sock`, the Windows service's `zeughausd.log` and `share\maintain.toml`, and per user `users/<user>/workspace.json` |
+| credentials | `<state-dir>` is `ZEUGHAUS_STATE_DIR`, else `$XDG_STATE_HOME/zeughaus`, else `~/.local/state/zeughaus` (`%LOCALAPPDATA%\zeughaus\state` on Windows; a root daemon takes a user's from the user's home, the Windows service from the environment of the user's logon). `client.pem` there is what the user's editor, `zeughaus-cli` and MCP server present: a host lets it in through `[[allow]]`, a CI through its certificate under the CI's `clients/` |
 | editor preferences | `<state-dir>/editor.toml` (`theme`, `tabs`), written by the editor when they change; `<state-dir>/themes/*.toml` are WezTerm colour schemes offered as themes by file name |
 | capture backend | the portal is used when `WAYLAND_DISPLAY` is set |
 | paths inside nodes | `db.database` `path` and `record.writer` `dir` are settings, resolved against the worker's working directory |
@@ -980,7 +1007,7 @@ editor lists CIs as `ci = ["<endpoint>"]` next to `remotes` in
 | sadala | `zeughausd serve` | root; worker `zeughaus` | `10.8.0.1:7443` | `sadala` |
 | tuco-pc | `zeughausd serve` (`system`) | root; workers `zeughaus` (containers, Windows VM) and `hannes` | `listen` of its `zeughausd.toml` | `tuco-pc` (default runner), `tuco-pc-hannes` |
 | atik (macOS) | `zeughausd serve`, launchd agent | `uebelacker` | `listen` of its `zeughausd.toml` | `atik` |
-| wohnzimmer (Windows 10) | `zeughausd serve`, boot task | `zeughaus` | `listen` of its `zeughausd.toml` | `wohnzimmer` (`os = "windows"`) |
+| wohnzimmer (Windows 10) | `zeughausd serve --service zeughausd`, Windows service | LocalSystem; worker `zeughaus` | `listen` of its `zeughausd.toml` | `wohnzimmer` (`os = "windows"`) |
 
 **Jobs are scripts.** Every `.sh`/`.ps1` file in `.zeughaus-ci/` with a TOML header
 between `# /// ci` and `# ///` is a job named after its file. The header
@@ -2027,8 +2054,8 @@ its build until it is reopened and `[update] running editors keep build
 <old> until they are reopened` is logged); a running `zeughaus-cli` keeps
 its build until it ends. The daemon restarts itself through the same path as
 its own `SIGUSR1` (section 9) on Unix; on Windows it saves the workspaces,
-logs `[daemon] restarting` and exits with 0, and the boot task's
-`zeughausd.cmd` loop starts the new binary about 5 s later. Each worker of
+logs `[daemon] restarting` and ends the service with the exit code 1, whose
+failure actions start the new binary 5 s later. Each worker of
 the old build is then asked to restart into the new one when it parks
 (`/worker/restart`). The CI's restart is an `exec` of its
 own path with the same arguments (`[ci] restarting`); its listeners are
@@ -2054,11 +2081,12 @@ The 4th start of an unconfirmed build is the rollback: each target's
 same with directories), the state becomes `refused = <n>`, `installed =
 <m>`, `previous = 0`, `confirmed = true`, `starts = 0`, `[update] build <n>
 did not come up 3 times; back to build <m>` is logged and the old binary is
-`exec`ed with the same arguments (Windows: the process exits and `zeughausd.cmd`
-starts it; a missing `.previous` logs that there is no previous build and
-carries on). Starts are counted across the supervisors' restarts (systemd's
-`Restart=`, launchd's `KeepAlive`, the `zeughausd.cmd` loop); at a spacing of
-about 3 to 5 s the 3 starts stay under systemd's default `StartLimitBurst`.
+`exec`ed with the same arguments (Windows: the process ends, and the
+service's failure actions start it again; a missing `.previous` logs that
+there is no previous build and carries on). Starts are counted across the
+supervisors' restarts (systemd's `Restart=`, launchd's `KeepAlive`, the
+Windows service's failure actions); at a spacing of about 3 to 5 s the 3
+starts stay under systemd's default `StartLimitBurst`.
 A refused build is not installed again; a newer one is tried normally.
 
 `zeughausd [--state-dir D] update status|rollback` and `zeughaus-ci
@@ -2072,7 +2100,7 @@ service to run it: <hint>`, the hint chosen by the `profile` in `install.toml`
 (`systemctl --user reload zeughausd` for desktop, `sudo systemctl reload
 zeughausd` for system, `launchctl kill
 SIGUSR1 gui/$(id -u)/net.doodleshnookie.zeughausd` for macos,
-`schtasks /End /TN zeughausd && schtasks /Run /TN zeughausd` for
+`sc.exe stop zeughausd && sc.exe start zeughausd` for
 windows, `sudo systemctl --user -M zeughaus-ci@ restart zeughaus-ci` for ci);
 without a `.previous` it fails with `no previous build to go back to`. Both
 binaries also answer `version` with `<version> build <n>` without touching
@@ -2089,9 +2117,11 @@ in `zeughaus_update::host`), the files of the archive's `share/` with
 puts `zeughausd` and `zeughaus-cli` side by side, with the editor beside
 them (`Zeughaus.app` in `~/Applications` on macOS). Service control
 (`systemctl` enable and reload or start, `--user` for desktop, `loginctl
-enable-linger` for the users a `system` daemon maps, `launchctl`, SIGUSR1 to
-editors) belongs to `install` only. For every newly installed build whose
-first start finds `install.toml`, `state.installed` equal to its own build
+enable-linger` for the users a `system` daemon maps, `launchctl`, the
+Windows service's registration with its failure actions and its start,
+SIGUSR1 to editors) belongs to `install` only. For every newly installed
+build whose first start finds `install.toml`, `state.installed` equal to its
+own build
 and `state.refreshed` different, the updater thread calls the product's
 refresh hook once with
 `<state-dir>/updates/<build>/staging/zeughaus-<version>-<platform>` and then

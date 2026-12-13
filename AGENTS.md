@@ -100,8 +100,10 @@ second worker on the same state directory (it holds
 A user's daemon keeps `host.pem`, `local.json`, its socket `sock`,
 `zeughausd.toml` and `users/<user>/workspace.json` in
 `<state-dir>/zeughausd/`; a root daemon keeps them in `/var/lib/zeughausd`
-and its socket in `/run/zeughausd/sock`. The user's state directory
-(`--state-dir`, `ZEUGHAUS_STATE_DIR`, else `~/.local/state/zeughaus`) holds
+and its socket in `/run/zeughausd/sock`, the Windows service `zeughausd`
+in `%ProgramData%\zeughausd` with the pipe `\\.\pipe\zeughausd`. The user's
+state directory (`--state-dir`, `ZEUGHAUS_STATE_DIR`, else
+`~/.local/state/zeughaus`, `%LOCALAPPDATA%\zeughaus\state` on Windows) holds
 the worker's graphs in `graphs/<id>.zgh` (one file per top-level graph), its
 runs and `enlist.toml`, and `client.pem`, the key the user's editor and
 `zeughaus-cli` present. An editor reaches this machine's daemon through its
@@ -514,7 +516,8 @@ raises a notice in every connected editor.
 `zeughaus-cli [--state-dir D] maintain` prints each task with its last
 result and age from `<state-dir>/maintain/<name>.json`. The wohnzimmer
 worker's file is `deploy/windows/maintain.toml`, which the release's `share/`
-carries and `install windows` and every update write to its state directory.
+carries and `install windows` and every update write to the service's
+`share\maintain.toml`; `C:\zeughaus\state\maintain.toml` links to it.
 A maintenance task sees `ZEUGHAUS_STATE_DIR`, so a task
 `zeughaus-cli tidy` works on that worker's state directory. `tidy
 [--dry-run] [--list]` asks the CI for its repositories and keeps their
@@ -588,7 +591,7 @@ host's `local.json` and names its runners by host and user:
 | sadala | root, `10.8.0.1:7443` | `sadala` (`zeughaus`) | `deploy/setup-sadala.sh` (also the CI) |
 | tuco-pc | root, `system` profile | `tuco-pc` (`zeughaus`: containers, the `win11` VM; the default runner), `tuco-pc-hannes` (`hannes`) | `deploy/setup-system.sh` |
 | atik (macOS) | launchd agent `net.doodleshnookie.zeughausd`, log `~/Library/Logs/zeughausd.log` | `atik` | `sh deploy/bootstrap.sh macos` |
-| wohnzimmer (Windows 10, LAN `10.0.0.13`) | user `zeughaus`, boot task `zeughausd` (S4U), worker state `C:\zeughaus\state`, daemon state `C:\zeughaus\state\zeughausd`, log `C:\zeughaus\state\zeughausd.log` | `wohnzimmer` (`os = "windows"`, builds `windows-amd64`) | `deploy/setup-windows.sh [--setup] zeughaus@10.8.0.12` |
+| wohnzimmer (Windows 10, LAN `10.0.0.13`) | the Windows service `zeughausd` (LocalSystem), state and log `%ProgramData%\zeughausd`; the worker of `zeughaus` (S4U), its state and log `C:\zeughaus\state` | `wohnzimmer` (`os = "windows"`, builds `windows-amd64`) | `deploy/setup-windows.sh [--setup] zeughaus@10.8.0.12` |
 
 In `ci.toml`, `[hosts.<alias>]` holds a host's `fingerprint`;
 `default_runner` names the runner of every job without a `machine` or
@@ -651,18 +654,24 @@ status, raises no red alert and cannot be rerun; `/ci` answers a job's last
 lines as text (`Log`) and lists the `[platforms]`.
 
 The Windows runner `wohnzimmer` is the living-room PC, used by someone else
-at its console. Everything of zeughaus is under `C:\zeughaus`, readable by
-its account and SYSTEM only: `bin\` (binaries and the `zeughausd.cmd` loop
-the boot task runs, which sets `ZEUGHAUS_STATE_DIR=C:\zeughaus\state`),
-`state\` (the worker's; the daemon's is `state\zeughausd\`), `src\` (the
-`bootstrap.ps1` that `setup-windows.sh` uploads), `cargo\`
-and `rustup\`. Its WireGuard tunnel `sadala` (`C:\zeughaus\wg\sadala.conf`,
-the WireGuard for Windows service) gives it `10.8.0.12`; the firewall admits
-the daemon from `10.8.0.0/24` only. It runs `.ps1` jobs on its host in the
-worker's `ci\work\<repo>\host`, has no containers or machines, and updates
-itself like the other hosts: the daemon exits and the boot task's
-`zeughausd.cmd` loop starts the new binary about 5 s later. A running
-editor there keeps its build until it is reopened.
+at its console. `zeughausd` runs there as the Windows service `zeughausd`
+(LocalSystem; binaries in `C:\Program Files\zeughaus`, which is on the
+machine's `PATH`; state, `zeughausd.toml` and log in
+`%ProgramData%\zeughausd`) and starts the worker and terminals of the
+account `zeughaus` as that account, logged on without a password (S4U: the
+account has the right "Log on as a batch job"). Everything of that account
+is under `C:\zeughaus`, readable by it and SYSTEM only: `state\` (its
+worker's state directory, short for cargo's paths, which
+`ZEUGHAUS_STATE_DIR` in the account's environment names), `src\` (the
+`bootstrap.ps1` that `setup-windows.sh` uploads), `cargo\` and `rustup\`.
+Its WireGuard tunnel `sadala` (`C:\zeughaus\wg\sadala.conf`, the WireGuard
+for Windows service) gives it `10.8.0.12`; the firewall admits the service
+from `10.8.0.0/24` only. It runs `.ps1` jobs on its host in the worker's
+`ci\work\<repo>\host`, has no containers or machines, and updates itself
+like the other hosts: the service ends for the restart and its failure
+actions start the new binary 5 s later, while the worker and the terminals
+run on and park again. A running editor there keeps its build until it is
+reopened.
 
 On macOS the runner's container engine is Apple's `container` (Homebrew
 formula `container`), not podman. The runner starts its system on demand
@@ -688,10 +697,11 @@ is. `deploy/setup-system.sh` (a Linux workstation),
 `deploy/setup-sadala.sh [--ci-toml <file>]` (from a workstation, last) and
 `deploy/setup-windows.sh [--setup] <ssh-host>` do a host's root-only or
 remote one-time part (packages, users, trust, units) and then run the
-bootstrap on it; `deploy/windows/bootstrap.ps1 [-Channel dev] [-Url ...]`
-is the Windows bootstrap. Who a daemon serves is its `zeughausd.toml`,
-written by hand before the install. Rollout order: tuco-pc, atik,
-wohnzimmer, and sadala last, so the CI keeps publishing throughout.
+bootstrap on it; `deploy/windows/bootstrap.ps1 [-Channel dev] [-Url ...]
+[-Service zeughausd]` is the Windows bootstrap. Who a daemon serves is its
+`zeughausd.toml`, written by hand before the install. Rollout order:
+tuco-pc, atik, wohnzimmer, and sadala last, so the CI keeps publishing
+throughout.
 
 `zeughausd [--state-dir D] install <system|desktop|macos|windows>
 [--channel C] [--bin-dir B] [--from DIR] [--no-service]` writes a profile
@@ -706,9 +716,12 @@ every one: `system` (Linux, as root) into `/usr/local/bin`, the unit
 `--bin-dir` (`$CARGO_HOME/bin` or `~/.cargo/bin`), the user unit, desktop
 entry and icon, `systemctl --user` enable and reload or start; `macos` into
 `--bin-dir` and `Zeughaus.app` into `~/Applications`, the launchd agent
-plist, `launchctl kill SIGUSR1` or `bootstrap`; `windows` into `--bin-dir`
-(required, `C:\zeughaus\bin`) and `maintain.toml`, with no service control
-(the bootstrap script stops and starts the task). Running editors of the
+plist, `launchctl kill SIGUSR1` or `bootstrap`; `windows` (as an
+administrator) into `--bin-dir` (`C:\Program Files\zeughaus` by default)
+and `share\maintain.toml` into `%ProgramData%\<service>` (`--service`,
+`zeughausd` by default), the service registered or updated (LocalSystem,
+started at boot, started again 5 s after it ended for a restart or failed)
+and started, or stopped and started again. Running editors of the
 installed binary get SIGUSR1. Every profile also writes `update.toml`
 (`channel`) and `install.toml` (`profile`, `bin_dir`) into the daemon's
 state directory and prints `[install] <profile> from build <n>`. The
@@ -745,9 +758,8 @@ copy gets `SIGUSR1` (Linux: a process whose `exe` is that file or
 `(deleted)` and that catches it; macOS: `pgrep -f` on the app's binary;
 Windows: none, editors keep their build until reopened), and the daemon
 restarts the way its own `SIGUSR1` does and then has each worker of the old
-build restart into the new one. On Windows the daemon restarts by exiting,
-which the boot task's `zeughausd.cmd` loop answers by starting the new
-binary. A failed
+build restart into the new one. On Windows the service ends for the
+restart, and its failure actions start the new binary 5 s later. A failed
 attempt is logged as `[update] build <n>: <error>` and not tried again by
 that process.
 
@@ -757,9 +769,10 @@ Each start of an installed, unconfirmed build counts; after 120 s of running
 it is confirmed (`[update] build <n> confirmed`). The 4th start of an
 unconfirmed build puts the `.previous` files back, refuses that build until a
 newer one is published, logs `[update] build <n> did not come up 3 times; back
-to build <m>` and `exec`s the old binary (Windows: exits, and `zeughausd.cmd`
-restarts it). `zeughausd [--state-dir D] update status|rollback` and
-`zeughaus-ci [--state-dir D] update status|rollback` read and undo that:
+to build <m>` and `exec`s the old binary (Windows: the process ends, and the
+service's failure actions start it again). `zeughausd [--state-dir D]
+update status|rollback` and `zeughaus-ci [--state-dir D] update
+status|rollback` read and undo that:
 `status` prints `following <channel> at <url>` (or `not following a channel
 (no update.toml)`), `running build <own> (<version>)`, `installed <n>,
 previous <m>, confirmed|unconfirmed, <k> starts` and `refused <n|->`;
@@ -836,7 +849,8 @@ target/agent/debug/zeughaus ctl /tmp/zh-agent.sock screenshot /tmp/shot.png
 The daemon serves the agent's own user, keeps its state in
 `/tmp/zh-agent/zeughausd/`, and starts its worker on `/tmp/zh-agent` and
 the shims from `target/agent/debug/zeughausd`. The editor and
-`zeughaus-cli` take `/var/lib/zeughausd/local.json` as this machine's
+`zeughaus-cli` take `/var/lib/zeughausd/local.json` (on Windows
+`%ProgramData%\zeughausd\local.json`) as this machine's
 daemon before `$ZEUGHAUS_STATE_DIR/zeughausd/local.json`: on a host with a
 root daemon an agent's editor reaches the user's own workspace there, not
 the agent's daemon, so there an agent works in the simulation (below).

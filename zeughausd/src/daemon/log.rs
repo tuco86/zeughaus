@@ -1,7 +1,6 @@
 //! The logs of the Windows service and of the processes it starts as their
 //! users: no console or journal takes their errors there, so each writes to
-//! a `zeughausd.log`, and one previous file beyond 10 MB is kept, as the
-//! boot task's wrapper kept it.
+//! a `zeughausd.log`, and one previous file beyond 10 MB is kept.
 
 use std::fs::File;
 use std::path::Path;
