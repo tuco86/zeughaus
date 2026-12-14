@@ -1,0 +1,432 @@
+[
+  {
+    "name": "a bare open ticket",
+    "doc": {
+      "repo": "demo",
+      "number": 5,
+      "kind": "ticket",
+      "title": "Doc 5",
+      "state": "open",
+      "source": "weida",
+      "created": 1000000,
+      "changed": 1000000,
+      "approved": null,
+      "released": null,
+      "links": [],
+      "merged": [],
+      "into": null,
+      "runs_on": [],
+      "placement": [],
+      "body": "",
+      "plan_text": "",
+      "revision": 0,
+      "planner": null,
+      "auto_approve": false,
+      "feedback": "",
+      "onboard": null,
+      "note": ""
+    },
+    "docs": [],
+    "now": 1000000,
+    "text": "#5 ticket open: Doc 5\nfrom weida\ncreated 0m ago\n\n"
+  },
+  {
+    "name": "a done ticket: links, filed tickets, suggestion, proposal, comments, plan and report",
+    "doc": {
+      "repo": "demo",
+      "number": 4,
+      "kind": "ticket",
+      "title": "Store plans in the CI",
+      "state": "done",
+      "source": "zeughaus",
+      "created": 989200,
+      "changed": 999000,
+      "approved": 990000,
+      "released": 989500,
+      "links": [
+        {
+          "kind": "depends_on",
+          "number": 2
+        },
+        {
+          "kind": "related",
+          "number": 3,
+          "repo": "weida"
+        },
+        {
+          "kind": "related",
+          "number": 6,
+          "repo": "demo"
+        }
+      ],
+      "merged": [
+        11
+      ],
+      "into": null,
+      "runs_on": [],
+      "placement": [
+        "atik",
+        "wohnzimmer"
+      ],
+      "body": "\n\n# Store plans in the CI\r\n\r\nPlease do it.\n\n",
+      "plan_text": "# Store plans\n\nDo it.\n\n",
+      "revision": 2,
+      "planner": {
+        "runner": "atik",
+        "omp_session": "/home/hannes/.omp/sessions/x.jsonl"
+      },
+      "auto_approve": false,
+      "feedback": "",
+      "onboard": null,
+      "note": "",
+      "filed": [
+        {
+          "repo": "weida",
+          "number": 7,
+          "title": "Keep the corpus"
+        },
+        {
+          "repo": "demo",
+          "number": 12,
+          "title": "Later part"
+        }
+      ],
+      "comments": [
+        {
+          "author": "hannes@tuco-pc",
+          "at": 992800,
+          "text": "first line\n\nthird line"
+        },
+        {
+          "author": "agent@atik",
+          "at": 999970,
+          "text": "short"
+        }
+      ],
+      "suggestion": {
+        "verdict": "merge",
+        "into": 3,
+        "reason": "same work\nas #3",
+        "text": "",
+        "model": "claude-haiku-5-5",
+        "created": 999880
+      },
+      "report": {
+        "text": "Did it.\n",
+        "written": 827200,
+        "from_transcript": true
+      }
+    },
+    "docs": [
+      {
+        "repo": "demo",
+        "number": 9,
+        "kind": "ticket",
+        "title": "Doc 9",
+        "state": "open",
+        "source": "user",
+        "created": 0,
+        "changed": 0,
+        "approved": null,
+        "released": null,
+        "links": [
+          {
+            "kind": "depends_on",
+            "number": 4
+          }
+        ],
+        "merged": [],
+        "into": null,
+        "runs_on": [],
+        "placement": [],
+        "body": "",
+        "plan_text": "",
+        "revision": 0,
+        "planner": null,
+        "auto_approve": false,
+        "feedback": "",
+        "onboard": null,
+        "note": ""
+      },
+      {
+        "repo": "demo",
+        "number": 7,
+        "kind": "ticket",
+        "title": "Doc 7",
+        "state": "open",
+        "source": "user",
+        "created": 0,
+        "changed": 0,
+        "approved": null,
+        "released": null,
+        "links": [
+          {
+            "kind": "related",
+            "number": 4
+          }
+        ],
+        "merged": [],
+        "into": null,
+        "runs_on": [],
+        "placement": [],
+        "body": "",
+        "plan_text": "",
+        "revision": 0,
+        "planner": null,
+        "auto_approve": false,
+        "feedback": "",
+        "onboard": null,
+        "note": ""
+      },
+      {
+        "repo": "demo",
+        "number": 8,
+        "kind": "ticket",
+        "title": "Doc 8",
+        "state": "open",
+        "source": "user",
+        "created": 0,
+        "changed": 0,
+        "approved": null,
+        "released": null,
+        "links": [
+          {
+            "kind": "depends_on",
+            "number": 4,
+            "repo": "weida"
+          }
+        ],
+        "merged": [],
+        "into": null,
+        "runs_on": [],
+        "placement": [],
+        "body": "",
+        "plan_text": "",
+        "revision": 0,
+        "planner": null,
+        "auto_approve": false,
+        "feedback": "",
+        "onboard": null,
+        "note": ""
+      },
+      {
+        "repo": "demo",
+        "number": 4,
+        "kind": "ticket",
+        "title": "Store plans in the CI",
+        "state": "done",
+        "source": "zeughaus",
+        "created": 989200,
+        "changed": 999000,
+        "approved": null,
+        "released": null,
+        "links": [
+          {
+            "kind": "depends_on",
+            "number": 2
+          },
+          {
+            "kind": "related",
+            "number": 4
+          }
+        ],
+        "merged": [],
+        "into": null,
+        "runs_on": [],
+        "placement": [],
+        "body": "",
+        "plan_text": "",
+        "revision": 0,
+        "planner": null,
+        "auto_approve": false,
+        "feedback": "",
+        "onboard": null,
+        "note": ""
+      }
+    ],
+    "now": 1000000,
+    "text": "#4 ticket done: Store plans in the CI\nfrom zeughaus\ncreated 3h ago\nlinks: depends on #2, related #weida-3, related #6; related #7, blocks #9\nfiled: #weida-7 (Keep the corpus), #12 (Later part)\nsuggestion: merge it into #3 (claude-haiku-5-5, 2m ago): same work\n\nPlease do it.\n\n## Comments\n\n- hannes@tuco-pc, 2h ago:\n  first line\n\n  third line\n- agent@atik, 0m ago:\n  short\n\n## Plan (revision 2)\n\n# Store plans\n\nDo it.\n\n## Report (from the master's transcript, 2d ago)\n\nDid it.\n"
+  },
+  {
+    "name": "an onboarding request whose last attempt failed",
+    "doc": {
+      "repo": "griasdi",
+      "number": 3,
+      "kind": "onboarding",
+      "title": "Join griasdi",
+      "state": "open",
+      "source": "zeughaus",
+      "created": 999000,
+      "changed": 999500,
+      "approved": null,
+      "released": null,
+      "links": [],
+      "merged": [],
+      "into": null,
+      "runs_on": [],
+      "placement": [],
+      "body": "# Join griasdi\n\nIt builds the site.",
+      "plan_text": "",
+      "revision": 0,
+      "planner": null,
+      "auto_approve": false,
+      "feedback": "",
+      "onboard": {
+        "url": "https://git.doodleshnookie.net/tuco86/griasdi.git",
+        "default_branch": "main",
+        "grants": {
+          "API_TOKEN": [
+            "nightly"
+          ],
+          "DEPLOY_KEY": [
+            "push main",
+            "tag v*"
+          ]
+        },
+        "prerequisites": [
+          "a sudo rule for deploy.sh",
+          "a served directory /srv/griasdi"
+        ]
+      },
+      "note": "hook: 404 Not Found",
+      "suggestion": {
+        "verdict": "rewrite",
+        "into": null,
+        "reason": "too vague",
+        "text": "# Join griasdi\n\nBetter text.",
+        "model": "claude-haiku-5-5",
+        "created": 996400
+      }
+    },
+    "docs": [],
+    "now": 1000000,
+    "text": "#3 onboarding open: Join griasdi\nfrom zeughaus\ncreated 16m ago\nsuggestion: rewrite it (claude-haiku-5-5, 1h ago): too vague\n\n> Last attempt failed: hook: 404 Not Found\n\nIt builds the site.\n\n## Onboarding\n\n- repository: https://git.doodleshnookie.net/tuco86/griasdi.git\n- default branch: main\n- grants: API_TOKEN: nightly; DEPLOY_KEY: push main, tag v*\n- host prerequisites, confirmed by the owner:\n  - [ ] a sudo rule for deploy.sh\n  - [ ] a served directory /srv/griasdi\n"
+  },
+  {
+    "name": "a body without a title stays whole, and a report the session wrote",
+    "doc": {
+      "repo": "demo",
+      "number": 6,
+      "kind": "ticket",
+      "title": "No title",
+      "state": "in_progress",
+      "source": "user",
+      "created": 0,
+      "changed": 0,
+      "approved": null,
+      "released": null,
+      "links": [],
+      "merged": [],
+      "into": null,
+      "runs_on": [],
+      "placement": [],
+      "body": "No title here\n# Not first\n",
+      "plan_text": "",
+      "revision": 0,
+      "planner": null,
+      "auto_approve": false,
+      "feedback": "",
+      "onboard": null,
+      "note": "",
+      "suggestion": {
+        "verdict": "plan",
+        "into": null,
+        "reason": "ready",
+        "text": "",
+        "model": "m",
+        "created": 1000001
+      },
+      "report": {
+        "text": "Partly.",
+        "written": 999999,
+        "from_transcript": false
+      }
+    },
+    "docs": [],
+    "now": 1000000,
+    "text": "#6 ticket in_progress: No title\nfrom user\ncreated 11d ago\nsuggestion: plan it now (m, 0m ago): ready\n\nNo title here\n# Not first\n\n## Report (0m ago)\n\nPartly.\n"
+  },
+  {
+    "name": "an approved request without grants, and a merge without a target",
+    "doc": {
+      "repo": "kraxn",
+      "number": 2,
+      "kind": "onboarding",
+      "title": "Join kraxn",
+      "state": "approved",
+      "source": "kraxn",
+      "created": 900000,
+      "changed": 950000,
+      "approved": null,
+      "released": null,
+      "links": [],
+      "merged": [],
+      "into": null,
+      "runs_on": [],
+      "placement": [],
+      "body": "# Join kraxn",
+      "plan_text": "",
+      "revision": 0,
+      "planner": null,
+      "auto_approve": false,
+      "feedback": "",
+      "onboard": {
+        "url": "github.com/tuco86/kraxn",
+        "default_branch": "trunk",
+        "grants": {},
+        "prerequisites": []
+      },
+      "note": "",
+      "suggestion": {
+        "verdict": "merge",
+        "into": null,
+        "reason": "duplicate",
+        "text": "",
+        "model": "m",
+        "created": 999000
+      }
+    },
+    "docs": [],
+    "now": 1000000,
+    "text": "#2 onboarding approved: Join kraxn\nfrom kraxn\ncreated 1d ago\nsuggestion: merge it (m, 16m ago): duplicate\n\n\n\n## Onboarding\n\n- repository: github.com/tuco86/kraxn\n- default branch: trunk\n- grants: none\n"
+  },
+  {
+    "name": "a dismissed ticket with nothing but its header",
+    "doc": {
+      "repo": "demo",
+      "number": 8,
+      "kind": "ticket",
+      "title": "Doc 8",
+      "state": "dismissed",
+      "source": "job.nightly",
+      "created": 0,
+      "changed": 0,
+      "approved": null,
+      "released": null,
+      "links": [],
+      "merged": [],
+      "into": null,
+      "runs_on": [],
+      "placement": [],
+      "body": "   \n\n",
+      "plan_text": "",
+      "revision": 0,
+      "planner": null,
+      "auto_approve": false,
+      "feedback": "",
+      "onboard": null,
+      "note": "",
+      "suggestion": {
+        "verdict": "dismiss",
+        "into": null,
+        "reason": "obsolete",
+        "text": "",
+        "model": "m",
+        "created": 0
+      }
+    },
+    "docs": [],
+    "now": 1000000,
+    "text": "#8 ticket dismissed: Doc 8\nfrom job.nightly\ncreated 11d ago\nsuggestion: dismiss it (m, 11d ago): obsolete\n\n"
+  }
+]

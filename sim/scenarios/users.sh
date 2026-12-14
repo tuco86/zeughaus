@@ -17,7 +17,7 @@ units=$(as_root "$HOME_A" systemctl --user -M zeughaus@ list-units --no-legend -
 grep -q "^zeughaus-shim-$terminal.service " <<<"$units" ||
     fail "zeughaus's manager runs no unit of shim $terminal: $units"
 
-if out=$(cli term dump --host home-a --user zeughaus "$terminal" 2>&1); then
+if out=$(cli term read --host home-a --user zeughaus "$terminal" 2>&1); then
     fail "desk's key read terminal $terminal of zeughaus on home-a: $out"
 fi
 grep -qi denied <<<"$out" || fail "reading zeughaus's terminal was not denied: $out"

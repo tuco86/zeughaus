@@ -4,12 +4,12 @@
 # records how it ended, and its archived log is read back at the CI.
 . "$(dirname "$0")/../lib.sh"
 
-opened=$(cli ci open-session --json --runner home-a-hannes sim) || fail "open-session failed"
+opened=$(cli --json session open --runner home-a-hannes --repo sim) || fail "session open failed"
 id=$(json .session.id <<<"$opened")
 [ "$(json .session.runner <<<"$opened")" = home-a-hannes ] || fail "session $id: $opened"
 
 session_state() {
-    cli ci session --json "$id" | json .session.state
+    cli --json session show "$id" | json .session.state
 }
 session_ended() {
     [ "$(session_state)" = ended ]
@@ -24,10 +24,10 @@ done
 as_root "$CI" test -d "$CI_STATE/ci/sessions/$id/log" || fail "the CI keeps no log of session $id"
 
 wait_until 60 session_ended || fail "session $id did not end"
-code=$(cli ci session --json "$id" | json .session.code)
+code=$(cli --json session show "$id" | json .session.code)
 [ "$code" = 0 ] || fail "session $id ended with code $code"
 
-log=$(cli term dump --ci "session-$id" --rows 200) || fail "the CI's log of session $id cannot be read"
+log=$(cli term read --archived "session-$id" --rows 200) || fail "the CI's log of session $id cannot be read"
 grep -qx 'ZEUGHAUS_PLAN_SESSION=sim *' <<<"$log" || fail "session $id's log names no ZEUGHAUS_PLAN_SESSION=sim:
 $log"
 grep -q '^fake-omp ' <<<"$log" || fail "session $id's log shows no omp:

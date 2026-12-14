@@ -1,0 +1,136 @@
+[
+  {
+    "name": "no stores",
+    "repo": "demo",
+    "states": [],
+    "now": 1000,
+    "text": "no state in demo"
+  },
+  {
+    "name": "one line per store with its newest version",
+    "repo": "demo",
+    "states": [
+      {
+        "name": "corpus",
+        "versions": [
+          {
+            "number": 12,
+            "saved": 299970,
+            "bytes": 2500000,
+            "files": 40
+          },
+          {
+            "number": 11,
+            "saved": 292700,
+            "bytes": 2000000,
+            "files": 38
+          }
+        ]
+      },
+      {
+        "name": "seen",
+        "versions": [
+          {
+            "number": 12,
+            "saved": 299400,
+            "bytes": 1000,
+            "files": 1
+          }
+        ]
+      },
+      {
+        "name": "empty",
+        "versions": []
+      },
+      {
+        "name": "big",
+        "versions": [
+          {
+            "number": 9,
+            "saved": 100000,
+            "bytes": 250000,
+            "files": 3
+          }
+        ]
+      }
+    ],
+    "now": 300000,
+    "text": "corpus  #12 2.5 MB 40 files, saved 30 s ago (2 versions)\nseen  #12 0.0 MB 1 files, saved 10 min ago (1 versions)\nbig  #9 0.2 MB 3 files, saved 55 h ago (1 versions)"
+  },
+  {
+    "name": "one store's versions",
+    "repo": "demo",
+    "store": "corpus",
+    "states": [
+      {
+        "name": "corpus",
+        "versions": [
+          {
+            "number": 12,
+            "saved": 299970,
+            "bytes": 2500000,
+            "files": 40
+          },
+          {
+            "number": 11,
+            "saved": 292700,
+            "bytes": 12250000,
+            "files": 38
+          },
+          {
+            "number": 4,
+            "saved": 310000,
+            "bytes": 0,
+            "files": 0
+          }
+        ]
+      },
+      {
+        "name": "seen",
+        "versions": [
+          {
+            "number": 12,
+            "saved": 299400,
+            "bytes": 1000,
+            "files": 1
+          }
+        ]
+      }
+    ],
+    "now": 300000,
+    "text": "corpus  #12 2.5 MB 40 files, saved 30 s ago\ncorpus  #11 12.2 MB 38 files, saved 2 h ago\ncorpus  #4 0.0 MB 0 files, saved 0 s ago"
+  },
+  {
+    "name": "a store that is not there",
+    "repo": "demo",
+    "store": "other",
+    "states": [
+      {
+        "name": "seen",
+        "versions": [
+          {
+            "number": 12,
+            "saved": 299400,
+            "bytes": 1000,
+            "files": 1
+          }
+        ]
+      }
+    ],
+    "now": 300000,
+    "error": "no state other in demo"
+  },
+  {
+    "name": "a store without versions is not there",
+    "repo": "demo",
+    "store": "empty",
+    "states": [
+      {
+        "name": "empty",
+        "versions": []
+      }
+    ],
+    "now": 300000,
+    "error": "no state empty in demo"
+  }
+]

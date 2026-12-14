@@ -1,5 +1,5 @@
 //! What travels between the processes over weida, and the identities they
-//! present: editors, `zeughaus-cli`, hosts (the daemon, its users' workers
+//! present: editors, `zh`, hosts (the daemon, its users' workers
 //! and terminals) and the CI.
 //!
 //! A user's worker holds its own graph document and serves it on
@@ -36,7 +36,7 @@
 //! a local process finds the CI's pinned URL.
 //!
 //! [`names`], [`files`], [`maintain`] and [`agents`] are what the worker and
-//! `zeughaus-cli` share on one host besides: the shape of a name, atomic
+//! `zh` share on one host besides: the shape of a name, atomic
 //! files, `maintain.toml` with the records of its tasks, and the clones agent
 //! sessions work in.
 

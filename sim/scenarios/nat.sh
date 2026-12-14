@@ -3,10 +3,10 @@
 # reaches work-a directly, not even a port that is open there.
 . "$(dirname "$0")/../lib.sh"
 
-route=$(cli hosts | grep '^work-a ') || fail "hosts lists no work-a"
+route=$(cli host list | grep '^work-a ') || fail "host list lists no work-a"
 [[ $route == *" ci "* ]] || fail "desk takes no CI route to work-a: $route"
 
-n=$(cli term spawn --host work-a) || fail "term spawn on work-a failed"
+n=$(cli term open --host work-a) || fail "term open on work-a failed"
 cli term send --host work-a "$n" 'echo nat-marker' >/dev/null || fail "term send failed"
 wait_until 15 dump_shows work-a - "$n" nat-marker ||
     fail "terminal $n of work-a does not show nat-marker"

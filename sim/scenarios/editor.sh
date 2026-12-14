@@ -22,7 +22,7 @@ home_a_terminals() {
     cli term list --host home-a | awk '$3 == "running" { print $1 }' | sort
 }
 
-first=$(cli term spawn --host home-a) || fail "term spawn on home-a failed"
+first=$(cli term open --host home-a) || fail "term open on home-a failed"
 label="hannes@home-a: ~"
 wait_until 20 middle_of "$label" || fail "the editor shows no tab $label"
 # shellcheck disable=SC2046

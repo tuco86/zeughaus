@@ -537,7 +537,7 @@ impl UserHost {
         }
     }
 
-    /// A work shell in the checkout of `origin`: `zeughaus-cli work`, which
+    /// A work shell in the checkout of `origin`: `zh session work`, which
     /// clones a missing checkout at `branch`, then becomes the user's shell
     /// there. The daemon creates nothing in the user's home: it may run as
     /// root.
@@ -554,6 +554,7 @@ impl UserHost {
             label: format!("~/work/{name}"),
             program: self.shared.cli.to_string_lossy().into_owned(),
             args: vec![
+                "session".to_owned(),
                 "work".to_owned(),
                 origin.to_owned(),
                 "--branch".to_owned(),

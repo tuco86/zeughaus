@@ -14,6 +14,7 @@ use zeughaus_link::{CiReply, CiRequest, DocKind, DocState, DocView, JobDefView, 
 use super::client::Client;
 use super::snapshot::{git, toplevel, without_credentials};
 use super::tools::{one_line, short, unexpected};
+use crate::exit::Failure;
 
 /// A git checkout, as far as the CI needs to know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +79,7 @@ pub async fn ask_with(
     checkout: &Checkout,
     jobs: bool,
     setup: bool,
-) -> Result<RepoAnswer, String> {
+) -> Result<RepoAnswer, Failure> {
     let request = CiRequest::Repo {
         origin: checkout.origin.clone(),
         sha: checkout.head.clone(),

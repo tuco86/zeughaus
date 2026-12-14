@@ -1,5 +1,5 @@
-//! `zeughaus-cli tidy [--dry-run] [--list]`: keeps the checkouts of the
-//! CI's repositories on this host in shape. A maintenance task runs it.
+//! `zh checkout tidy [--dry-run]`: keeps the checkouts of the CI's
+//! repositories on this host in shape. A maintenance task runs it.
 //!
 //! The repositories are the ones the CI lists. For each, the checkouts are
 //! the user's work checkout `<work root>/<origin>` with its linked
@@ -17,21 +17,23 @@
 //!
 //! A checkout a session holds (its `.git/zeughaus-session.lock`) is skipped,
 //! and so is a `target/` cargo is building in. Its own reflog entries are
-//! marked `zeughaus-tidy` and do not count as activity. `--list` prints the
-//! repositories' origins, one per line, for tools that must leave these
-//! checkouts to `tidy`.
+//! marked `zeughaus-tidy` and do not count as activity. `zh checkout list`
+//! prints the repositories' origins, one per line, for tools that must
+//! leave these checkouts to `tidy`.
 
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde_json::json;
 use zeughaus_link::agents::{agent_root, checkout_of, master_dir, plan_clone_dir, work_root};
 use zeughaus_link::{CiReply, CiRequest, RepoDocsView, normalize_origin};
 
 use crate::agents::SESSION_LOCK;
-use crate::mcp::client::{Client, Link};
+use crate::ci::client::{Client, Link};
+use crate::exit::{Answer, Exit, Failure};
 
 /// How long a cargo `target/` may go without a build.
 const TARGET_IDLE: Duration = Duration::from_secs(24 * 3_600);
@@ -41,53 +43,47 @@ const CHECKOUT_IDLE: Duration = Duration::from_secs(72 * 3_600);
 const REFLOG_ACTION: &str = "zeughaus-tidy";
 /// The first line of the `CACHEDIR.TAG` cargo writes into its `target/`.
 const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
-const USAGE: &str = "usage: zeughaus-cli tidy [--dry-run] [--list]";
 
-pub fn run(args: &[String], state_dir: &Path) -> ExitCode {
-    let (mut dry_run, mut list) = (false, false);
-    for arg in args {
-        match arg.as_str() {
-            "--dry-run" => dry_run = true,
-            "--list" => list = true,
-            other => {
-                eprintln!("[tidy] unexpected argument {other:?}\n{USAGE}");
-                return ExitCode::from(2);
-            }
-        }
-    }
-    let repos = match ci_repos(state_dir) {
-        Ok(repos) => repos,
-        Err(e) => {
-            println!("[tidy] no answer from the CI: {e}; nothing done");
-            return ExitCode::from(2);
-        }
-    };
-    if list {
-        for repo in &repos {
-            println!("{}", repo.origin);
-        }
-        return ExitCode::SUCCESS;
-    }
+/// `zh checkout tidy`: works on the checkouts of every repository of the
+/// CI. Each action is printed as it happens, so the answer's text is empty;
+/// with `json` nothing is printed until the list of actions.
+pub fn tidy(
+    state_dir: &Path,
+    ci: Option<String>,
+    dry_run: bool,
+    json: bool,
+) -> Result<Answer, Failure> {
+    let repos = ci_repos(state_dir, ci)
+        .map_err(|e| Failure::new(e.exit, format!("{}; nothing done", e.message)))?;
     let work = work_root();
     let mut tidy = Tidy::new(SystemTime::now(), dry_run);
+    tidy.live = !json;
     for repo in &repos {
         let targets = targets(&repo.origin, state_dir, work.as_deref());
         tidy.repo(&targets, &repo.default_branch);
     }
-    if tidy.failed {
-        ExitCode::FAILURE
+    let answer = Answer::new(String::new(), json!({ "actions": tidy.said }));
+    Ok(if tidy.failed {
+        answer.exiting(Exit::Failed)
     } else {
-        ExitCode::SUCCESS
-    }
+        answer
+    })
+}
+
+/// `zh checkout list`: the origins of the CI's repositories.
+pub fn list(state_dir: &Path, ci: Option<String>) -> Result<Answer, Failure> {
+    let repos = ci_repos(state_dir, ci)?;
+    let origins: Vec<&str> = repos.iter().map(|repo| repo.origin.as_str()).collect();
+    Ok(Answer::new(origins.join("\n"), json!(origins)))
 }
 
 /// The repositories of the CI's `ci.toml`.
-fn ci_repos(state_dir: &Path) -> Result<Vec<RepoDocsView>, String> {
+fn ci_repos(state_dir: &Path, ci: Option<String>) -> Result<Vec<RepoDocsView>, Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("cannot start the async runtime: {e}"))?;
-    let client = Client::new(Link::resolve(None, state_dir));
+        .map_err(|e| Failure::failed(format!("cannot start the async runtime: {e}")))?;
+    let client = Client::new(Link::resolve(ci, state_dir));
     let asked = runtime.block_on(async {
         let asked = client.ci(CiRequest::Overview).await;
         client.shutdown().await;
@@ -95,7 +91,7 @@ fn ci_repos(state_dir: &Path) -> Result<Vec<RepoDocsView>, String> {
     });
     match asked? {
         CiReply::Overview { overview } => Ok(overview.repos),
-        other => Err(crate::mcp::unexpected(&other)),
+        other => Err(crate::ci::unexpected(&other)),
     }
 }
 
@@ -218,10 +214,12 @@ fn parse_worktrees(list: &str) -> Vec<Worktree> {
 struct Tidy {
     now: SystemTime,
     dry_run: bool,
-    /// An `error` line was printed.
+    /// An `error` line was said.
     failed: bool,
-    /// Every line printed, without the `[tidy] ` prefix.
+    /// Every line said, in order.
     said: Vec<String>,
+    /// Each line goes to stdout as it is said.
+    live: bool,
 }
 
 impl Tidy {
@@ -231,11 +229,14 @@ impl Tidy {
             dry_run,
             failed: false,
             said: Vec::new(),
+            live: false,
         }
     }
 
     fn say(&mut self, line: String) {
-        println!("[tidy] {line}");
+        if self.live {
+            println!("{line}");
+        }
         self.said.push(line);
     }
 

@@ -74,8 +74,6 @@ const READ_CHUNK: usize = 64 << 10;
 /// The raw output a recorder keeps beyond its keyframes, in bytes.
 const RAW_BYTES: u64 = 16 << 20;
 
-const USAGE: &str = "usage: zeughausd shim --terminal <n> --connect <address>";
-
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -86,39 +84,8 @@ pub fn now_micros() -> u64 {
         .map_or(0, |d| d.as_micros() as u64)
 }
 
-/// `--terminal <n> --connect <address>`.
-fn parse(args: &[String]) -> Result<(u64, String), String> {
-    let (mut terminal, mut address) = (None, None);
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let value = rest.next().ok_or_else(|| format!("{arg} needs a value"))?;
-        match arg.as_str() {
-            "--terminal" => {
-                terminal = Some(
-                    value
-                        .parse()
-                        .map_err(|_| format!("--terminal {value:?} is no number"))?,
-                )
-            }
-            "--connect" => address = Some(value.clone()),
-            other => return Err(format!("unknown argument {other:?}")),
-        }
-    }
-    match (terminal, address) {
-        (Some(terminal), Some(address)) => Ok((terminal, address)),
-        _ => Err("--terminal and --connect are required".to_owned()),
-    }
-}
-
-/// Runs the shim; `args` follow `shim`.
-pub fn main(args: &[String]) -> ExitCode {
-    let (terminal, address) = match parse(args) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            eprintln!("[shim] {e}\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
+/// Runs the shim of `terminal`, reaching its daemon at `address`.
+pub fn main(terminal: u64, address: String) -> ExitCode {
     // Windows ends no child with its parent: everything the shim starts is
     // in a job that ends with it, as a closed terminal's tree must.
     #[cfg(windows)]
@@ -772,23 +739,6 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_arguments_name_a_terminal_and_a_daemon() {
-        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            parse(&args(&[
-                "--terminal",
-                "7",
-                "--connect",
-                "weida+unix://%2Fs/"
-            ])),
-            Ok((7, "weida+unix://%2Fs/".to_owned()))
-        );
-        assert!(parse(&args(&["--terminal", "x", "--connect", "a"])).is_err());
-        assert!(parse(&args(&["--terminal", "7"])).is_err());
-        assert!(parse(&args(&["--wal", "f"])).is_err());
-    }
 
     #[test]
     fn a_ci_stands_for_the_key_it_forwards_or_for_itself() {

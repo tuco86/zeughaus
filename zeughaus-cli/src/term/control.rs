@@ -1,5 +1,5 @@
 //! The daemon's workspace control exchange (`/workspace` of
-//! `Service::Daemon`) as far as `term spawn` speaks it: frames of the
+//! `Service::Daemon`) as far as `term open` speaks it: frames of the
 //! workspace control codec (`zeughaus-workspace`), an attach, one command,
 //! its reply and the snapshot that shows what it did.
 
@@ -68,7 +68,7 @@ pub async fn attach(
     }
 }
 
-/// The command `term spawn` sends: a new tab with a shell of the default
+/// The command `term open` sends: a new tab with a shell of the default
 /// profile.
 pub fn new_tab() -> Command {
     Command {

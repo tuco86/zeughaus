@@ -16,7 +16,7 @@
 # The other binaries are built in the same invocation, so all share one
 # feature resolution and compile their dependencies once, as the release
 # does. The bundle holds only the editor: `zeughausd install macos` installs
-# the daemon as a launchd agent and zeughaus-cli beside it.
+# the daemon as a launchd agent and zh beside it.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)

@@ -7,7 +7,7 @@
 #      build, and the windows-amd64 archive checked against its line;
 #   2. the archive unpacked into a temporary directory (tar.exe reads zip);
 #   3. `zeughausd.exe install windows` of the unpacked build: zeughausd,
-#      zeughaus-cli and the editor into C:\Program Files\zeughaus,
+#      zh and the editor into C:\Program Files\zeughaus,
 #      update.toml, install.toml and share\maintain.toml in the service's
 #      %ProgramData%\<Service>, the service registered or updated, and
 #      started, or stopped and started again;

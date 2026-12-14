@@ -10,7 +10,7 @@
 // - claims the tickets a plan includes when the plan is executed from omp's own review;
 // - in a session a master started on a ticket (`ZEUGHAUS_PLAN=<repo>#<n>`), ends the session
 //   once that ticket is done and the agent is idle, so the master goes on with the next one;
-// - in a session `zeughaus-cli plan` started (`ZEUGHAUS_PLAN_SESSION=<repo>`, with
+// - in a session `zh session plan` started (`ZEUGHAUS_PLAN_SESSION=<repo>`, with
 //   `ZEUGHAUS_TICKET=<n>` for a ticket), supplies the plan mode: its prompt, a read-only working
 //   tree and a turn-end reminder; the `submit_plan` tool stores the plan on the ticket for the
 //   user's review in zeughaus (with this session's file, which a Refine resumes) and ends the
@@ -36,10 +36,13 @@
 //   `submit_plan` does, and the session ends; the review happens in the ticket's popout, and its
 //   Refine resumes this session. Every other omp keeps omp's own review; /zeughaus save stores
 //   its plan by hand.
+// - offers every agent the CI's tools (tools/): the CI's state, a checkout's repository, the
+//   pipelines with their logs, timings and waits, manual runs of jobs from the working tree,
+//   tickets, onboarding requests and the job state stores.
 //
 // Every exchange with the CI is a request on its weida API (`/ci`, client.ts and calls.ts), made
 // as this machine's editor (`client.pem` of the zeughaus state directory); only git, get-secret
-// and `zeughaus-cli claude` run as programs.
+// and `zh` (the Claude sign-in, run_jobs and ci_state_get, exec.ts) run as programs.
 //
 // The factory only registers: `omp plugin install` runs it against a throwaway API, so it must
 // do no work at load. Every handler skips subagents, which have prompts of their own, except the
@@ -52,144 +55,24 @@ import { basename, join, resolve } from "node:path";
 import { agentReporter } from "./agent-status.ts";
 import { type AskReply, askQuestions, askResult } from "./ask.ts";
 import * as calls from "./calls.ts";
+import { type Checkout, type Git, Checkouts, checkout, checkoutAt, toplevel } from "./checkout.ts";
 import { CiClient } from "./client.ts";
+import { CLI, run, zhFailure } from "./exec.ts";
 import { localFile, localRoots } from "./local.ts";
+import type { CommandCtx, Ctx, Pi, ToolResult } from "./omp.ts";
 import { planModePrompt } from "./plan-mode.ts";
-import { type JobView, type PipelineView, type RepoView, withoutCredentials } from "./protocol.ts";
+import type { JobView, PipelineView, RepoView } from "./protocol.ts";
 import { rewrite } from "./secrets.ts";
 import { claimHolder, masterPlan, planSession, sessionId, ticketSession } from "./session-env.ts";
 import { branchPushes, withTrailers } from "./shell.ts";
 import { includesNamed } from "./text.ts";
 import { LINK_SCHEME, type TicketRef, linkTickets, parseTicketLink, showSequence } from "./tickets.ts";
-
-// The parts of omp's extension API this plugin uses; omp ships no type package to import.
-interface Exec {
-  stdout: string;
-  stderr: string;
-  code: number;
-  killed: boolean;
-}
-interface Ctx {
-  cwd: string;
-  hasUI: boolean;
-  agent?: { kind: string };
-  ui: {
-    notify(message: string, level: "info" | "warning" | "error"): void;
-    setStatus(key: string, text: string | undefined): void;
-  };
-  sessionManager: { getArtifactsDir(): string | undefined | null; getSessionId(): string };
-  setInterval(callback: () => unknown, ms: number): unknown;
-  setTimeout(callback: () => unknown, ms: number): unknown;
-  clearTimer(timer: unknown): void;
-  isIdle(): boolean;
-  abort(): void;
-  shutdown(): void | Promise<void>;
-  /** In a tool that shadows a native one: runs the native tool. */
-  invokeTool?(params: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<ToolResult>;
-}
-interface ToolResult {
-  content: Array<{ type: string; text?: string }>;
-  details?: unknown;
-}
-/** A command handler's context has what changes the session too. */
-interface CommandCtx extends Ctx {
-  waitForIdle(): Promise<void>;
-  newSession(): Promise<unknown>;
-}
-interface ToolResultEvent {
-  toolName: string;
-  input: Record<string, unknown>;
-  content: Array<{ type: string; text?: string }>;
-  isError: boolean;
-}
-interface Events {
-  session_start: (event: unknown, ctx: Ctx) => void;
-  session_switch: (event: unknown, ctx: Ctx) => void;
-  agent_start: (event: unknown, ctx: Ctx) => void;
-  agent_end: (
-    event: {
-      messages: Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
-      isTerminal?: boolean;
-    },
-    ctx: Ctx,
-  ) => void;
-  session_shutdown: (event: unknown, ctx: Ctx) => void;
-  session_stop: (
-    event: { stop_hook_active?: boolean },
-    ctx: Ctx,
-  ) => { decision: "block"; reason: string } | undefined;
-  before_agent_start: (
-    event: { systemPrompt: string[] },
-    ctx: Ctx,
-  ) => Promise<{ systemPrompt: string[] } | undefined>;
-  tool_result: (
-    event: ToolResultEvent,
-    ctx: Ctx,
-  ) => Promise<{ additionalContext: string } | undefined>;
-  tool_call: (
-    event: { toolName: string; input: Record<string, unknown> },
-    ctx: Ctx,
-  ) => Promise<
-    | { block: true; reason: string }
-    | { input: Record<string, unknown>; additionalContext?: string }
-    | undefined
-  >;
-  plan_review_requested: (
-    event: { planFilePath: string; planContent: string; title: string },
-    ctx: Ctx,
-  ) => void;
-  plan_review_resolved: (event: { choice?: string }, ctx: Ctx) => void;
-  link_activate: (event: { url: string; scheme: string }, ctx: Ctx) => void | Promise<void>;
-}
-interface Pi {
-  on<E extends keyof Events>(event: E, handler: Events[E]): void;
-  exec(
-    command: string,
-    args: string[],
-    options: { cwd: string; signal: AbortSignal },
-  ): Promise<Exec>;
-  sendMessage(
-    message: { customType: string; content: string; display: boolean },
-    options: { deliverAs: "aside" | "nextTurn"; triggerTurn?: boolean },
-  ): void;
-  registerCommand(
-    name: string,
-    command: { description: string; handler: (args: string, ctx: CommandCtx) => Promise<void> },
-  ): void;
-  registerTool(tool: ToolDefinition): void;
-  // Optional: `omp plugin install` runs the factory against a throwaway API without them.
-  registerLinkScheme?(scheme: string): void;
-  registerAssistantTextRenderer?(
-    renderer: (c: { text: string; streaming: boolean }) => string | undefined,
-  ): void;
-  getAllTools(): Array<{ name?: unknown; description?: unknown }>;
-  zod: {
-    object(shape: Record<string, unknown>): unknown;
-    string(): ZodType;
-    array(item: unknown): ZodType;
-    boolean(): ZodType;
-    number(): ZodType;
-  };
-}
-interface ZodType {
-  describe(text: string): unknown;
-  optional(): { describe(text: string): unknown };
-}
-interface ToolDefinition {
-  name: string;
-  label: string;
-  description: string;
-  parameters: unknown;
-  approval: "read";
-  loadMode: "essential";
-  execute(
-    id: string,
-    params: Record<string, unknown>,
-    signal: AbortSignal | undefined,
-    onUpdate: unknown,
-    ctx: Ctx,
-  ): Promise<ToolResult>;
-}
+import type { Calls } from "./tools/common.ts";
+import * as docTools from "./tools/docs.ts";
+import * as jobTools from "./tools/jobs.ts";
+import * as pipelineTools from "./tools/pipelines.ts";
+import * as repoTools from "./tools/repo.ts";
+import * as stateTools from "./tools/state.ts";
 
 type CiContext =
   | { kind: "none" }
@@ -217,9 +100,8 @@ interface Watch {
   claimed: boolean;
 }
 
-const CLI = "zeughaus-cli";
 const CONTEXT_TIMEOUT_MS = 15_000;
-// `zeughaus-cli claude login` waits up to ten minutes for the browser to come back.
+// `zh claude login` waits up to ten minutes for the browser to come back.
 const CLAUDE_LOGIN_TIMEOUT_MS = 11 * 60_000;
 const FIND_TIMEOUT_MS = 10_000;
 const GIT_TIMEOUT_MS = 10_000;
@@ -245,48 +127,34 @@ const NOT_INTERACTIVE = "Ask tool requires interactive mode";
 // Whether `ask` is shadowed in this process.
 let askShadowed = false;
 
-/** Runs a program; one that cannot start (not installed) answers like a shell, with 127. */
-async function exec(
-  pi: Pi,
-  command: string,
-  args: string[],
-  cwd: string,
-  ms: number,
-): Promise<Exec> {
-  try {
-    const r = await pi.exec(command, args, { cwd, signal: AbortSignal.timeout(ms) });
-    return { stdout: r.stdout, stderr: r.stderr, code: r.code, killed: r.killed };
-  } catch (e) {
-    return { stdout: "", stderr: String(e), code: 127, killed: false };
-  }
-}
-
-/** Why `zeughaus-cli` gave no answer. */
-function failure(r: Exec, what: string): string {
-  if (r.code === 127) return `${CLI} not found`;
-  const line = r.stderr.split("\n").find((l) => l.trim() !== "");
-  return line?.trim() || (r.killed ? `${what} timed out` : `${CLI} exited with ${r.code}`);
+/** git through omp, and the directory test, as checkout.ts takes them. */
+function gitOf(pi: Pi): Git {
+  return {
+    run: (args, dir) => run(pi, "git", args, dir, GIT_TIMEOUT_MS),
+    isDir: (path) => {
+      try {
+        return statSync(path).isDirectory();
+      } catch {
+        return false;
+      }
+    },
+  };
 }
 
 const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** What the CI says about the checkout of `cwd`; never rejects. */
-async function loadContext(pi: Pi, ci: calls.Ci, cwd: string): Promise<CiContext> {
-  const top = await exec(pi, "git", ["rev-parse", "--show-toplevel"], cwd, GIT_TIMEOUT_MS);
-  const root = top.stdout.trim();
-  if (top.code !== 0 || root === "" || !existsSync(join(root, ".zeughaus-ci"))) {
-    return { kind: "none" };
-  }
-  const remote = await exec(pi, "git", ["remote", "get-url", "origin"], root, GIT_TIMEOUT_MS);
-  const origin = remote.code === 0 ? withoutCredentials(remote.stdout.trim()) : "";
-  if (origin === "") {
-    return { kind: "unreachable", root, reason: `${root} has no origin remote, so no CI repository can be named` };
-  }
-  // `--verify --quiet`: a checkout without a commit is an answer, not git's complaint.
-  const rev = await exec(pi, "git", ["rev-parse", "--verify", "--quiet", "HEAD"], root, GIT_TIMEOUT_MS);
-  const head = rev.code === 0 && rev.stdout.trim() !== "" ? rev.stdout.trim() : null;
+async function loadContext(git: Git, ci: calls.Ci, cwd: string): Promise<CiContext> {
+  const root = await toplevel(git, cwd).catch(() => "");
+  if (root === "" || !existsSync(join(root, ".zeughaus-ci"))) return { kind: "none" };
+  let at: Checkout;
   try {
-    const answer = await calls.repoAnswer(ci, origin, head, AbortSignal.timeout(CONTEXT_TIMEOUT_MS));
+    at = await checkoutAt(git, root);
+  } catch (e) {
+    return { kind: "unreachable", root, reason: reason(e) };
+  }
+  try {
+    const answer = await calls.repoAnswer(ci, at.origin, at.head, AbortSignal.timeout(CONTEXT_TIMEOUT_MS));
     if (!answer) return { kind: "unknown", root };
     const status = answer.repo.head?.status ?? "unbuilt";
     return { kind: "repo", root, view: answer.repo, text: answer.text.trim(), head: status };
@@ -308,11 +176,11 @@ function block(c: CiContext): string | undefined {
         c.text,
         "Tests before a push: the unit tier of the crates or packages the change touches (Rust: cargo nextest run -p <crate>; Python: uv run pytest tests/unit). Integration and end-to-end tests are expensive: run only the ones the change touches or the one that failed, by name or filter (cargo nextest run -p <crate> --profile integration -E 'test(<name>)'; uv run pytest tests/integration/<file>::<test>), locally or with run_jobs filtered the same way, and name the expected duration first. Never a whole tier, the whole suite or a nightly (ci_run with event nightly, ci_rerun of a nightly) to check a change: the scheduled nightly runs every tier while the owner sleeps, and nobody waits for one.",
         "Builds and tests on another platform go through run_jobs, never by hand over ssh; skill://zeughaus-ci says how to debug a job or platform with it and how jobs are written.",
-        `Tickets of this repository live in the CI, one number from proposal through plan to execution: read them with the zeughaus MCP tools docs and doc_read. A plan that also does the work of other tickets names them in a line "Includes: #3, #5" directly under its title. The user stores a finished plan as a ticket in review with /zeughaus save. Work for another repository goes in a "## <repo> - <title>" section of the plan; it becomes a ticket there when the plan is approved. #12 names ticket 12 of ${c.view.name} and #weida-12 ticket 12 of weida; read ticket://${c.view.name}/12 shows one.`,
+        `Tickets of this repository live in the CI, one number from proposal through plan to execution: read them with the tools docs and doc_read. A plan that also does the work of other tickets names them in a line "Includes: #3, #5" directly under its title. The user stores a finished plan as a ticket in review with /zeughaus save. Work for another repository goes in a "## <repo> - <title>" section of the plan; it becomes a ticket there when the plan is approved. #12 names ticket 12 of ${c.view.name} and #weida-12 ticket 12 of weida; doc_read number=12 shows one (with repo=weida for #weida-12).`,
       );
     case "unknown":
       return wrap(
-        "This checkout has .zeughaus-ci/ but its origin is no repository of the CI's ci.toml: pushes start no pipeline and run_jobs is refused. To join the CI, file an onboarding request with the zeughaus MCP tool onboard_request (skill://zeughaus-ci/reference/onboarding.md).",
+        "This checkout has .zeughaus-ci/ but its origin is no repository of the CI's ci.toml: pushes start no pipeline and run_jobs is refused. To join the CI, file an onboarding request with the tool onboard_request (skill://zeughaus-ci/reference/onboarding.md).",
       );
     case "unreachable":
       return wrap(
@@ -403,7 +271,7 @@ async function pushedHead(
       const target = d === "~" || d.startsWith("~/") ? join(homedir(), d.slice(1)) : d;
       return resolve(from, target);
     }, base);
-    const r = await exec(pi, "git", ["rev-parse", "--show-toplevel", "HEAD"], dir, GIT_TIMEOUT_MS);
+    const r = await run(pi, "git", ["rev-parse", "--show-toplevel", "HEAD"], dir, GIT_TIMEOUT_MS);
     const [top, sha] = r.stdout.split("\n");
     if (r.code === 0 && top === root && sha) return sha.trim();
   }
@@ -515,6 +383,8 @@ export default function zeughausCi(pi: Pi): void {
   let includedTickets: TicketRef[] = [];
   // The CI's weida API; dials nothing until the first question.
   const ci = new CiClient();
+  // git through omp: the checkout of a session and of a tool call.
+  const git = gitOf(pi);
 
   /** Releases every claim of this terminal; nothing to do outside a zeughaus terminal. */
   const releaseClaims = async (): Promise<void> => {
@@ -567,13 +437,13 @@ export default function zeughausCi(pi: Pi): void {
       return;
     }
     ctx.ui.notify(
-      `#${t.repo}-${t.number} opens in the editor only from a zeughaus terminal; read ticket://${t.repo}/${t.number} shows it here`,
+      `#${t.repo}-${t.number} opens in the editor only from a zeughaus terminal; doc_read repo=${t.repo} number=${t.number} shows it here`,
       "info",
     );
   });
 
   const contextFor = (cwd: string): Promise<CiContext> => {
-    if (!loaded || loaded.cwd !== cwd) loaded = { cwd, context: loadContext(pi, ci, cwd) };
+    if (!loaded || loaded.cwd !== cwd) loaded = { cwd, context: loadContext(git, ci, cwd) };
     return loaded.context;
   };
 
@@ -1023,14 +893,14 @@ export default function zeughausCi(pi: Pi): void {
         .replace(/^secret\//, "")
         .replace(/\/+$/, "");
       if (path === "" || path.split("/").includes("..")) throw new Error(`Not a secret path: ${path}`);
-      const listed = await exec(pi, "get-secret", ["--list", `secret/${path}`], ctx.cwd, GIT_TIMEOUT_MS);
+      const listed = await run(pi, "get-secret", ["--list", `secret/${path}`], ctx.cwd, GIT_TIMEOUT_MS);
       if (listed.code === 127) throw new Error("get-secret is not installed here");
       const below =
         listed.code === 0 ? listed.stdout.split("\n").filter((line) => line.trim() !== "") : [];
       const lines: string[] = [];
       // The path itself may be a document too, beside the ones below it.
       for (const doc of [`secret/${path}`, ...below]) {
-        const fields = await exec(pi, "get-secret", ["--fields", doc], ctx.cwd, GIT_TIMEOUT_MS);
+        const fields = await run(pi, "get-secret", ["--fields", doc], ctx.cwd, GIT_TIMEOUT_MS);
         if (fields.code !== 0) continue;
         const names = fields.stdout.split("\n").filter((line) => line.trim() !== "");
         lines.push(`${doc}: ${names.join(", ")}`);
@@ -1042,6 +912,17 @@ export default function zeughausCi(pi: Pi): void {
       return { content: [{ type: "text" as const, text: lines.join("\n") }] };
     },
   });
+
+  // The CI's tools, for every agent. The repository of a checkout is asked once per checkout.
+  const checkouts = new Checkouts(git, ci);
+  const toolCalls: Calls = {
+    ask: (request, signal) => ci.ask(request, signal),
+    configured: () => ci.configured(),
+    toplevel: (dir) => toplevel(git, dir),
+    checkout: (dir) => checkout(git, dir),
+    repoOrCheckout: (cwd, repo) => checkouts.repoOrCheckout(cwd, repo),
+  };
+  for (const tools of [repoTools, pipelineTools, jobTools, docTools, stateTools]) tools.register(pi, toolCalls);
 
   pi.on("agent_start", (_event, ctx) => {
     if (!isMain(ctx)) return;
@@ -1199,7 +1080,7 @@ export default function zeughausCi(pi: Pi): void {
         return;
       }
       // Only the status line and this answer are fresh; the prompt block stays as it was.
-      latest = await loadContext(pi, ci, ctx.cwd);
+      latest = await loadContext(git, ci, ctx.cwd);
       if (!watch) progress = undefined;
       showStatus(ctx);
       ctx.ui.notify(explain(latest), "info");
@@ -1209,12 +1090,12 @@ export default function zeughausCi(pi: Pi): void {
   /**
    * The CI's Claude sign-in, which every omp's Anthropic token comes from:
    * its state, or with `login` a sign-in through this machine's browser
-   * (`zeughaus-cli claude login` takes claude.ai's redirect on
+   * (`zh claude login` takes claude.ai's redirect on
    * localhost:54545 and hands it to the CI).
    */
   const claude = async (ctx: CommandCtx, login: boolean): Promise<void> => {
     if (login) ctx.ui.notify("signing the CI in to Claude: finish in the browser", "info");
-    const r = await exec(
+    const r = await run(
       pi,
       CLI,
       ["claude", login ? "login" : "status"],
@@ -1222,7 +1103,7 @@ export default function zeughausCi(pi: Pi): void {
       login ? CLAUDE_LOGIN_TIMEOUT_MS : CONTEXT_TIMEOUT_MS,
     );
     if (r.code === 0) ctx.ui.notify(r.stdout.trim(), "info");
-    else ctx.ui.notify(failure(r, `claude ${login ? "login" : "status"}`), "error");
+    else ctx.ui.notify(zhFailure(r, `claude ${login ? "login" : "status"}`), "error");
   };
 
   /** Stores the session's plan in the CI and starts a fresh session for what comes next. */

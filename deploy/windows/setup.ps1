@@ -147,7 +147,7 @@ $maintain = Join-Path $state 'maintain.toml'
 Remove-Item -Force $maintain -ErrorAction SilentlyContinue
 New-Item -ItemType SymbolicLink -Path $maintain -Target (Join-Path $service 'share\maintain.toml') | Out-Null
 
-# zeughaus-cli and the editor for every account's shells.
+# zh and the editor for every account's shells.
 $programs = Join-Path $env:ProgramFiles 'zeughaus'
 New-Item -ItemType Directory -Force -Path $programs | Out-Null
 $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')

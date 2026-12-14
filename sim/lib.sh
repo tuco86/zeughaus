@@ -107,9 +107,9 @@ put() {
     podman exec -i "${options[@]}" "$machine" sh -c 'mkdir -p "$(dirname "$1")" && cat > "$1"' put "$3"
 }
 
-# zeughaus-cli on desk, as hannes.
+# zh on desk, as hannes.
 cli() {
-    as_user "$DESK" hannes "$ZH/zeughaus-cli" "$@"
+    as_user "$DESK" hannes "$ZH/zh" "$@"
 }
 
 # The headless editor's control client on desk, against `$CTL` (the first
@@ -190,21 +190,8 @@ dump_shows() {
     if [ "$2" != - ]; then
         user=(--user "$2")
     fi
-    screen=$(cli term dump --host "$1" "${user[@]}" "$3" --rows 200) || return 1
+    screen=$(cli term read --host "$1" "${user[@]}" "$3" --rows 200) || return 1
     grep -qxE "$4 *" <<<"$screen"
-}
-
-# The text a tool of desk's `zeughaus-cli mcp` answers: tool `$1` with the
-# JSON arguments `$2`.
-mcp_tool() {
-    local options
-    mapfile -t options < <(user_options hannes)
-    printf '%s\n' \
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"sim","version":"1"}}}' \
-        '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" |
-        podman exec -i "${options[@]}" "$DESK" sh -c \
-            "$ZH/zeughaus-cli mcp 2>/dev/null | jq -r 'select(.id == 2) | .result.content[0].text // .error.message'"
 }
 
 # Whether a shim of terminal `$2` runs on machine `$1`.

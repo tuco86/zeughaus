@@ -1,10 +1,10 @@
-//! `zeughaus-cli release`: making and checking signed release bundles.
+//! `zh release`: making and checking signed release bundles.
 //!
 //! ```text
-//! zeughaus-cli release keygen <file>
-//! zeughaus-cli release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
-//! zeughaus-cli release stamp <build> <file>...
-//! zeughaus-cli release verify <dir>
+//! zh release keygen <file>
+//! zh release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
+//! zh release stamp <build> <file>...
+//! zh release verify <dir>
 //! ```
 //!
 //! The CI's publish job runs `bundle` over the archives the platform jobs
@@ -17,128 +17,136 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use clap::{Args, Subcommand};
 use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::json;
 use zeughaus_link::files::write_atomic;
 use zeughaus_update::manifest::{self, Artifact, FORMAT, Manifest};
+
+use crate::exit::Answer;
 
 /// The environment variable that holds the signing key's seed: 64 hex
 /// characters, as `keygen` writes them.
 pub const SEED_ENV: &str = "ZEUGHAUS_UPDATE_KEY";
 
-/// What the command line asks for.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum Command {
-    Keygen { file: PathBuf },
+    /// Make a signing key: its seed into FILE, its public half printed.
+    ///
+    /// FILE is written readable by its owner only and never over an existing
+    /// file. Stdout: the public key as a TRUSTED_KEYS entry; --json:
+    /// {"public_key": "<hex>"}.
+    ///
+    /// Exit codes beyond 0, 1 and 2: none.
+    ///
+    /// Example: zh release keygen ~/zeughaus-update.key
+    Keygen {
+        /// The file to write the seed into
+        file: PathBuf,
+    },
+    /// Bundle the platform archives into a signed release directory.
+    ///
+    /// The seed comes from ZEUGHAUS_UPDATE_KEY. Writes manifest.json,
+    /// manifest.sig and SHA256SUMS beside copies of the archives, and checks
+    /// the result against the trusted keys. Stdout: what was bundled;
+    /// --json: {"channel", "build", "artifacts", "out"}.
+    ///
+    /// Exit codes beyond 0, 1 and 2: none.
+    ///
+    /// Example: zh release bundle --channel dev --build 269 --sha 223b20d --version 0.3.0-dev --out out zeughaus-0.3.0-dev-linux-amd64.tar.gz
     Bundle(Bundle),
-    Stamp { build: u64, files: Vec<PathBuf> },
-    Verify { dir: PathBuf },
+    /// Write a build number into finished binaries, in place.
+    ///
+    /// Stdout: how many files were stamped; --json: {"build", "files"}.
+    ///
+    /// Exit codes beyond 0, 1 and 2: none.
+    ///
+    /// Example: zh release stamp 269 target/release/zh target/release/zeughausd
+    Stamp {
+        /// The build number
+        build: u64,
+
+        /// The binaries to stamp
+        #[arg(required = true, allow_hyphen_values = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Check a release directory: its signature against the trusted keys,
+    /// its manifest, and every archive's size and SHA-256.
+    ///
+    /// Stdout: `ok <channel> build <n>, <k> artifacts`; --json: {"channel",
+    /// "build", "artifacts"}.
+    ///
+    /// Exit codes beyond 0, 1 and 2: none.
+    ///
+    /// Example: zh release verify ./269
+    Verify {
+        /// The release directory
+        dir: PathBuf,
+    },
 }
 
 /// The arguments of `bundle`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Args, Debug, PartialEq, Eq)]
 pub struct Bundle {
+    /// The channel: dev, nightly or release
+    #[arg(long, value_name = "CHANNEL")]
     channel: String,
+
+    /// The CI's build number
+    #[arg(long, value_name = "N")]
     build: u64,
+
+    /// The commit it was built from
+    #[arg(long, value_name = "SHA")]
     sha: String,
+
+    /// The workspace version the archives are named for
+    #[arg(long, value_name = "VERSION")]
     version: String,
+
+    /// The release directory to make; it must not exist
+    #[arg(long, value_name = "DIR")]
     out: PathBuf,
+
+    /// The platform archives
+    #[arg(required = true)]
     files: Vec<PathBuf>,
 }
 
-/// Parses what follows `release`.
-pub fn parse(args: &[String]) -> Result<Command, String> {
-    let Some((subcommand, rest)) = args.split_first() else {
-        return Err("release needs keygen, bundle, stamp or verify".to_owned());
-    };
-    match subcommand.as_str() {
-        "keygen" => match rest {
-            [file] => Ok(Command::Keygen { file: file.into() }),
-            _ => Err("release keygen takes one file".to_owned()),
-        },
-        "bundle" => parse_bundle(rest).map(Command::Bundle),
-        "stamp" => match rest {
-            [build, files @ ..] if !files.is_empty() => {
-                let build = build
-                    .parse()
-                    .map_err(|_| format!("release stamp: build {build:?} is not a number"))?;
-                Ok(Command::Stamp {
-                    build,
-                    files: files.iter().map(PathBuf::from).collect(),
-                })
-            }
-            _ => Err("release stamp takes a build number and at least one file".to_owned()),
-        },
-        "verify" => match rest {
-            [dir] => Ok(Command::Verify { dir: dir.into() }),
-            _ => Err("release verify takes one directory".to_owned()),
-        },
-        other => Err(format!("unknown release subcommand {other:?}")),
-    }
-}
-
-fn parse_bundle(args: &[String]) -> Result<Bundle, String> {
-    let mut channel = None;
-    let mut build = None;
-    let mut sha = None;
-    let mut version = None;
-    let mut out = None;
-    let mut files = Vec::new();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--channel" => take(&mut channel, arg, &mut rest)?,
-            "--build" => take(&mut build, arg, &mut rest)?,
-            "--sha" => take(&mut sha, arg, &mut rest)?,
-            "--version" => take(&mut version, arg, &mut rest)?,
-            "--out" => take(&mut out, arg, &mut rest)?,
-            flag if flag.starts_with("--") => {
-                return Err(format!("unknown option {flag:?}"));
-            }
-            file => files.push(PathBuf::from(file)),
-        }
-    }
-    let build = required(build, "--build")?;
-    let build = build
-        .parse()
-        .map_err(|e| format!("--build {build:?} is not a number: {e}"))?;
-    if files.is_empty() {
-        return Err("release bundle needs at least one archive".to_owned());
-    }
-    Ok(Bundle {
-        channel: required(channel, "--channel")?,
-        build,
-        sha: required(sha, "--sha")?,
-        version: required(version, "--version")?,
-        out: required(out, "--out")?.into(),
-        files,
-    })
-}
-
-/// Reads the value of `flag` into `slot`, once.
-fn take<'a>(
-    slot: &mut Option<String>,
-    flag: &str,
-    rest: &mut impl Iterator<Item = &'a String>,
-) -> Result<(), String> {
-    let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
-    if slot.replace(value.clone()).is_some() {
-        return Err(format!("{flag} given twice"));
-    }
-    Ok(())
-}
-
-fn required(value: Option<String>, flag: &str) -> Result<String, String> {
-    value.ok_or_else(|| format!("release bundle needs {flag}"))
-}
-
 impl Command {
-    /// Runs it; the line to print when it worked.
-    pub fn run(&self) -> Result<String, String> {
+    /// Runs it; what it did.
+    pub fn run(&self) -> Result<Answer, String> {
         match self {
-            Command::Keygen { file } => keygen(file),
-            Command::Bundle(bundle) => bundle.run(&seed_from_env()?, manifest::TRUSTED_KEYS),
-            Command::Stamp { build, files } => stamp(*build, files),
-            Command::Verify { dir } => verify(manifest::TRUSTED_KEYS, dir),
+            Command::Keygen { file } => {
+                let public = new_key(file)?;
+                Ok(Answer::new(
+                    key_line(&public),
+                    json!({ "public_key": hex::encode(public) }),
+                ))
+            }
+            Command::Bundle(bundle) => {
+                let line = bundle.run(&seed_from_env()?, manifest::TRUSTED_KEYS)?;
+                let json = json!({
+                    "channel": bundle.channel,
+                    "build": bundle.build,
+                    "artifacts": bundle.files.len(),
+                    "out": bundle.out,
+                });
+                Ok(Answer::new(line, json))
+            }
+            Command::Stamp { build, files } => Ok(Answer::new(
+                stamp(*build, files)?,
+                json!({ "build": build, "files": files.len() }),
+            )),
+            Command::Verify { dir } => {
+                let manifest = verified(manifest::TRUSTED_KEYS, dir)?;
+                let json = json!({
+                    "channel": manifest.channel,
+                    "build": manifest.build,
+                    "artifacts": manifest.artifacts.len(),
+                });
+                Ok(Answer::new(verified_line(&manifest), json))
+            }
         }
     }
 }
@@ -173,9 +181,9 @@ fn parse_seed(text: &str) -> Result<[u8; 32], String> {
 
 /// Makes a signing key: its seed into `file`, readable by its owner only and
 /// never over an existing file (that key is the one the installed binaries
-/// trust, and a seed that is lost cannot be made again), and its public half
-/// to print for [`manifest::TRUSTED_KEYS`].
-fn keygen(file: &Path) -> Result<String, String> {
+/// trust, and a seed that is lost cannot be made again); its public half,
+/// for [`manifest::TRUSTED_KEYS`].
+fn new_key(file: &Path) -> Result<[u8; 32], String> {
     let mut seed = [0u8; 32];
     SystemRandom::new()
         .fill(&mut seed)
@@ -199,14 +207,19 @@ fn keygen(file: &Path) -> Result<String, String> {
         let _ = std::fs::remove_file(file);
         return Err(format!("cannot write {}: {e}", file.display()));
     }
-    let bytes: Vec<String> = manifest::public_key(&seed)
-        .iter()
-        .map(|byte| format!("0x{byte:02x}"))
-        .collect();
-    Ok(format!(
-        "public key for TRUSTED_KEYS: [{}],",
-        bytes.join(", ")
-    ))
+    Ok(manifest::public_key(&seed))
+}
+
+/// A public key as the line to paste into [`manifest::TRUSTED_KEYS`].
+fn key_line(public: &[u8; 32]) -> String {
+    let bytes: Vec<String> = public.iter().map(|byte| format!("0x{byte:02x}")).collect();
+    format!("public key for TRUSTED_KEYS: [{}],", bytes.join(", "))
+}
+
+/// [`new_key`], and the line that names its public half.
+#[cfg(test)]
+fn keygen(file: &Path) -> Result<String, String> {
+    new_key(file).map(|public| key_line(&public))
 }
 
 impl Bundle {
@@ -290,7 +303,7 @@ impl Bundle {
 
 /// Checks the release in `dir`: the signature against `keys`, the manifest,
 /// and the size and SHA-256 of every archive it lists.
-fn verify(keys: &[[u8; 32]], dir: &Path) -> Result<String, String> {
+fn verified(keys: &[[u8; 32]], dir: &Path) -> Result<Manifest, String> {
     let json = read(&dir.join(manifest::MANIFEST_FILE))?;
     let signature = read(&dir.join(manifest::SIGNATURE_FILE))?;
     manifest::verify_with(keys, &json, &signature)?;
@@ -298,12 +311,22 @@ fn verify(keys: &[[u8; 32]], dir: &Path) -> Result<String, String> {
     for artifact in &manifest.artifacts {
         artifact.check(&dir.join(&artifact.file))?;
     }
-    Ok(format!(
+    Ok(manifest)
+}
+
+fn verified_line(manifest: &Manifest) -> String {
+    format!(
         "ok {} build {}, {} artifacts",
         manifest.channel,
         manifest.build,
         manifest.artifacts.len()
-    ))
+    )
+}
+
+/// [`verified`], and the line that says so.
+#[cfg(test)]
+fn verify(keys: &[[u8; 32]], dir: &Path) -> Result<String, String> {
+    verified(keys, dir).map(|manifest| verified_line(&manifest))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -316,6 +339,20 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `release` as `zh` parses it.
+    #[derive(clap::Parser)]
+    struct Release {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    fn parse(args: &[String]) -> Result<Command, String> {
+        use clap::Parser;
+        Release::try_parse_from(std::iter::once("release").chain(args.iter().map(String::as_str)))
+            .map(|release| release.command)
+            .map_err(|e| e.to_string())
     }
 
     #[test]

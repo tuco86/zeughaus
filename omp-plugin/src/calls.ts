@@ -1,6 +1,5 @@
-// What the plugin asks the CI, one function per question it used to put to a `zeughaus-cli
-// ci` subcommand (zeughaus-cli/src/mcp/mod.rs, `ci_answer`): the requests, and the text the
-// runner would have printed around the reply.
+// What the plugin asks the CI, one function per question (zeughaus-cli/src/ci/mod.rs, tools.rs):
+// the requests, and the text `zh` prints around the reply.
 
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import type { AskQuestion, AskReply } from "./ask.ts";
@@ -10,6 +9,7 @@ import {
   type ClaimHolder,
   type ClaimSubject,
   type ClaimView,
+  type DocView,
   LATE_TAIL,
   type MachineView,
   type PipelineView,
@@ -33,10 +33,12 @@ import {
 /** Whatever answers a question on the CI's `/ci` path; `CiClient` in the plugin. */
 export interface Ci {
   ask(request: CiRequest, signal?: AbortSignal): Promise<CiReply>;
+  /** Throws why no question can be asked: no CI configured, its URL, no client key. */
+  configured(): Promise<void>;
 }
 
 /** The reply when it is of `kind`; else the CI answered something it was not asked. */
-function expect<K extends CiReply["kind"]>(reply: CiReply, kind: K): Extract<CiReply, { kind: K }> {
+export function expect<K extends CiReply["kind"]>(reply: CiReply, kind: K): Extract<CiReply, { kind: K }> {
   if (reply.kind !== kind) throw new Error(`the CI answered something else than asked: ${reply.kind}`);
   return reply as Extract<CiReply, { kind: K }>;
 }
@@ -44,8 +46,34 @@ function expect<K extends CiReply["kind"]>(reply: CiReply, kind: K): Extract<CiR
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /**
+ * What the CI answers of a checkout's origin: its repository, or, while none has it, the
+ * onboarding request that asks for it.
+ */
+export interface RepoAnswer {
+  repo: RepoView | null;
+  pending: DocView | null;
+}
+
+/**
+ * Which repository of the CI the checkout with `origin` and `head` is. With `jobs` the CI reads
+ * the jobs of its `.zeughaus-ci/` (git reads on its mirror), with `setup` it checks its setup (a
+ * forge call): a caller that only needs the name leaves both off.
+ */
+export async function askWith(
+  ci: Ci,
+  checkout: { origin: string; head: string | null },
+  jobs: boolean,
+  setup: boolean,
+  signal?: AbortSignal,
+): Promise<RepoAnswer> {
+  const request: CiRequest = { kind: "repo", origin: checkout.origin, sha: checkout.head, jobs, setup };
+  const { repo, pending } = expect(await ci.ask(request, signal), "repo");
+  return { repo, pending: pending ?? null };
+}
+
+/**
  * The CI's repository of the checkout whose origin is `origin` and whose HEAD is `head`, with
- * the text `ci repo` prints; `null` when no repository of the CI has that origin.
+ * the text `zh repo show` prints; `null` when no repository of the CI has that origin.
  */
 export async function repoAnswer(
   ci: Ci,
@@ -53,8 +81,7 @@ export async function repoAnswer(
   head: string | null,
   signal?: AbortSignal,
 ): Promise<{ repo: RepoView; text: string } | null> {
-  const request: CiRequest = { kind: "repo", origin, sha: head, jobs: true, setup: false };
-  const { repo } = expect(await ci.ask(request, signal), "repo");
+  const { repo } = await askWith(ci, { origin, head }, true, false, signal);
   return repo ? { repo, text: describe(repo, head) } : null;
 }
 
@@ -75,7 +102,42 @@ export async function docState(ci: Ci, repo: string, number: number, signal?: Ab
   return doc.state;
 }
 
-/** The late report of a running job, as `ci overdue` prints it; throws when there is none. */
+/** The machines of the CI and the jobs on each, or why the CI could not say. */
+export async function machinesOrWhy(ci: Ci, signal?: AbortSignal): Promise<MachineView[] | { error: string }> {
+  try {
+    return expect(await ci.ask({ kind: "overview" }, signal), "overview").overview.machines;
+  } catch (e) {
+    return { error: message(e) };
+  }
+}
+
+/** The last lines of a job's output a late report shows, or why there are none. */
+export async function lastLines(
+  ci: Ci,
+  repo: string,
+  number: number,
+  job: string,
+  signal?: AbortSignal,
+): Promise<string | { error: string }> {
+  const request: CiRequest = {
+    kind: "log",
+    repo,
+    number,
+    job,
+    tail: LATE_TAIL,
+    timestamps: false,
+    lines: [],
+    pattern: null,
+    context: 0,
+  };
+  try {
+    return expect(await ci.ask(request, signal), "log").text;
+  } catch (e) {
+    return { error: message(e) };
+  }
+}
+
+/** The late report of a running job and what can be done about it; throws when there is none. */
 export async function overdueReport(
   ci: Ci,
   repo: string,
@@ -86,30 +148,8 @@ export async function overdueReport(
   const { pipeline } = expect(await ci.ask({ kind: "pipeline", repo, number }, signal), "pipeline");
   if (!pipeline) throw new Error(`no pipeline ${repo} #${number}`);
   const late = lateJob(pipeline, job, Math.floor(Date.now() / 1000));
-  let machines: MachineView[] | { error: string };
-  try {
-    machines = expect(await ci.ask({ kind: "overview" }, signal), "overview").overview.machines;
-  } catch (e) {
-    machines = { error: message(e) };
-  }
-  let log: string | { error: string };
-  try {
-    const request: CiRequest = {
-      kind: "log",
-      repo,
-      number,
-      job,
-      tail: LATE_TAIL,
-      timestamps: false,
-      lines: [],
-      pattern: null,
-      context: 0,
-    };
-    log = expect(await ci.ask(request, signal), "log").text;
-  } catch (e) {
-    log = { error: message(e) };
-  }
-  return lateReport(pipeline, late, machines, log);
+  const machines = await machinesOrWhy(ci, signal);
+  return lateReport(pipeline, late, machines, await lastLines(ci, repo, number, job, signal));
 }
 
 /** What session `id` is told about itself and the runners around it, as `ci session` prints it. */

@@ -2,7 +2,7 @@
 //! the command line client installed beside it. They are replaced and rolled
 //! back with the daemon, so every binary of a host runs one build: the
 //! editor speaks the daemon's wire, and the daemon's workers start
-//! `zeughaus-cli` for agent sessions and work shells.
+//! `zh` for agent sessions and work shells.
 
 use std::path::{Path, PathBuf};
 
@@ -11,16 +11,16 @@ use crate::editor::Editor;
 use crate::replace::{self, Replacement};
 
 /// The command line client's binary, without the platform's suffix.
-const CLI: &str = "zeughaus-cli";
+const CLI: &str = "zh";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Companions {
     /// The editor, whose running copies are asked to restart into a new
     /// build.
     pub editor: Option<Editor>,
-    /// `zeughaus-cli` in the daemon's directory. A running copy (an MCP
-    /// server, a session's program) keeps its build until it ends; there is
-    /// no service of it to restart.
+    /// `zh` in the daemon's directory. A running copy (a session's
+    /// program, a work shell) keeps its build until it ends; there is no
+    /// service of it to restart.
     pub cli: Option<PathBuf>,
 }
 
@@ -70,7 +70,7 @@ impl Companions {
     }
 }
 
-/// `zeughaus-cli` beside `exe`, when it is there.
+/// `zh` beside `exe`, when it is there.
 fn cli_beside(exe: &Path) -> Option<PathBuf> {
     let cli = exe.with_file_name(format!("{CLI}{}", std::env::consts::EXE_SUFFIX));
     cli.is_file().then_some(cli)

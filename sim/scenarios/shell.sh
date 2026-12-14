@@ -3,7 +3,7 @@
 # saves and execs itself on SIGUSR1, and takes typing again afterwards.
 . "$(dirname "$0")/../lib.sh"
 
-n=$(cli term spawn --host home-b) || fail "term spawn on home-b failed"
+n=$(cli term open --host home-b) || fail "term open on home-b failed"
 cli term send --host home-b "$n" 'echo marker-1' >/dev/null || fail "term send failed"
 wait_until 10 dump_shows home-b - "$n" marker-1 ||
     fail "terminal $n of home-b does not show marker-1"

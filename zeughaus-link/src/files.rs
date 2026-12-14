@@ -1,4 +1,4 @@
-//! Small file helpers for what the worker and `zeughaus-cli` keep under the
+//! Small file helpers for what the worker and `zh` keep under the
 //! state directory: the records of enlisted runs and maintenance tasks, the
 //! graph files, the briefs of agent sessions.
 

@@ -38,8 +38,6 @@ use crate::serve::{self, CiServer};
 use crate::sessions::Sessions;
 use crate::{hook, manual, route, transport};
 
-const USAGE: &str = "usage: zeughaus-ci serve --listen <host:port> [--hook <host:port>]";
-
 /// How often the loop looks for alerts and changes the scheduler produced.
 const DRAIN_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -49,35 +47,18 @@ const DISPATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// How often the Claude sign-in looks whether its token wants renewing.
 const CLAUDE_INTERVAL: Duration = Duration::from_secs(60);
 
-#[derive(Debug, PartialEq, Eq)]
-struct Args {
-    listen: SocketAddr,
-    hook: Option<SocketAddr>,
+/// The flags of `zeughaus-ci serve`.
+#[derive(Debug, PartialEq, Eq, clap::Args)]
+pub(crate) struct Args {
+    /// Where the weida listener binds, for hosts, runners and editors.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub listen: SocketAddr,
+    /// Where the forges' webhooks are taken, over HTTP.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub hook: Option<SocketAddr>,
 }
 
-fn parse_args(args: &[String]) -> Result<Args, String> {
-    let mut listen = None;
-    let mut hook = None;
-    let mut args = args.iter();
-    while let Some(flag) = args.next() {
-        let slot = match flag.as_str() {
-            "--listen" => &mut listen,
-            "--hook" => &mut hook,
-            _ => return Err(USAGE.to_owned()),
-        };
-        let text = args.next().ok_or_else(|| USAGE.to_owned())?;
-        let addr = text
-            .parse::<SocketAddr>()
-            .map_err(|e| format!("{flag} {text:?}: {e}"))?;
-        *slot = Some(addr);
-    }
-    Ok(Args {
-        listen: listen.ok_or_else(|| USAGE.to_owned())?,
-        hook,
-    })
-}
-
-pub fn run(args: &[String], state_dir: &Path) -> ExitCode {
+pub fn run(args: Args, state_dir: &Path) -> ExitCode {
     match serve(args, state_dir) {
         Ok(never) => match never {},
         Err(e) => {
@@ -169,8 +150,7 @@ fn announced_host(bind: SocketAddr) -> String {
     }
 }
 
-fn serve(args: &[String], state_dir: &Path) -> Result<std::convert::Infallible, String> {
-    let args = parse_args(args)?;
+fn serve(args: Args, state_dir: &Path) -> Result<std::convert::Infallible, String> {
     let config = match CiConfig::load(state_dir)? {
         Some(config) => Shared::new(config),
         None => return Err("no ci.toml".to_owned()),
@@ -577,38 +557,6 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn serve_takes_a_listen_address_and_optionally_a_hook() {
-        assert_eq!(
-            parse_args(&args(&["--listen", "127.0.0.1:7444"])),
-            Ok(Args {
-                listen: "127.0.0.1:7444".parse().expect("addr"),
-                hook: None
-            })
-        );
-        assert_eq!(
-            parse_args(&args(&[
-                "--hook",
-                "127.0.0.1:8686",
-                "--listen",
-                "10.8.0.1:7444"
-            ])),
-            Ok(Args {
-                listen: "10.8.0.1:7444".parse().expect("addr"),
-                hook: Some("127.0.0.1:8686".parse().expect("addr"))
-            })
-        );
-        assert!(parse_args(&args(&[])).is_err());
-        assert!(parse_args(&args(&["--hook", "127.0.0.1:1"])).is_err());
-        assert!(parse_args(&args(&["--listen"])).is_err());
-        assert!(parse_args(&args(&["--listen", "nowhere"])).is_err());
-        assert!(parse_args(&args(&["--listen", "127.0.0.1:1", "extra"])).is_err());
-    }
 
     #[test]
     fn an_unspecified_bind_is_announced_as_loopback() {

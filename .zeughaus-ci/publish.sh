@@ -11,7 +11,7 @@
 # Collects the four platform archives into one signed release bundle and
 # publishes it: to the update channel the installed daemons and CIs poll
 # (Caddy serves $UPDATES_DIR under /updates/), and for nightly and tag events also as a
-# GitHub release. Runs no cargo: the bundling tool is the zeughaus-cli of
+# GitHub release. Runs no cargo: the bundling tool is the zh of
 # the linux-arm64 archive, which is why this job needs sadala (aarch64).
 set -euo pipefail
 
@@ -47,17 +47,17 @@ for p in $platforms; do
 done
 
 if [ "$(uname -m)" != aarch64 ]; then
-    echo "publish needs an aarch64 host to run the linux-arm64 zeughaus-cli, this is $(uname -m)"
+    echo "publish needs an aarch64 host to run the linux-arm64 zh, this is $(uname -m)"
     exit 1
 fi
 mkdir "$work/tool"
 tar -C "$work/tool" -xzf "$work/files/zeughaus-$version-linux-arm64.tar.gz" \
-    --strip-components=1 "zeughaus-$version-linux-arm64/zeughaus-cli"
+    --strip-components=1 "zeughaus-$version-linux-arm64/zh"
 
-"$work/tool/zeughaus-cli" release bundle --channel "$channel" --build "$CI_PIPELINE" \
+"$work/tool/zh" release bundle --channel "$channel" --build "$CI_PIPELINE" \
     --sha "$CI_SHA" --version "$version" --out "$work/bundle" "$work"/files/*
 unset ZEUGHAUS_UPDATE_KEY
-"$work/tool/zeughaus-cli" release verify "$work/bundle"
+"$work/tool/zh" release verify "$work/bundle"
 # Caddy runs as another user.
 chmod -R a+rX "$work/bundle"
 

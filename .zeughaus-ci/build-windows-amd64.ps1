@@ -23,7 +23,7 @@ $name = "zeughaus-$version-windows-amd64"
 $stage = Join-Path (Join-Path $cache 'stage') $name
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-foreach ($file in 'zeughaus.exe', 'zeughausd.exe', 'zeughaus-cli.exe', 'zeughaus-ci.exe') {
+foreach ($file in 'zeughaus.exe', 'zeughausd.exe', 'zh.exe', 'zeughaus-ci.exe') {
     Copy-Item (Join-Path $env:CARGO_TARGET_DIR "release\$file") $stage
 }
 Copy-Item 'LICENSE-MIT', 'LICENSE-APACHE' $stage
@@ -34,8 +34,8 @@ New-Item -ItemType Directory -Force -Path $share | Out-Null
 Copy-Item (Join-Path $env:CI_WORKSPACE 'deploy\windows\maintain.toml') $share
 # The pipeline number is written into the staged binaries, not compiled in.
 # The editor has no build of its own to answer `version` with.
-$stamped = @('zeughausd.exe', 'zeughaus-cli.exe', 'zeughaus-ci.exe') | ForEach-Object { Join-Path $stage $_ }
-Run (Join-Path $env:CARGO_TARGET_DIR 'release\zeughaus-cli.exe') (@('release', 'stamp', $env:CI_PIPELINE) + $stamped)
+$stamped = @('zeughausd.exe', 'zh.exe', 'zeughaus-ci.exe') | ForEach-Object { Join-Path $stage $_ }
+Run (Join-Path $env:CARGO_TARGET_DIR 'release\zh.exe') (@('release', 'stamp', $env:CI_PIPELINE) + $stamped)
 foreach ($binary in $stamped) {
     $answer = & $binary version
     if ($answer -ne "$version build $($env:CI_PIPELINE)") {

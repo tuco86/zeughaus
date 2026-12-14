@@ -180,8 +180,8 @@ pub struct TriggerRequest {
     pub node_id: u64,
     #[serde(default)]
     pub payload: Option<String>,
-    /// Whether the press came from outside an editor (the `zeughaus-cli
-    /// trigger` CLI, a hook). A job run started that way shows up in the
+    /// Whether the press came from outside an editor (`zh node trigger`, a
+    /// hook). A job run started that way shows up in the
     /// runner's locked "Triggered" group instead of staying detached.
     #[serde(default)]
     pub external: bool,

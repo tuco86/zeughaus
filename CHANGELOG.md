@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Routed exchanges (`zeughaus-route`). A host that cannot be dialled parks
   exchanges at a CI, which forwards editors to it. The editor and
-  `zeughaus-cli` take this machine's socket, else a direct dial of the
+  `zh` take this machine's socket, else a direct dial of the
   host's announced addresses and `remotes`, else a CI, and try the direct
   route again every 60 s.
 
@@ -39,10 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   job's transcript follows its output; a copy the CI cannot replay for an
   editor is joined at the job's terminal through its host.
 
-- `zeughaus-cli`, the command line beside the daemon: `mcp`, `ci`,
-  `claude`, `plan`, `master`, `work`, `trigger`, `hold`, `maintain`,
-  `tidy`, `release`, and `hosts` (every host with its route) and `term
-  list|dump|send|spawn`, which drive a host's terminals from a script.
+- `zh` (crate `zeughaus-cli`), the command line beside the daemon: a
+  person's and a script's commands on hosts, their terminals and workers,
+  the CI and its tickets, the agent sessions and work shells, and release
+  bundles; `zh host list` prints every host with its route, and `zh term
+  list|read|send|open` drive a host's terminals from a script.
 
 - `zeughausd install system`: a root daemon with the unit
   `/etc/systemd/system/zeughausd.service`, the binaries in
@@ -67,7 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instructions ask for it; the CI stores it on the ticket as it marks it
   done. A master that stops with its ticket still in progress leaves its
   last assistant text from its omp transcript there, marked as such.
-  `doc_read`, `ticket://` and `zeughaus-runner ci doc` show it after the
+  `doc_read` and `zh ticket read` show it after the
   plan, and the ticket popout opens on a `Report` tab. The enlist protocol
   is at major 14: runners and the CI refuse each other until both run it.
 
@@ -82,10 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the editor's restart. `zeughaus ctl S click X Y back|forward` presses the
   thumb buttons of a headless editor.
 
-- Ticket references in omp. The MCP server of `zeughaus-runner mcp` serves
-  every ticket as the resource `ticket://<repo>/<number>`, so `read
-  ticket://zeughaus/44` shows what `doc_read` does and an unknown ticket
-  fails with `no document #n in repo`. The omp plugin (0.13.0) draws `#12`
+- Ticket references in omp. The omp plugin (0.13.0) draws `#12`
   and `#weida-12` in replies as `zeughaus-ticket:` links once omp's
   extension reply renderers are on; picking one in a zeughaus terminal
   sets the user variable `zeughaus_show`, which the runner passes on as an
@@ -96,13 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Agents' questions and plan reviews in the editor. In a zeughaus terminal
   the omp plugin (0.14.0) shadows omp's `ask`: the dialog stays open in the
-  terminal while `zeughaus-runner ci ask <file>` posts the same questions
+  terminal while `zh ask post <file>` posts the same questions
   to the CI, which keeps them in memory while the asking process polls them
   within 30 s. The editor shows an open ask in Needs you (beside the
   agent's terminal when it has a row) and in the popout of the ticket the
   session works on, with its options, an answer of the user's own and
   `Send`; the first answer, from the terminal or an editor, goes to the
-  agent and closes the other (`ci ask-close`). omp's plan review in a
+  agent and closes the other (`zh ask close`). omp's plan review in a
   user's session whose checkout the CI builds stores the plan as a ticket
   in review and ends the session, as `submit_plan` does in plan sessions;
   the review happens in the popout and Refine resumes the session.
@@ -110,15 +108,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Comments and a re-evaluation on tickets. Any ticket, done and dismissed
   ones too, takes comments (`<user>@<host>` and time, written in the
   popout, at most 100 of 8 KiB each); the next plan session's brief and a
-  resumed Refine carry them, and `doc_read` / `ci doc` show them.
+  resumed Refine carry them, and `doc_read` / `zh ticket read` show them.
   `Re-evaluate` in the popout of an open, ready, reviewed or approved
   ticket asks the CI's `[advice]` model with its Claude sign-in what to do
   with it now (keep, dismiss, merge into #n, plan now, or rewrite, with a
   reason), from its text, comments and links, the repository's other
   unfinished tickets and the recent commits of its default branch. The
   answer stays on the ticket until its state, text or plan changes; a
-  rewrite offers `Edit with this text`. `zeughaus-runner ci reevaluate
-  [--json] <repo> <n>` asks from a script. The CI answers `/ci` requests
+  rewrite offers `Edit with this text`. `zh ticket reevaluate <n>` asks
+  from a script. The CI answers `/ci` requests
   concurrently, so a model call holds up no other question.
 
 - Following an upstream pipeline's end: a job header's `on = ["done main
@@ -127,7 +125,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   head. The follower's jobs see `CI_UPSTREAM_PIPELINE` (the upstream
   pipeline's number) and `CI_UPSTREAM_RESULTS`, the path of a JSON file
   with one `{"job", "platform", "status", "duration_s"}` entry per upstream
-  job. `zeughaus-ci plan [DIR] done <ref> of <repo>` shows what it selects;
+  job. `zeughaus-ci plan done <ref> --of <repo>` shows what it selects;
   channels and grants take the pattern too. The results travel with the
   assignment; the enlist protocol is major 13. The omp plugin's skill
   (0.12.1) documents it.
@@ -153,15 +151,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `related`); `Plan` releases a ticket and the CI opens its plan session by
   itself once the tickets it depends on are done, as it starts a master
   only then. The plan session ends with the omp plugin's `submit_plan`
-  (0.9.0), which stores the plan on the ticket (`zeughaus-runner ci
-  plan-write`) with the session's file; omp's own review in the session is
+  (0.9.0), which stores the plan on the ticket (`zh ticket
+  write-plan`) with the session's file; omp's own review in the session is
   gone. A ticket opens in a popout over the workspace instead of the
   Board's side detail: its proposal (editable while open or ready), its
   plan in sections that are deleted or annotated, its links, sessions and
   state; Refine sends the review back and resumes the planning session on
   its runner (`omp --resume`). `New ticket` writes one from the Board. The
-  CI migrates stored proposals and plans to tickets at its start;
-  `ci plan-save` and `ci planned` are replaced by `ci plan-write`, and a
+  CI migrates stored proposals and plans to tickets at its start, and a
   claim is on a `ticket`.
 
 - Tickets are Markdown: the first line `# <title>`, then `Depends on:`
@@ -174,7 +171,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`DocAutoApprove`). A plan carries the work of another repository, or a
   later ticket of its own, in a section `## <repo> - <title> [#label]`
   whose link lines may name `#self` and other sections' labels:
-  `ci plan-write` refuses a section that does not resolve, approving the
+  `zh ticket write-plan` refuses a section that does not resolve, approving the
   plan files each section as a ready ticket of its repository (`filed`),
   and the master's plan leaves those sections out. A ticket waits for its
   `depends on` targets in any repository (`waits_for`). The omp plugin
@@ -210,7 +207,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (jobs, plan sessions) or no tab at all (masters). A plan's `Open` brings
   its master's tab to the front.
 - CI onboarding requests: a project the CI does not build files one with the
-  MCP tool `onboard_request` (the repository name, its origin, grants and
+  agent tool `onboard_request` (the repository name, its origin, grants and
   host prerequisites); proposals can be stored against it at once. The
   pending repository has a Plans tab, where approving the request makes the
   CI add its bot as a collaborator and the push hook on Forgejo (with the
@@ -254,12 +251,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hosting the session, the others reached over ssh), editable in the Plans
   tab. The CI starts a master session for each approved plan on a free
   runner with `sessions = true` that matches, one master per runner, so
-  several plans run at once; `zeughaus-runner master <repo> --plan <n>` now
+  several plans run at once; `zh session master <repo> --ticket <n>`
   executes exactly one plan. Plan sessions are opened through the CI too
   (`CiRequest::OpenSession`), the Plans tab's `Master` button became `Pause
   queue`, and a running master shows where it runs with `Attach` and
   `Stop`. Sessions see `ZEUGHAUS_SESSION`, `ZEUGHAUS_RUNNER`, `ZEUGHAUS_CI`
-  and `ZEUGHAUS_MACHINES`; `zeughaus-runner ci session <id>` describes one
+  and `ZEUGHAUS_MACHINES`; `zh session show <id>` describes one
   and the omp plugin (0.5.0) adds it to the session's prompt. The runner's
   `/agent` path and `PlanClaim` are gone; the enlist protocol is major 11.
 - Upstream pipelines: a job header's `on = ["push main of weida"]` follows
@@ -270,7 +267,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CI_UPSTREAM_REF` and `CI_UPSTREAM_SHA`. Upstream pushes queued behind a
   running follower pipeline collapse into one for the newest commit.
   Channels and grants take the same pattern, the fallback channel is
-  `upstream`, and `zeughaus-ci check` and `plan [DIR] push <ref> of <repo>`
+  `upstream`, and `zeughaus-ci check` and `plan push <ref> --of <repo>`
   know it.
 - Job state: a job header's `state = ["fuzz-corpus"]` names stores the CI
   keeps for that job from one pipeline to the next, independent of
@@ -281,38 +278,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed save fails the job; a manual run reads the stores and never saves.
   The CI keeps the 3 newest versions of each store under `ci/state/`, each
   at most `state_max_mb` of `ci.toml` (1024 by default), and a job on a
-  Windows VM keeps none. The MCP server gains `ci_state`, `ci_state_get` and
-  `ci_state_delete`; `ci_repo` and `zeughaus-ci check` show a job's stores.
+  Windows VM keeps none. The agent tools `ci_state`, `ci_state_get` and
+  `ci_state_delete` (`zh state list|get|delete`) list, download and delete
+  them; `ci_repo` and `zeughaus-ci check` show a job's stores.
   The enlist protocol is major 9: a CI and a runner refuse each other until
   both run it.
 - Plans and proposals live in the CI, numbered per repository
-  (`<state-dir>/ci/docs/<repo>/`). The MCP server gains `docs`, `doc_read`,
+  (`<state-dir>/ci/docs/<repo>/`). The agent tools `docs`, `doc_read`,
   `proposal_write` (a proposal for another repository of the CI instead of
-  a `PROPOSAL-*.md`) and `plan_done`; `zeughaus-runner ci doc|plan-save|
-  planned` serve scripts, and `ci repo` names open proposals and waiting
+  a `PROPOSAL-*.md`) and `plan_done` read and write them; `zh ticket
+  read|write-plan` serve scripts, and `ci_repo` names open proposals and waiting
   plans. A CI section's repository group starts with a Plans tab: the
   documents by state, the selected one as Markdown, Approve, Reject,
   Requeue, Mark done, Dismiss and Delete, and the buttons `Plan session`
-  and `Master`, which open `zeughaus-runner plan` (omp in plan mode in a
+  and `Master`, which open `zh session plan` (omp in plan mode in a
   clean plan clone of the default branch) or
-  `zeughaus-runner master` (claims the approved plans one after another and
+  `zh session master` (claims the approved plans one after another and
   runs omp on each in the master clone) in the own runner's `Triggered`
   group. The omp plugin (0.2.0) adds `/zeughaus save`, marks the proposals
   an executed plan names as planned, and ends a master's session once its
   plan is done.
 - An open proposal in the Plans tab has a `Plan` button: it opens
-  `zeughaus-runner plan <repo> --proposal <n>`, omp with the proposal
+  `zh session plan <repo> --ticket <n>`, omp with the proposal
   attached, which starts planning it at once. In every session
-  `zeughaus-runner plan` starts, the omp plugin (0.4.0) brings its own plan
+  `zh session plan` starts, the omp plugin (0.4.0) brings its own plan
   mode instead of omp's: a plan-session prompt, a read-only working tree,
   a reminder when a turn ends without `ask` or `propose_plan`, and the
   `propose_plan` tool, which opens omp's full-screen plan review view with
   `Save and approve`, `Save` (both store the plan in the CI and end the
   session) and `Refine` (the view's annotations return as the tool's
   result), plus Copy and `$VISUAL`/`$EDITOR` editing.
-  `zeughaus-runner plan` starts omp on the `plan` model role.
-  `zeughaus-runner ci plan-save --approve` approves the plan as it is
-  stored.
+  `zh session plan` starts omp on the `plan` model role.
 - The agent sessions work in clones of their own in the runner's state
   directory, `<state-dir>/agent-work/{master,plan}/<host>/<owner>/<repo>`,
   never in the user's checkouts under `~/work`: a missing one is cloned over
@@ -320,13 +316,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   terminal, and the plan clone borrows the master clone's objects. The
   master fast-forwards its clone to the default branch before each claim
   and waits while it has uncommitted or unpushed work.
-- `zeughaus-runner tidy [--dry-run] [--list]` keeps the checkouts of the
+- `zh checkout tidy [--dry-run]` keeps the checkouts of the
   CI's repositories on a host: it fetches them, fast-forwards the default
   branch of a clean work checkout, removes a cargo `target/` idle for 24 h
   and a checkout or agent clone idle for 72 h once nothing in it would be
   lost. A checkout a session holds and a `target/` cargo builds in are left
-  alone; `--list` prints the repositories' origins. A maintenance task now
-  sees the runner's `ZEUGHAUS_STATE_DIR`.
+  alone; `zh checkout list` prints the repositories' origins. A maintenance
+  task now sees the runner's `ZEUGHAUS_STATE_DIR`.
 - `artifact_store_gb` in `ci.toml` sets the size of the CI's artifact store
   (2 GiB by default, as before). `deploy/setup-sadala.sh` mounts a Storage
   Box sub-account for the CI and the sadala runner at `<home>/storage` and
@@ -351,13 +347,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI tab: a cable between two jobs animates, as arrows in the colour of a
   running job, while the needed job's artifact set moves to the runner of
   the needing one, and that job's card reads `receiving <need>`.
-- `zeughaus-runner mcp` is a Model Context Protocol server on stdio that
-  gives an agent the CI as tools: its status, pipelines and job logs,
-  rerun and cancel, and `run_jobs` (below). It dials the first CI of
-  `zeughaus.toml`, or `--ci`, with the state directory's client key, the way
-  an editor does. `/ci` also answers the last lines of a job's output
+- The omp plugin gives an agent the CI as tools: its status, pipelines and
+  job logs, rerun and cancel, and `run_jobs` (below). It dials the first CI
+  of `zeughaus.toml` with the state directory's client key, the way an
+  editor does. `/ci` also answers the last lines of a job's output
   (`Log`) and lists the `[platforms]`.
-- CI: manual job runs. `run_jobs`, a tool of that server, runs named jobs
+- CI: manual job runs. `run_jobs`, one of those tools, runs named jobs
   of the repository's pipeline (for example `build-windows-amd64` and
   `check-windows-amd64`) from the agent's working tree, uncommitted and
   untracked files and the sibling checkouts its Cargo path dependencies
@@ -376,14 +371,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself (a toolchain update, a dotfiles pull), one at a time while it is
   idle and holding off CI and graph jobs meanwhile, each as a terminal in
   its `Triggered` group. A failed task raises a desktop notification in
-  every connected editor; `zeughaus-runner maintain` lists the last result
+  every connected editor; `zh maintenance list` lists the last result
   of each. The wohnzimmer runner updates its Rust toolchain this way.
-- The MCP server's `ci_wait` waits until a pipeline, or one job of it, has
+- `ci_wait` waits until a pipeline, or one job of it, has
   settled, and answers as `ci_pipeline` does. The pipeline is named by its
   number or by the sha of its commit right after a push, which it waits
   for if the CI has no pipeline of it yet. `/ci` gets `Find { repo, sha }`
   for it.
-- The MCP server's `ci_timing` says where a pipeline's time went: for each
+- `ci_timing` says where a pipeline's time went: for each
   job when it was assigned, started and ended after the pipeline was
   created, how long it staged and ran, and which inputs moved to its runner
   and whether they arrived before it was assigned. With a `job` it names the
@@ -391,14 +386,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the terminal WAL keeps for every chunk, and `ci_log` can start every line
   with the seconds since the job's first output (`timestamps`). `/ci` gets
   `Timing { repo, number, job, top }` and `Log` a `timestamps` field.
-- The MCP server's `ci_repo` says which repository of the CI the checkout
+- `ci_repo` says which repository of the CI the checkout
   is, by its origin: the default branch's state, the pipeline of `HEAD`,
   the channels, every job of its `.zeughaus-ci/` with the runner and place
   it runs at, its secrets and whether `run_jobs` can run it, the runners
   and the platforms. In such a checkout every other tool's `repo` may be
   omitted, and `ci_wait` without a number or sha waits for `HEAD`.
-  `zeughaus-runner ci repo [--json] [<path>]` and `ci find [--json] <repo>
-  <sha>` give the same to a script. `/ci` gets `Repo { origin, sha, jobs }`.
+  `zh repo show [<path>]` and `zh pipeline find <sha>` give the same to a
+  script. `/ci` gets `Repo { origin, sha, jobs }`.
 - `omp-plugin/` is an omp plugin, `zeughaus-ci` (catalog
   `.omp-plugin/marketplace.json`): in a checkout the CI builds it puts the
   CI's view of it into the session's system prompt, watches the pipeline
@@ -415,7 +410,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ResourceFetch`/`Resource` exchange. The mux protocol major is 4: an
   editor and a runner or CI of different builds refuse to attach until both
   have updated. Kitty graphics stay off.
-- The MCP server for agents, from 11 days of their sessions: `ci_log`
+- The agent tools, from 11 days of their sessions: `ci_log`
   searches a job's output by `pattern` (a regular expression) with
   `context` lines, instead of an agent fetching 5000 lines to grep them;
   `ci_pipelines` without `channel` lists every channel; `ci_rerun` and the
@@ -423,8 +418,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Queue`, so the nightly runs now without ssh to the CI host) answer with
   the new pipeline's number; `ci_status` shows the CI's build and each
   runner's (`zeughaus-runner update status` over ssh no longer needed after
-  a publish); `zeughaus-runner ci wait <repo> <number|sha> [<job>]` waits
-  up to 4 h for an agent's background command. A read is asked again on a
+  a publish); `zh pipeline wait [<number>] [--sha <sha>] [--job <job>]`
+  waits up to 4 h (`--limit-minutes`) for an agent's background command,
+  and exits 5 when a job is late. A read is asked again on a
   new connection after a CI restart, and the schemas carry no `maximum`,
   which omp enforced by refusing the call; the tools clamp instead. The omp
   plugin (0.3.3) teaches all of it.
@@ -444,8 +440,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: responsibility claims. The CI keeps leased claims (300 s, renewed
   every minute) that an agent's terminal holds on a proposal or a
   pipeline (`ZEUGHAUS_RUNNER` and `ZEUGHAUS_TERMINAL`, which every runner
-  terminal now carries). `zeughaus-runner ci claim|renew|release|responsible`
-  take, keep, drop and ask about them; the MCP tools claim every pipeline
+  terminal now carries). `zh claim take|renew|release` and `zh pipeline
+  responsible` take, keep, drop and ask about them; the agent tools claim every pipeline
   they start or wait on, and `ci_pipeline` and a failed `ci_wait` name who
   is responsible: the holder of the earliest earlier pipeline of the
   channel that failed the same job, else the pipeline's own. A plan
@@ -462,7 +458,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pipeline in a channel names who is responsible, and a click brings that
   tab to the front.
 - CI: the Claude sign-in. `[claude]` in `ci.toml` makes the CI the one
-  holder of the owner's Claude subscription. `zeughaus-runner claude
+  holder of the owner's Claude subscription. `zh claude
   login` (also `/zeughaus claude login` in omp and the Overview's Claude
   row) runs Claude Code's normal OAuth flow on the owner's machine: the
   browser comes back to `localhost:54545`, and the runner hands the code
@@ -488,8 +484,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The runner is a user's worker: `zeughaus-runner` is `zeughausd`, and its
-  command-line half is `zeughaus-cli`. `trigger` and `hold` take `--host`
-  and `--user` instead of an endpoint URL.
+  command-line half is `zh`. `zh node trigger` and `zh worker hold` take
+  `--host` and `--user` instead of an endpoint URL.
+
+- The command line `zh` (crate `zeughaus-cli`) reads noun then
+  verb: `zh host list`, `zh term list|read|send|open`, `zh node trigger`,
+  `zh worker hold`, `zh maintenance list`, `zh checkout tidy|list`, `zh ci
+  status`, `zh repo show`, `zh pipeline
+  list|show|find|wait|timing|rerun|cancel|run|responsible`, `zh job
+  log|run`, `zh state list|get|delete`, `zh ticket
+  list|read|propose|onboard|done|reevaluate|write-plan`, `zh session
+  show|open|plan|master|work`, `zh claim take|renew|release`, `zh ask
+  post|close`, `zh claude login|status|token`, `zh release` and `zh
+  version`. Every command has help (`zh --help`, `zh <noun> --help`) and
+  `--json`, which prints one JSON value; results go to stdout, messages
+  and `error: <message>` to stderr, and one table of exit codes holds for
+  every command: 0 done, 1 failed, 2 usage, 3 not found, 4 no answer (no
+  CI or host configured, unreachable, refused, timed out), 5 a waited-on
+  job is late. `--ci <url>` and `--state-dir` are global options, and
+  `--repo` defaults to the repository of the checkout at the working
+  directory. omp's `models.yml` runs `zh claude token`.
+
+- `zeughausd` and `zeughaus-ci` parse their command lines with clap, with
+  help on every command; `zeughausd worker` and `shim` are hidden.
+  `zeughaus-ci plan` takes the folder as `--dir DIR` and an upstream as
+  `--of REPO` (`zeughaus-ci plan --dir .zeughaus-ci push main`), and
+  `zeughaus-ci run <repo> push|tag <ref>` takes the commit as `--sha SHA`.
 
 - CI: a runner is one user of a host. `ci.toml` pins hosts under
   `[hosts.<alias>] fingerprint`, and `[runners.<name>]` names its `host`
@@ -507,7 +527,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - weida is the crates.io release `=0.1.0-alpha.21`.
 
-- The updater replaces `zeughaus-cli` beside the daemon together with the
+- The updater replaces `zh` beside the daemon together with the
   editor.
 
 - CI: the nightly round skips a repository whose default branch is at the
@@ -518,7 +538,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CI: the build number is no longer compiled in from `ZEUGHAUS_BUILD`. A
   binary carries a slot of zeros that the build job fills with the pipeline
-  number after linking (`zeughaus-runner release stamp <build> <file>...`,
+  number after linking (`zh release stamp <build> <file>...`,
   signed again on macOS), so a warm build recompiles only what the commit
   changed instead of zeughaus-runner and zeughaus-ci every time. The
   darwin build compiles the editor and the runner in one cargo invocation,
@@ -571,11 +591,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them. The column's count is its running tickets.
 
 - The omp plugin (0.15.0) asks the CI itself, over its weida API with
-  `@tuco86/weida`, instead of running `zeughaus-runner ci` for every
-  question; only `claude login|status` still runs the runner. The texts
-  the runner prints around the CI's answers (the `<zeughaus-ci>` block, a
-  late job's report, a session's description, the claim lines, the plan
-  header) are ported and held to the Rust originals by shared cases in
+  `@tuco86/weida`, instead of running the command line for every
+  question; it runs `zh` only for `run_jobs`, `ci_state_get` and `claude
+  login|status`. The texts `zh` prints around the CI's answers (the
+  `<zeughaus-ci>` block, a late job's report, a session's description, the
+  claim lines, the plan header, the tools' answers) are ported and held to
+  the Rust originals by shared cases in
   `omp-plugin/fixtures/`. The plugin is the npm package
   `@tuco86/zeughaus-omp` in the Forgejo registry, published by a tag
   `omp-plugin-v<version>` (channel `omp-plugin`); the marketplace catalog
@@ -589,7 +610,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plugin's own install, is gone.
 
 - omp gets the Claude token from the CI instead of OpenBao:
-  `zeughaus-runner claude token` asks the CI (`CiRequest::ClaudeToken`)
+  `zh claude token` asks the CI (`CiRequest::ClaudeToken`)
   and prints the current access token, and `models.yml` uses it as the
   `apiKey` command. A renewal revokes the previous token; omp runs the
   command again after the 401 and gets the new one, where a copy in
@@ -645,7 +666,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CI_EVENT=nightly`. The `cron` event kind, cron expressions and `CI_CRON`
   are gone: a `cron` pattern now fails a pipeline's setup with `unknown
   pattern kind`. `ci_run` takes `event: "nightly"`, `zeughaus-ci run <repo>
-  nightly` and `plan [DIR] nightly` replace their cron forms, and stored
+  nightly` and `plan nightly` replace their cron forms, and stored
   records and queued events of cron kind read as nightlies.
 - CI: artifact sets move by content instead of as one tar. A set is a
   manifest of its files by BLAKE3 root (new crate `zeughaus-blobs`); the CI
@@ -775,6 +796,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `when_busy` still parses and `zeughaus-ci check` warns about it; a
   `[busy]` table in `enlist.toml` is refused, so remove it before the
   update. The enlist protocol is major 6: runner and CI update together.
+- The MCP server `zeughaus-cli mcp` and its `ticket://` resource. The omp
+  plugin `@tuco86/zeughaus-omp` (0.19.0) registers the same 19 tools
+  itself over weida, `run_jobs` and `ci_state_get` through `zh job run`
+  and `zh state get`, and `doc_read` reads a ticket. Remove the `zeughaus`
+  server from omp's `mcp.json`.
+- `ci overdue`: `zh pipeline wait` exits 5 when a job is late.
 
 ### Fixed
 

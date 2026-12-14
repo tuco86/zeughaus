@@ -40,12 +40,5 @@ mod worker;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        // A terminal's shim is started by the daemon with the terminal it
-        // serves and the socket to reach it at; nothing else happens first.
-        Some("shim") => shim::main(&args[1..]),
-        Some("serve") => daemon::main(&args[1..]),
-        _ => cli::run(&args),
-    }
+    cli::run()
 }

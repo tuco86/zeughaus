@@ -1,5 +1,5 @@
-//! `zeughaus-cli claude login|status|token`: the CI's Claude sign-in,
-//! from the machine the browser runs on, and its current access token.
+//! `zh claude login|status|token`: the CI's Claude sign-in, from the
+//! machine the browser runs on, and its current access token.
 //!
 //! `login` asks the CI to start a sign-in (`CiRequest::ClaudeStart`: the CI
 //! keeps state and PKCE verifier), opens the browser at the claude.ai
@@ -14,13 +14,16 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use serde_json::json;
 use zeughaus_link::{CiReply, CiRequest, query_param};
 
-use crate::mcp::client::{Client, Link};
+use crate::ci::client::{Client, Link};
+use crate::cli::ClaudeCommand;
+use crate::exit::{Answer, Failure};
 
 /// The callback's port: `zeughaus_link::CLAUDE_CALLBACK`.
 const PORT: u16 = 54545;
@@ -31,56 +34,40 @@ const WAIT: Duration = Duration::from_secs(600);
 /// The most of a request line and headers read.
 const MAX_HEAD: usize = 16 << 10;
 
-const USAGE: &str = "usage: zeughaus-cli claude login [--ci <url>] [--no-browser] | \
-                     status [--ci <url>] | token [--ci <url>]";
-
-pub fn run(args: &[String], state_dir: &Path) -> ExitCode {
-    let mut ci = None;
-    let mut browser = true;
-    let mut rest = args.iter().skip(1);
-    while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--ci" => match rest.next() {
-                Some(url) => ci = Some(url.clone()),
-                None => return fail("--ci needs the CI's URL".to_owned()),
-            },
-            "--no-browser" => browser = false,
-            _ => return fail(USAGE.to_owned()),
+/// `zh claude ...` against the CI `ci` names, else the one this state
+/// directory dials.
+pub fn run(
+    ci: Option<String>,
+    state_dir: &Path,
+    command: ClaudeCommand,
+    json: bool,
+) -> Result<Answer, Failure> {
+    match command {
+        ClaudeCommand::Login { .. } if json => {
+            Err(Failure::usage("--json is not available for claude login"))
         }
-    }
-    let result = match args.first().map(String::as_str) {
-        Some("login") => login(ci, state_dir, browser),
-        Some("status") => status(ci, state_dir),
-        Some("token") => match token(ci, state_dir) {
+        ClaudeCommand::Login { no_browser } => {
+            let account = login(ci, state_dir, !no_browser)?;
+            Ok(Answer::new(
+                format!("the CI is signed in to Claude as {account}"),
+                json!({ "account": account }),
+            ))
+        }
+        ClaudeCommand::Status => status(ci, state_dir),
+        ClaudeCommand::Token => {
+            let token = token(ci, state_dir)?;
             // Without a line end: omp takes stdout as the key.
-            Ok(token) => {
-                print!("{token}");
-                return ExitCode::SUCCESS;
-            }
-            Err(e) => Err(e),
-        },
-        _ => Err(USAGE.to_owned()),
-    };
-    match result {
-        Ok(line) => {
-            println!("{line}");
-            ExitCode::SUCCESS
+            Ok(Answer::new(token.clone(), json!({ "token": token })).bare())
         }
-        Err(e) => fail(e),
     }
-}
-
-fn fail(message: String) -> ExitCode {
-    eprintln!("[claude] {message}");
-    ExitCode::FAILURE
 }
 
 /// One question to the CI.
-fn ask(ci: Option<String>, state_dir: &Path, request: CiRequest) -> Result<CiReply, String> {
+fn ask(ci: Option<String>, state_dir: &Path, request: CiRequest) -> Result<CiReply, Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("cannot start the async runtime: {e}"))?;
+        .map_err(|e| Failure::failed(format!("cannot start the async runtime: {e}")))?;
     let client = Client::new(Link::resolve(ci, state_dir));
     runtime.block_on(async {
         let asked = client.ci(request).await;
@@ -89,16 +76,17 @@ fn ask(ci: Option<String>, state_dir: &Path, request: CiRequest) -> Result<CiRep
     })
 }
 
-fn login(ci: Option<String>, state_dir: &Path, browser: bool) -> Result<String, String> {
+/// Signs the CI in; the account it is signed in to.
+fn login(ci: Option<String>, state_dir: &Path, browser: bool) -> Result<String, Failure> {
     // Bound before the CI is asked: a port that is taken fails at once.
     let listeners = bind()?;
     let url = match ask(ci.clone(), state_dir, CiRequest::ClaudeStart)? {
         CiReply::ClaudeStart { url } => url,
-        other => return Err(crate::mcp::unexpected(&other)),
+        other => return Err(crate::ci::unexpected(&other)),
     };
-    eprintln!("[claude] sign in at {url}");
+    eprintln!("sign in at {url}");
     if browser && let Err(e) = open(&url) {
-        eprintln!("[claude] no browser opened ({e}); open the address above");
+        eprintln!("no browser opened ({e}); open the address above");
     }
     let (sender, received) = mpsc::channel();
     for listener in listeners {
@@ -106,26 +94,26 @@ fn login(ci: Option<String>, state_dir: &Path, browser: bool) -> Result<String, 
         std::thread::spawn(move || accept(&listener, &sender));
     }
     let (query, mut stream) = received.recv_timeout(WAIT).map_err(|_| {
-        format!(
+        Failure::failed(format!(
             "the browser did not come back within {} minutes",
             WAIT.as_secs() / 60
-        )
+        ))
     })?;
     let finished = match (query_param(&query, "code"), query_param(&query, "state")) {
-        _ if query_param(&query, "error").is_some() => Err(format!(
+        _ if query_param(&query, "error").is_some() => Err(Failure::failed(format!(
             "claude.ai refused: {}",
             query_param(&query, "error_description")
                 .or_else(|| query_param(&query, "error"))
                 .unwrap_or_default()
-        )),
+        ))),
         (Some(code), Some(state)) => {
             match ask(ci, state_dir, CiRequest::ClaudeFinish { code, state }) {
                 Ok(CiReply::ClaudeSignedIn { account }) => Ok(account),
-                Ok(other) => Err(crate::mcp::unexpected(&other)),
+                Ok(other) => Err(crate::ci::unexpected(&other)),
                 Err(e) => Err(e),
             }
         }
-        _ => Err("the redirect carries no code and state".to_owned()),
+        _ => Err(Failure::failed("the redirect carries no code and state")),
     };
     let page = match &finished {
         Ok(account) => {
@@ -134,38 +122,39 @@ fn login(ci: Option<String>, state_dir: &Path, browser: bool) -> Result<String, 
         Err(e) => format!("The sign-in failed: {e}"),
     };
     respond(&mut stream, 200, &page);
-    finished.map(|account| format!("the CI is signed in to Claude as {account}"))
+    finished
 }
 
-fn status(ci: Option<String>, state_dir: &Path) -> Result<String, String> {
+fn status(ci: Option<String>, state_dir: &Path) -> Result<Answer, Failure> {
     let overview = match ask(ci, state_dir, CiRequest::Overview)? {
         CiReply::Overview { overview } => overview,
-        other => return Err(crate::mcp::unexpected(&other)),
+        other => return Err(crate::ci::unexpected(&other)),
     };
-    let Some(claude) = overview.claude else {
-        return Ok("the CI has no [claude]".to_owned());
+    let Some(claude) = &overview.claude else {
+        return Ok(Answer::new(
+            "the CI has no [claude]",
+            json!({ "overview": overview }),
+        ));
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = crate::now_secs();
     let mut line = match &claude.account {
         Some(account) => format!(
             "signed in as {account}; the sign-in ends in {} days, the token in {} minutes",
             claude.ends.saturating_sub(now) / 86_400,
             claude.expires.saturating_sub(now) / 60
         ),
-        None => "signed out; `zeughaus-cli claude login` signs in".to_owned(),
+        None => "signed out; `zh claude login` signs in".to_owned(),
     };
-    if let Some(error) = claude.error {
+    if let Some(error) = &claude.error {
         line.push_str(&format!("\nlast error: {error}"));
     }
-    Ok(line)
+    Ok(Answer::new(line, json!({ "overview": overview })))
 }
 
-fn token(ci: Option<String>, state_dir: &Path) -> Result<String, String> {
+fn token(ci: Option<String>, state_dir: &Path) -> Result<String, Failure> {
     match ask(ci, state_dir, CiRequest::ClaudeToken)? {
         CiReply::ClaudeToken { token, .. } => Ok(token.into_inner()),
-        other => Err(crate::mcp::unexpected(&other)),
+        other => Err(crate::ci::unexpected(&other)),
     }
 }
 

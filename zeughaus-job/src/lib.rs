@@ -54,7 +54,7 @@ pub struct JobSpec {
 pub enum RunKind {
     /// The node's `run` pin or a press in an editor.
     Job,
-    /// A press from outside any editor (`zeughaus-cli trigger`).
+    /// A press from outside any editor (`zh node trigger`).
     Trigger,
     /// A job the CI assigned.
     CiJob,

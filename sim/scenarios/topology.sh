@@ -3,9 +3,9 @@
 # nothing reaches behind work-gw, through the CI it is parked at.
 . "$(dirname "$0")/../lib.sh"
 
-hosts=$(cli hosts) || fail "zeughaus-cli hosts failed"
+hosts=$(cli host list) || fail "zh host list failed"
 route_of() {
-    grep "^$1 " <<<"$hosts" || fail "hosts lists no $1:
+    grep "^$1 " <<<"$hosts" || fail "host list lists no $1:
 $hosts"
 }
 home_a=$(route_of home-a)

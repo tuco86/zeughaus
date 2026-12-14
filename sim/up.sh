@@ -56,7 +56,7 @@ make_release() {
         . "$ROOT/.zeughaus-ci/build.sh"
         stage_linux_share
     )
-    for bin in zeughausd zeughaus-cli zeughaus; do
+    for bin in zeughausd zh zeughaus; do
         ln -s "$ZH/$bin" "$release/$bin"
     done
 }
@@ -214,9 +214,9 @@ EOF
         fail "openssl and weida disagree on the fingerprint of home-b's key"
 
     # Any command that dials makes the client key.
-    cli hosts >/dev/null 2>&1 || true
+    cli host list >/dev/null 2>&1 || true
     DESK_PEM=/home/hannes/.local/state/zeughaus/client.pem
-    as_root "$DESK" test -s "$DESK_PEM" || fail "zeughaus-cli made no client.pem on desk"
+    as_root "$DESK" test -s "$DESK_PEM" || fail "zh made no client.pem on desk"
     DESK_FP=$(pem_fingerprint "$DESK" "$DESK_PEM")
     say "ci $CI_URL"
     say "home-a $HOME_A_FP, home-b $HOME_B_FP, work-a $WORK_A_FP, desk $DESK_FP"

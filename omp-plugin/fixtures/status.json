@@ -1,0 +1,258 @@
+[
+  {
+    "name": "nothing to list is said, not left out",
+    "overview": {
+      "channels": [],
+      "machines": [],
+      "hosts": [],
+      "queued": [],
+      "platforms": [],
+      "repos": [],
+      "build": 0,
+      "sessions": [],
+      "claims": [],
+      "claude": null,
+      "asks": []
+    },
+    "now": 0,
+    "text": "channels\n  none\nmachines\n  none\nqueued\n  none\nplatforms\n  none\n"
+  },
+  {
+    "name": "the build, channels, machines, the queue, platforms and onboarding",
+    "overview": {
+      "channels": [
+        {
+          "repo": "zeughaus",
+          "channel": "dev",
+          "latest": 123,
+          "status": "succeeded",
+          "load": null,
+          "responsible": null
+        },
+        {
+          "repo": "zeughaus",
+          "channel": "nightly",
+          "latest": 9,
+          "status": "failed",
+          "load": "check 3.4x expected, runner not shared",
+          "responsible": null
+        },
+        {
+          "repo": "weida",
+          "channel": "release",
+          "latest": 4,
+          "status": "running",
+          "load": "",
+          "responsible": null
+        }
+      ],
+      "machines": [
+        {
+          "name": "tuco-pc",
+          "kind": "runner",
+          "status": "busy",
+          "jobs": [
+            {
+              "repo": "zeughaus",
+              "channel": "nightly",
+              "number": 9,
+              "job": "build"
+            },
+            {
+              "repo": "weida",
+              "channel": "release",
+              "number": 4,
+              "job": "check-linux-amd64"
+            }
+          ],
+          "build": 116,
+          "fingerprint": "",
+          "labels": [
+            "arch=amd64",
+            "os=linux"
+          ],
+          "addresses": [],
+          "sessions": true,
+          "host": "tuco-pc",
+          "user": "hannes"
+        },
+        {
+          "name": "atik",
+          "kind": "runner",
+          "status": "offline",
+          "jobs": [],
+          "build": 0,
+          "fingerprint": "",
+          "labels": [],
+          "addresses": [],
+          "sessions": false,
+          "host": "",
+          "user": ""
+        },
+        {
+          "name": "win11",
+          "kind": "windows-vm",
+          "status": "off",
+          "jobs": [],
+          "build": 0,
+          "fingerprint": "",
+          "labels": [],
+          "addresses": [],
+          "sessions": false,
+          "host": "",
+          "user": ""
+        }
+      ],
+      "hosts": [],
+      "queued": [
+        {
+          "repo": "zeughaus",
+          "channel": "dev",
+          "event": "push",
+          "git_ref": "main",
+          "sha": "abcdef0123",
+          "actor": "rerun of #6",
+          "received": 9900
+        },
+        {
+          "repo": "weida",
+          "channel": "nightly",
+          "event": "nightly",
+          "git_ref": "main",
+          "sha": null,
+          "actor": "nightly",
+          "received": 9800
+        },
+        {
+          "repo": "kraxn",
+          "channel": "dev",
+          "event": "upstream",
+          "git_ref": "main",
+          "sha": "",
+          "actor": "push main of weida",
+          "received": 0
+        },
+        {
+          "repo": "kraxn",
+          "channel": "dev",
+          "event": "manual",
+          "git_ref": "main",
+          "sha": "123",
+          "actor": "hannes@atik",
+          "received": 11000
+        }
+      ],
+      "platforms": [
+        [
+          "linux-amd64",
+          "tuco-pc"
+        ],
+        [
+          "windows-amd64",
+          "wohnzimmer"
+        ]
+      ],
+      "repos": [
+        {
+          "repo": "griasdi",
+          "origin": "git.doodleshnookie.net/tuco86/griasdi",
+          "default_branch": "main",
+          "awaiting": 1,
+          "queued": 0,
+          "in_progress": [],
+          "paused": false,
+          "open": 0,
+          "planning": 0,
+          "onboarding": 3
+        },
+        {
+          "repo": "kraxn",
+          "origin": "github.com/tuco86/kraxn",
+          "default_branch": "main",
+          "awaiting": 0,
+          "queued": 0,
+          "in_progress": [],
+          "paused": false,
+          "open": 0,
+          "planning": 0,
+          "onboarding": 5
+        },
+        {
+          "repo": "zeughaus",
+          "origin": "git.doodleshnookie.net/tuco86/zeughaus",
+          "default_branch": "main",
+          "awaiting": 2,
+          "queued": 1,
+          "in_progress": [
+            7
+          ],
+          "paused": false,
+          "open": 0,
+          "planning": 0,
+          "onboarding": null
+        }
+      ],
+      "build": 116,
+      "sessions": [],
+      "claims": [],
+      "claude": null,
+      "asks": []
+    },
+    "now": 10000,
+    "text": "ci build 116\nchannels\n  zeughaus/dev #123 succeeded\n  zeughaus/nightly #9 failed: check 3.4x expected, runner not shared\n  weida/release #4 running: \nmachines\n  tuco-pc runner busy build 116 [zeughaus#9/build, weida#4/check-linux-amd64]\n  atik runner offline\n  win11 windows-vm off\nqueued\n  zeughaus/dev push main abcdef0 (rerun of #6) 100 s ago\n  weida/nightly nightly main - (nightly) 3 min ago\n  kraxn/dev upstream main - (push main of weida) 2 h ago\n  kraxn/dev manual main 123 (hannes@atik) 0 s ago\nplatforms\n  linux-amd64 -> tuco-pc\n  windows-amd64 -> wohnzimmer\nonboarding\n  griasdi #3 git.doodleshnookie.net/tuco86/griasdi: awaiting approval\n  kraxn #5 github.com/tuco86/kraxn: onboarding\n"
+  },
+  {
+    "name": "a CI without a build of its own and nothing queued",
+    "overview": {
+      "channels": [
+        {
+          "repo": "demo",
+          "channel": "dev",
+          "latest": 1,
+          "status": "no-jobs",
+          "load": null,
+          "responsible": null
+        }
+      ],
+      "machines": [
+        {
+          "name": "atik",
+          "kind": "runner",
+          "status": "free",
+          "jobs": [],
+          "build": 0,
+          "fingerprint": "",
+          "labels": [],
+          "addresses": [],
+          "sessions": false,
+          "host": "",
+          "user": ""
+        }
+      ],
+      "hosts": [],
+      "queued": [],
+      "platforms": [],
+      "repos": [
+        {
+          "repo": "demo",
+          "origin": "git.doodleshnookie.net/tuco86/demo",
+          "default_branch": "main",
+          "awaiting": 0,
+          "queued": 0,
+          "in_progress": [],
+          "paused": false,
+          "open": 0,
+          "planning": 0,
+          "onboarding": null
+        }
+      ],
+      "build": 0,
+      "sessions": [],
+      "claims": [],
+      "claude": null,
+      "asks": []
+    },
+    "now": 500,
+    "text": "channels\n  demo/dev #1 no-jobs\nmachines\n  atik runner free\nqueued\n  none\nplatforms\n  none\n"
+  }
+]

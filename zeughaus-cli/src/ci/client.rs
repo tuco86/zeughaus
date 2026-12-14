@@ -1,5 +1,5 @@
-//! The exchanges the tools have with the CI: a JSON question on `/ci`, a
-//! manual run's upload on `/manual` and a state download on `/state`.
+//! The exchanges `zh` has with the CI: a JSON question on `/ci`, a manual
+//! run's upload on `/manual` and a state download on `/state`.
 //!
 //! The CI is reached the way an editor reaches it: the pinned URL names its
 //! fingerprint, and this machine's client key is what the CI admits. One
@@ -7,8 +7,12 @@
 //! and kept, so a poll every two seconds reuses a connection; a requester
 //! whose exchange failed is dropped and dialled again by the next call,
 //! because weida does not redial an address it gave up on. Every wait is
-//! bounded, so a CI that does not answer is a tool error and not a call that
+//! bounded, so a CI that does not answer is an error and not a call that
 //! never returns.
+//!
+//! Every error is classified here: a CI that is not configured, cannot be
+//! reached or does not answer is [`Exit::NoAnswer`], the CI's own refusal of
+//! a question ([`CiReply::Error`]) a failure of the command.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -32,6 +36,8 @@ use zeughaus_link::manual::{RunReply, RunUpload};
 use zeughaus_link::{
     CI_PATH, CiReply, CiRequest, MANUAL_PATH, MAX_CI_REPLY_BYTES, STATE_PATH, credentials,
 };
+
+use crate::exit::{Exit, Failure};
 
 /// How long a first dial may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -133,6 +139,8 @@ impl Link {
         }
     }
 
+    /// The URL the link dials, for a test of which one was chosen.
+    #[cfg(test)]
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -188,8 +196,11 @@ impl Client {
 
     /// Whether there is a CI to talk to, for a caller that is about to do
     /// work a missing CI would waste.
-    pub fn configured(&self) -> Result<(), String> {
-        self.link.as_ref().map(|_| ()).map_err(Clone::clone)
+    pub fn configured(&self) -> Result<(), Failure> {
+        self.link
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| Failure::no_answer(e.clone()))
     }
 
     /// Asks the CI one question. The CI's own refusal is the error. A
@@ -197,25 +208,30 @@ impl Client {
     /// the first exchange broke off, which is what a CI restart looks like
     /// from here; one that changes state is not, because the CI may have
     /// taken it.
-    pub async fn ci(&self, request: CiRequest) -> Result<CiReply, String> {
+    pub async fn ci(&self, request: CiRequest) -> Result<CiReply, Failure> {
         let encoded = match self.ask_once(&request).await {
             Err(Asked::Transport(_)) if retries(&request) => self.ask_once(&request).await,
             first => first,
         }
         .map_err(|asked| match asked {
-            Asked::Unreachable(e) | Asked::Transport(e) | Asked::Timeout(e) => e,
+            Asked::Unreachable(e) | Asked::Transport(e) | Asked::Timeout(e) => {
+                Failure::no_answer(e)
+            }
         })?;
         match CiReply::decode(&encoded) {
-            Some(CiReply::Error { message }) => Err(message),
+            Some(CiReply::Error { message }) => Err(Failure::failed(message)),
             Some(reply) => Ok(reply),
-            None => Err("ci: malformed reply".to_owned()),
+            None => Err(Failure::no_answer("ci: malformed reply")),
         }
     }
 
     /// One exchange on `/ci`. A failed one drops the requester, so the next
     /// call dials again.
     async fn ask_once(&self, request: &CiRequest) -> Result<Vec<u8>, Asked> {
-        let (requester, _) = self.requester(CI_PATH).await.map_err(Asked::Unreachable)?;
+        let (requester, _) = self
+            .requester(CI_PATH)
+            .await
+            .map_err(|e| Asked::Unreachable(e.message))?;
         let exchange = async {
             let reply = requester
                 .request(&request.encode())
@@ -252,11 +268,11 @@ impl Client {
         &self,
         upload: &RunUpload,
         bundles: &[PathBuf],
-    ) -> Result<RunReply, String> {
+    ) -> Result<RunReply, Failure> {
         let (requester, url) = self.requester(MANUAL_PATH).await?;
         let reply = exchange(&requester, upload, bundles)
             .await
-            .map_err(|e| format!("upload to {url}: {e}"));
+            .map_err(|e| Failure::no_answer(format!("upload to {url}: {e}")));
         if reply.is_err() {
             self.forget(MANUAL_PATH).await;
         }
@@ -269,15 +285,15 @@ impl Client {
         &self,
         request: &StateDownload,
         dest: &Path,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<(u64, u64), Failure> {
         let occupied = std::fs::read_dir(dest).is_ok_and(|mut dir| dir.next().is_some());
         if occupied {
-            return Err(format!("{} is not empty", dest.display()));
+            return Err(Failure::failed(format!("{} is not empty", dest.display())));
         }
         let (requester, url) = self.requester(STATE_PATH).await?;
         let got = download(&requester, request, dest)
             .await
-            .map_err(|e| format!("download from {url}: {e}"));
+            .map_err(|e| Failure::no_answer(format!("download from {url}: {e}")));
         if got.is_err() {
             self.forget(STATE_PATH).await;
         }
@@ -287,7 +303,7 @@ impl Client {
     /// A requester connected to the CI's `path` and the runtime it dials
     /// on, for an exchange the caller speaks itself: a kraxn view of a log
     /// the CI archived.
-    pub async fn stream(&self, path: &'static str) -> Result<(Runtime, Arc<Requester>), String> {
+    pub async fn stream(&self, path: &'static str) -> Result<(Runtime, Arc<Requester>), Failure> {
         let (requester, _) = self.requester(path).await?;
         let runtime = self
             .state
@@ -295,7 +311,7 @@ impl Client {
             .await
             .runtime
             .clone()
-            .ok_or("the CI's runtime is gone")?;
+            .ok_or_else(|| Failure::no_answer("the CI's runtime is gone"))?;
         Ok((runtime, requester))
     }
 
@@ -309,9 +325,12 @@ impl Client {
     }
 
     /// The connected requester for `path`, made now if there is none.
-    async fn requester(&self, path: &'static str) -> Result<(Arc<Requester>, String), String> {
-        let link = self.link.as_ref().map_err(Clone::clone)?;
-        let url = url_of(&link.url, path)?;
+    async fn requester(&self, path: &'static str) -> Result<(Arc<Requester>, String), Failure> {
+        let link = self
+            .link
+            .as_ref()
+            .map_err(|e| Failure::no_answer(e.clone()))?;
+        let url = url_of(&link.url, path).map_err(Failure::no_answer)?;
         // Held across the dial: two calls that both find nothing would dial
         // twice.
         let mut state = self.state.lock().await;
@@ -330,7 +349,8 @@ impl Client {
                     network: self.network.clone(),
                     ..RuntimeConfig::default()
                 };
-                let runtime = Runtime::new(config).map_err(|e| format!("weida: {e}"))?;
+                let runtime = Runtime::new(config)
+                    .map_err(|e| Failure::new(Exit::Failed, format!("weida: {e}")))?;
                 state.runtime = Some(runtime.clone());
                 runtime
             }
@@ -338,12 +358,12 @@ impl Client {
         let requester = runtime.requester(link.tls.clone());
         match tokio::time::timeout(CONNECT_TIMEOUT, requester.connect(&url)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(format!("connect {url}: {e}")),
+            Ok(Err(e)) => return Err(Failure::no_answer(format!("connect {url}: {e}"))),
             Err(_) => {
-                return Err(format!(
+                return Err(Failure::no_answer(format!(
                     "connect {url}: no answer within {} s",
                     CONNECT_TIMEOUT.as_secs()
-                ));
+                )));
             }
         }
         let requester = Arc::new(requester);
@@ -636,7 +656,8 @@ mod tests {
     async fn an_unconfigured_client_says_why_on_every_call() {
         let client = Client::new(Err("no CI configured: add ci = [..] to x".to_owned()));
         let asked = client.ci(CiRequest::Overview).await.expect_err("no CI");
-        assert!(asked.starts_with("no CI configured"), "{asked}");
+        assert_eq!(asked.exit, Exit::NoAnswer);
+        assert!(asked.message.starts_with("no CI configured"), "{asked}");
         let upload = RunUpload {
             origin: "o".to_owned(),
             actor: "a@b".to_owned(),
@@ -646,7 +667,8 @@ mod tests {
             sizes: Vec::new(),
         };
         let sent = client.manual_upload(&upload, &[]).await.expect_err("no CI");
-        assert!(sent.starts_with("no CI configured"), "{sent}");
+        assert_eq!(sent.exit, Exit::NoAnswer);
+        assert!(sent.message.starts_with("no CI configured"), "{sent}");
         client.shutdown().await;
     }
 
@@ -657,7 +679,7 @@ mod tests {
 
         fn state(tag: &str) -> PathBuf {
             let dir = std::env::temp_dir()
-                .join(format!("zeughaus-mcp-client-{tag}-{}", std::process::id()));
+                .join(format!("zeughaus-ci-client-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("state directory");
             dir

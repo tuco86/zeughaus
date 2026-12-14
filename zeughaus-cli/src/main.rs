@@ -1,26 +1,22 @@
-//! The zeughaus command line: what a script, an agent or a terminal asks of
-//! the CI and of a host, beside the daemon that serves.
+//! `zh`, the zeughaus command line: what a person, a script or an agent asks
+//! of a host and of the CI, beside the daemon that serves.
 //!
-//! `mcp` gives an agent the CI's pipelines and manual job runs as tools, `ci`
-//! answers a script's question to that CI, `claude` is the CI's Claude
-//! sign-in, `plan`, `master` and `work` are the agent sessions and work
-//! shells a worker opens in a terminal, `trigger` and `hold` talk to a
-//! user's worker on a host, `hosts` lists the hosts and the route to each,
-//! `term` lists, reads, types into and opens a host's terminals, `maintain`
-//! reports the worker's maintenance tasks, `tidy` keeps the checkouts of the
-//! CI's repositories on this host, `release` makes and checks signed release
-//! bundles, and `version` names the build. None of them serves or takes a
-//! lock, so each runs beside the daemon and the worker of the same state
-//! directory.
+//! Every command is a noun and a verb ([`cli`]); `zh --help` and `zh <noun>
+//! --help` say what each prints and exits with ([`exit`]). None of them
+//! serves or takes a lock, so each runs beside the daemon and the worker of
+//! the same state directory.
 //!
 //! A host is reached as an editor reaches it ([`hosts`]): its own socket on
-//! this machine, else a direct dial, else through a CI.
+//! this machine, else a direct dial, else through a CI. The CI is reached
+//! as [`ci`] says.
 
 mod agents;
+mod ci;
 mod claude;
+mod cli;
+mod exit;
 mod hosts;
 mod maintain;
-mod mcp;
 mod release;
 #[cfg(test)]
 mod sim;
@@ -31,164 +27,178 @@ mod tidy;
 mod winjob;
 mod worker;
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::{CommandFactory, Parser};
+use serde_json::json;
 use zeughaus_link::credentials;
 
-/// What the binary accepts.
-pub(crate) const USAGE: &str = "\
-usage: zeughaus-cli [--state-dir <dir>] <subcommand>
-       zeughaus-cli mcp [--ci <url>]
-       zeughaus-cli ci repo [--json] [<path>]
-       zeughaus-cli ci find [--json] <repo> <sha>
-       zeughaus-cli ci doc [--json] <repo> <number>
-       zeughaus-cli ci reevaluate [--json] <repo> <number>
-       zeughaus-cli ci plan-write [--json] [--ticket <n>] [--omp-session <file>] <repo> <file>
-       zeughaus-cli ci wait <repo> <number|sha> [<job>]
-       zeughaus-cli ci overdue <repo> <number> <job>
-       zeughaus-cli ci session [--json] <id>
-       zeughaus-cli ci open-session [--json] [--runner <runner>] <repo>
-       zeughaus-cli ci claim [--json] <repo> ticket|pipeline <n>
-       zeughaus-cli ci renew
-       zeughaus-cli ci release [<repo> ticket|pipeline <n>]
-       zeughaus-cli ci responsible [--json] <repo> <n>
-       zeughaus-cli ci ask <file>
-       zeughaus-cli ci ask-close
-       zeughaus-cli claude login [--ci <url>] [--no-browser] | status [--ci <url>] | token [--ci <url>]
-       zeughaus-cli plan <repo> --branch <branch> --origin <origin> [--ticket <n> [--resume <file>]]
-       zeughaus-cli master <repo> --ticket <n> --branch <branch> --origin <origin>
-       zeughaus-cli work <host/owner/name> [--branch <branch>]
-       zeughaus-cli trigger [--host <host>] [--user <user>] <node-id> [payload]
-       zeughaus-cli hold [--host <host>] [--user <user>] on|off
-       zeughaus-cli hosts
-       zeughaus-cli term list [--host <host>] [--user <user>]
-       zeughaus-cli term dump [--host <host>] [--user <user>] <n> [--rows <N>]
-       zeughaus-cli term dump --ci <session> [--rows <N>]
-       zeughaus-cli term send [--host <host>] [--user <user>] <n> <text>
-       zeughaus-cli term spawn [--host <host>] [--user <user>]
-       zeughaus-cli maintain
-       zeughaus-cli tidy [--dry-run] [--list]
-       zeughaus-cli release keygen <file>
-       zeughaus-cli release bundle --channel <c> --build <n> --sha <sha> --version <v> --out <dir> <file>...
-       zeughaus-cli release stamp <build> <file>...
-       zeughaus-cli release verify <dir>
-       zeughaus-cli version";
+use crate::cli::{
+    CheckoutCommand, Cli, Command, HostCommand, MaintenanceCommand, NodeCommand, OnOff,
+    SessionCommand, WorkerCommand,
+};
+use crate::exit::{Answer, Failure};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    // Before `--state-dir` is looked for: `release` takes no state
-    // directory, and the files it is given are its arguments whatever their
-    // names.
-    if args.first().map(String::as_str) == Some("release") {
-        return release(&args[1..]);
+    let cli = Cli::parse();
+    if cli.version {
+        return version().print(false);
     }
-    let state_dir = match state_dir(&args) {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("[zeughaus-cli] {e}");
-            return ExitCode::FAILURE;
-        }
+    let Some(command) = cli.command else {
+        // `arg_required_else_help` answers a bare `zh`; global options alone
+        // still name no command.
+        let _ = Cli::command().print_help();
+        return exit::Exit::Usage.into();
     };
-    // `--state-dir <path>` may stand anywhere; what is left names the
-    // subcommand and its arguments.
-    let mut positional: Vec<String> = Vec::with_capacity(args.len());
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        if arg == "--state-dir" {
-            rest.next();
-        } else {
-            positional.push(arg.clone());
-        }
-    }
+    let json = cli.json;
+    let state_dir = cli.state_dir.unwrap_or_else(credentials::state_dir);
     let state_dir = state_dir.as_path();
-    match positional.first().map(String::as_str) {
-        // A server, not a command: it runs until its input ends and writes
-        // nothing to stdout but protocol messages.
-        Some("mcp") => mcp::run(&positional[1..], state_dir),
-        // A question to the CI that is answered on stdout: it starts no
-        // server, so a script can ask beside a worker.
-        Some("ci") => mcp::cli(&positional[1..], state_dir),
-        // The CI's Claude sign-in through this machine's browser.
-        Some("claude") => claude::run(&positional[1..], state_dir),
-        // An agent session in the terminal it was started in: it runs until
-        // the session ends, beside the worker that started it.
-        Some("plan") => agents::plan(&positional[1..], state_dir),
-        Some("master") => agents::master(&positional[1..], state_dir),
-        Some("work") => agents::work(&positional[1..], state_dir),
-        // A user's worker on a host, by a routed exchange.
-        Some("trigger") => worker::trigger(&positional[1..], state_dir),
-        Some("hold") => worker::hold(&positional[1..], state_dir),
-        Some("hosts") => hosts::list(&positional[1..], state_dir),
-        Some("term") => term::run_term(&positional[1..], state_dir),
-        Some("maintain") => maintain::run(&positional[1..], state_dir),
-        #[cfg(unix)]
-        Some("tidy") => tidy::run(&positional[1..], state_dir),
-        #[cfg(not(unix))]
-        Some("tidy") => {
-            eprintln!("[tidy] not supported on this platform");
-            ExitCode::FAILURE
+    let ci_url = cli.ci;
+    let answered = match command {
+        Command::Host {
+            command: HostCommand::List,
+        } => hosts::list(state_dir),
+        Command::Term { command } => term::run(state_dir, ci_url, command),
+        Command::Node {
+            command: NodeCommand::Trigger { node, payload, on },
+        } => worker::trigger(state_dir, &on, node, payload),
+        Command::Worker {
+            command: WorkerCommand::Hold { state, on },
+        } => worker::hold(state_dir, &on, state == OnOff::On),
+        Command::Maintenance {
+            command: MaintenanceCommand::List,
+        } => maintain::list(state_dir),
+        Command::Checkout { command } => checkout(state_dir, ci_url, command, json),
+        Command::Ci { command } => ci::run(ci_url, state_dir, |_, toolbox| async move {
+            ci::ci(&toolbox, command).await
+        }),
+        Command::Repo { command } => ci::run(ci_url, state_dir, |_, toolbox| async move {
+            ci::repo(&toolbox, command).await
+        }),
+        Command::Pipeline { command } => ci::run(ci_url, state_dir, |client, toolbox| async move {
+            ci::pipeline(&client, &toolbox, command).await
+        }),
+        Command::Job { command } => ci::run(ci_url, state_dir, |_, toolbox| async move {
+            ci::job(&toolbox, command).await
+        }),
+        Command::State { command } => ci::run(ci_url, state_dir, |_, toolbox| async move {
+            ci::state(&toolbox, command).await
+        }),
+        Command::Ticket { command } => ci::run(ci_url, state_dir, |client, toolbox| async move {
+            ci::ticket(&client, &toolbox, command).await
+        }),
+        Command::Session { command } => {
+            return session(state_dir, ci_url, command, json);
         }
-        // What the build jobs ask a stamped binary: the answer must not
-        // depend on anything but the binary.
-        Some("version") if positional.len() == 1 => {
-            println!(
-                "{} build {}",
-                env!("CARGO_PKG_VERSION"),
-                zeughaus_update::manifest::own_build()
-            );
-            ExitCode::SUCCESS
-        }
-        Some("-h" | "--help" | "help") => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        None => {
-            eprintln!("{USAGE}");
-            ExitCode::FAILURE
-        }
-        Some(other) => {
-            eprintln!("[zeughaus-cli] unknown subcommand {other:?}\n{USAGE}");
-            ExitCode::FAILURE
-        }
+        Command::Claim { command } => ci::run(ci_url, state_dir, |client, toolbox| async move {
+            ci::claim(&client, &toolbox, command).await
+        }),
+        Command::Ask { command } => ci::run(ci_url, state_dir, |client, _| async move {
+            ci::ask(&client, command).await
+        }),
+        Command::Claude { command } => claude::run(ci_url, state_dir, command, json),
+        Command::Release { command } => command.run().map_err(Failure::from),
+        Command::Version => Ok(version()),
+    };
+    match answered {
+        Ok(answer) => answer.print(json),
+        Err(failure) => exit::report(&failure),
     }
 }
 
-/// The state directory whose `client.pem` this process presents and whose
-/// files it reads, from `--state-dir <path>`. Without it,
-/// [`credentials::state_dir`] decides, which `ZEUGHAUS_STATE_DIR` already
-/// overrides.
-fn state_dir(args: &[String]) -> Result<PathBuf, String> {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--state-dir" {
-            let path = args.next().ok_or("--state-dir needs a path argument")?;
-            return Ok(PathBuf::from(path));
-        }
+/// `zh session ...`: `show` and `open` ask the CI; `plan`, `master` and
+/// `work` run in the terminal they were started in, until the session
+/// ends, and print no answer of their own.
+fn session(
+    state_dir: &std::path::Path,
+    ci_url: Option<String>,
+    command: SessionCommand,
+    json: bool,
+) -> ExitCode {
+    let in_terminal = match &command {
+        SessionCommand::Plan { .. } => Some("plan"),
+        SessionCommand::Master { .. } => Some("master"),
+        SessionCommand::Work { .. } => Some("work"),
+        SessionCommand::Show { .. } | SessionCommand::Open { .. } => None,
+    };
+    if json && let Some(word) = in_terminal {
+        return exit::report(&Failure::usage(format!(
+            "--json is not available for session {word}"
+        )));
     }
-    Ok(credentials::state_dir())
-}
-
-/// `release`: makes or checks a signed release bundle and prints what it
-/// did.
-fn release(args: &[String]) -> ExitCode {
-    let command = match release::parse(args) {
-        Ok(command) => command,
-        Err(e) => {
-            eprintln!("[release] {e}\n{USAGE}");
-            return ExitCode::FAILURE;
+    let answered = match command {
+        SessionCommand::Show { id } => ci::run(ci_url, state_dir, |client, _| async move {
+            ci::session_show(&client, id).await
+        }),
+        SessionCommand::Open { runner, repo } => {
+            ci::run(ci_url, state_dir, |client, toolbox| async move {
+                ci::session_open(&client, &toolbox, runner, repo).await
+            })
+        }
+        SessionCommand::Plan {
+            repo,
+            branch,
+            origin,
+            ticket,
+            resume,
+        } => {
+            return agents::plan(state_dir, &repo, &branch, &origin, ticket, resume)
+                .unwrap_or_else(|failure| exit::report(&failure));
+        }
+        SessionCommand::Master {
+            repo,
+            ticket,
+            branch,
+            origin,
+        } => {
+            return agents::master(state_dir, &repo, ticket, &branch, &origin)
+                .unwrap_or_else(|failure| exit::report(&failure));
+        }
+        SessionCommand::Work { origin, branch } => {
+            return exit::report(&agents::work(&origin, &branch));
         }
     };
-    match command.run() {
-        Ok(line) => {
-            println!("{line}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("[release] {e}");
-            ExitCode::FAILURE
-        }
+    match answered {
+        Ok(answer) => answer.print(json),
+        Err(failure) => exit::report(&failure),
     }
+}
+
+/// `zh checkout ...`: the checkouts of the CI's repositories on this host.
+#[cfg(unix)]
+fn checkout(
+    state_dir: &std::path::Path,
+    ci_url: Option<String>,
+    command: CheckoutCommand,
+    json: bool,
+) -> Result<Answer, Failure> {
+    match command {
+        CheckoutCommand::Tidy { dry_run } => tidy::tidy(state_dir, ci_url, dry_run, json),
+        CheckoutCommand::List => tidy::list(state_dir, ci_url),
+    }
+}
+
+#[cfg(not(unix))]
+fn checkout(
+    _state_dir: &std::path::Path,
+    _ci_url: Option<String>,
+    _command: CheckoutCommand,
+    _json: bool,
+) -> Result<Answer, Failure> {
+    Err(Failure::failed(
+        "zh checkout is not supported on this platform",
+    ))
+}
+
+/// What the build jobs ask a stamped binary: the answer must not depend on
+/// anything but the binary.
+fn version() -> Answer {
+    let build = zeughaus_update::manifest::own_build();
+    let version = env!("CARGO_PKG_VERSION");
+    Answer::new(
+        format!("{version} build {build}"),
+        json!({ "version": version, "build": build }),
+    )
 }
 
 /// Seconds since the unix epoch.

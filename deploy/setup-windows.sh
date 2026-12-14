@@ -13,7 +13,7 @@
 #      need;
 #   2. deploy/windows/bootstrap.ps1 into C:\zeughaus\src and run there: it
 #      downloads the latest dev build and has its zeughausd.exe install
-#      itself, zeughaus-cli.exe and zeughaus.exe into C:\Program
+#      itself, zh.exe and zeughaus.exe into C:\Program
 #      Files\zeughaus and register and (re)start the service zeughausd
 #      (`install windows`).
 #

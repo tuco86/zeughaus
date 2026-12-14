@@ -1,5 +1,5 @@
 //! Agent sessions the CI opens on this worker, each in a terminal the host's
-//! daemon starts. They run `zeughaus-cli` (`plan`, `master`), which does the
+//! daemon starts. They run `zh session plan|master`, which does the
 //! session's work; this side opens the terminal, refuses a master its clone
 //! cannot take before the terminal opens, and reads the last words of a
 //! master that ended.
@@ -18,15 +18,15 @@ use zeughaus_link::names::valid_name;
 use crate::enlist::SessionHost;
 use crate::jobs::Terminals;
 
-/// The `zeughaus-cli` beside `exe`, this process's binary, else the one on
+/// The `zh` beside `exe`, this process's binary, else the one on
 /// `PATH`. Looked for at every start, so one installed beside the daemon
 /// later is found.
 pub fn cli_program(exe: &Path) -> PathBuf {
-    let beside = exe.with_file_name(format!("zeughaus-cli{}", std::env::consts::EXE_SUFFIX));
+    let beside = exe.with_file_name(format!("zh{}", std::env::consts::EXE_SUFFIX));
     if beside.is_file() {
         beside
     } else {
-        PathBuf::from("zeughaus-cli")
+        PathBuf::from("zh")
     }
 }
 
@@ -102,6 +102,7 @@ impl SessionHost for Agents {
         let mut args = vec![
             "--state-dir".to_owned(),
             self.state_dir.to_string_lossy().into_owned(),
+            "session".to_owned(),
             word.to_owned(),
             spec.repo.clone(),
             "--branch".to_owned(),

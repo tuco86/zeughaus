@@ -5,7 +5,7 @@
 //! through exchanges it parks at the daemon.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
@@ -56,35 +56,14 @@ const MAX_PRESSES_PER_TURN: usize = 8;
 const PARK_RETRY_MAX: Duration = Duration::from_secs(10);
 
 /// The flags of `zeughausd worker`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, clap::Args)]
 pub struct Args {
-    /// The daemon's local socket; `None` reads it from `local.json`.
+    /// The daemon's local socket; without it, the one `local.json` names.
+    #[arg(long, value_name = "SOCKET")]
     pub connect: Option<String>,
+    /// How many successful job runs stay; failed ones always do.
+    #[arg(long, value_name = "N", default_value_t = jobs::DEFAULT_KEEP_RUNS)]
     pub keep_runs: usize,
-}
-
-/// Parses the worker's flags (without `--state-dir`, which every mode
-/// shares).
-pub fn parse(args: &[String]) -> Result<Args, String> {
-    let mut parsed = Args {
-        connect: None,
-        keep_runs: jobs::DEFAULT_KEEP_RUNS,
-    };
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let mut value = || rest.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
-            "--connect" => parsed.connect = Some(value()?.clone()),
-            "--keep-runs" => {
-                let text = value()?;
-                parsed.keep_runs = text
-                    .parse()
-                    .map_err(|e| format!("--keep-runs {text:?} is not a number: {e}"))?;
-            }
-            other => return Err(format!("unknown argument {other:?}")),
-        }
-    }
-    Ok(parsed)
 }
 
 /// The daemon's socket on this machine: the system daemon's, else the one of
@@ -602,45 +581,4 @@ fn lock_state_dir(state_dir: &Path) -> Result<std::fs::File, String> {
     let _ = file.rewind();
     let _ = writeln!(file, "{}", std::process::id());
     Ok(file)
-}
-
-/// The state directory `--state-dir <path>` names, if any.
-pub fn explicit_state_dir(args: &[String]) -> Result<Option<PathBuf>, String> {
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        if arg == "--state-dir" {
-            let text = rest.next().ok_or("--state-dir needs a path argument")?;
-            return Ok(Some(PathBuf::from(text)));
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn the_flags_the_daemon_starts_a_worker_with_parse() {
-        assert_eq!(
-            parse(&args(&[
-                "--connect",
-                "weida+unix://%2Fs/",
-                "--keep-runs",
-                "20"
-            ])),
-            Ok(Args {
-                connect: Some("weida+unix://%2Fs/".to_owned()),
-                keep_runs: 20
-            })
-        );
-        assert_eq!(parse(&args(&[])).map(|a| a.connect), Ok(None));
-        assert!(parse(&args(&["--feed-addr", "10.0.0.1:7443"])).is_err());
-        assert!(parse(&args(&["--keep-runs"])).is_err());
-        assert!(parse(&args(&["--keep-runs", "x"])).is_err());
-    }
 }

@@ -14,7 +14,7 @@
 #   5. the user's directories (the VM's disk images in ~/vm/win11) and ssh
 #      key;
 #   6. deploy/bootstrap.sh as root: the latest dev build's `install system`
-#      puts zeughausd, zeughaus-cli and the editor in /usr/local/bin, the
+#      puts zeughausd, zh and the editor in /usr/local/bin, the
 #      system unit, the VM scripts in /usr/local/lib/zeughausd/vm/win11, the
 #      ssh config of the VM's guest in /etc/ssh/ssh_config.d, linger for
 #      every mapped user, and starts or reloads the daemon. From then on the

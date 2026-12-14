@@ -23,7 +23,7 @@ RestartSec=3s
 
 # Shells are spawned as login shells and build their own PATH. This one only
 # has to find what the daemon and its worker run themselves (sh,
-# zeughaus-cli beside the daemon).
+# zh beside the daemon).
 Environment=PATH=%h/.local/bin:@BINDIR@:/usr/local/bin:/usr/bin:/bin
 
 [Install]

@@ -1,5 +1,5 @@
 //! `<state-dir>/maintain.toml` and the records of its tasks: the worker runs
-//! the tasks and writes the records, `zeughaus-cli maintain` reads both.
+//! the tasks and writes the records, `zh maintenance list` reads both.
 //!
 //! The file lists tasks, each an argv that runs every so many minutes:
 //!
@@ -111,7 +111,7 @@ impl Outcome {
         }
     }
 
-    /// The column of `zeughaus-cli maintain`.
+    /// The column of `zh maintenance list`.
     pub fn label(self) -> String {
         match self {
             Outcome::Exit(n) => format!("exit {n}"),

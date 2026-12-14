@@ -15,9 +15,6 @@ use std::path::{Path, PathBuf};
 use zeughaus_update::Product;
 use zeughaus_update::host::{self, FileStep, InstallConfig};
 
-const USAGE: &str =
-    "usage: zeughaus-ci [--state-dir D] install ci [--channel C] [--from DIR] [--no-service]";
-
 const UNIT: &str = "zeughaus-ci.service";
 
 /// The one profile: its name in `install.toml`.
@@ -37,32 +34,27 @@ fn files(from: &Path, home: &Path, bin: &Path) -> Result<Vec<host::Rendered>, St
     host::render_files(from, &steps, &[("@BINDIR@", &bin)])
 }
 
-/// `install`, from the command line: answers the line to print.
-pub fn run(args: &[String], state_dir: &Path) -> Result<String, String> {
-    let (profile, rest) = args.split_first().ok_or_else(|| USAGE.to_owned())?;
-    if profile != PROFILE {
-        return Err(USAGE.to_owned());
-    }
-    let mut channel = "dev".to_owned();
-    let mut from = None;
-    let mut no_service = false;
-    let mut rest = rest.iter();
-    while let Some(flag) = rest.next() {
-        match flag.as_str() {
-            "--no-service" => no_service = true,
-            "--channel" | "--from" => {
-                let value = rest
-                    .next()
-                    .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
-                if flag == "--channel" {
-                    channel = value.clone();
-                } else {
-                    from = Some(PathBuf::from(value));
-                }
-            }
-            _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
-        }
-    }
+/// The flags of `zeughaus-ci install ci`.
+#[derive(Debug, PartialEq, Eq, clap::Args)]
+pub(crate) struct Args {
+    /// The release channel the CI follows from then on.
+    #[arg(long, value_name = "C", default_value = "dev")]
+    pub channel: String,
+    /// The unpacked release to install, instead of this binary's directory.
+    #[arg(long, value_name = "DIR")]
+    pub from: Option<PathBuf>,
+    /// Leaves the service alone: for a caller that controls it itself.
+    #[arg(long)]
+    pub no_service: bool,
+}
+
+/// `install ci`, from the command line: answers the line to print.
+pub fn run(args: Args, state_dir: &Path) -> Result<String, String> {
+    let Args {
+        channel,
+        from,
+        no_service,
+    } = args;
     let from = match from {
         Some(from) => from,
         None => std::env::current_exe()

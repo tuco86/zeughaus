@@ -54,3 +54,5 @@ zeughaus-update.workspace = true
 regex = "1"
 # The webhook secret onboarding generates.
 getrandom = "0.4"
+# The command line of the service and of the offline admin commands.
+clap.workspace = true

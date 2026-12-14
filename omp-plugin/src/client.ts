@@ -1,4 +1,4 @@
-// The CI's `/ci` API over weida, the way zeughaus-cli/src/mcp/client.rs asks it: the pinned URL
+// The CI's `/ci` API over weida, the way zeughaus-cli/src/ci/client.rs asks it: the pinned URL
 // names the CI's fingerprint, and this machine's client key (the editor's `client.pem`) is what
 // the CI admits. The only module that imports weida, and only at the first question, so
 // loading the extension never fails where the addon has no prebuild.
@@ -14,6 +14,7 @@ import {
   type CiReply,
   type CiRequest,
   MAX_CI_REPLY_BYTES,
+  answerWithinMs,
   ciUrl,
   decodeReply,
   encodeRequest,
@@ -24,8 +25,6 @@ import {
 
 /** How long a first dial may take. */
 const CONNECT_MS = 20_000;
-/** How long one question may take. */
-const CI_MS = 30_000;
 const SHUTDOWN_MS = 1500;
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -67,6 +66,11 @@ export class CiClient {
     return second;
   }
 
+  /** Throws why no question can be asked: no CI configured, its URL, no client key. */
+  async configured(): Promise<void> {
+    await this.#resolve();
+  }
+
   /** Closes the connection, so the CI sees this client leave; a later question dials anew. */
   async close(): Promise<void> {
     this.#requester?.drop();
@@ -80,7 +84,8 @@ export class CiClient {
   async #once(request: CiRequest, signal?: AbortSignal): Promise<CiReply | Error> {
     const body = encodeRequest(request);
     const requester = await this.#connected(signal);
-    const limit = AbortSignal.timeout(CI_MS);
+    const ms = answerWithinMs(request);
+    const limit = AbortSignal.timeout(ms);
     const both = signal ? AbortSignal.any([signal, limit]) : limit;
     let payload: Uint8Array;
     try {
@@ -91,7 +96,7 @@ export class CiClient {
         this.#requester = undefined;
         requester.drop();
       }
-      if (limit.aborted) throw new Error(`ci: no answer within ${CI_MS / 1000} s`);
+      if (limit.aborted) throw new Error(`ci: no answer within ${ms / 1000} s`);
       if (signal?.aborted) throw new Error("ci: no answer in time");
       return new Error(`ci: ${message(e)}`);
     }

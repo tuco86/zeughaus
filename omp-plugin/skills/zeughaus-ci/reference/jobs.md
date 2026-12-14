@@ -63,7 +63,7 @@ A job with `on = ["done main of weida"]` runs once the pipeline of such a push h
 - A follower needs a mirror: a newly registered repository follows nothing until its first pipeline (`zeughaus-ci run <repo> push main`) has fetched it.
 - Pushes queued behind a running upstream pipeline of the same follower collapse into one run for the newest upstream commit: the queue key covers the upstream repository and branch, not the commit.
 - An upstream pipeline counts toward the follower's default-branch streak and raises red alerts, like a nightly. Without a matching channel it lands in `upstream`.
-- `zeughaus-ci check` with a ci.toml refuses a pattern that names no repository of it; ci.toml refuses such a grant. `zeughaus-ci plan [DIR] push <ref> of <repo>` and `plan [DIR] done <ref> of <repo>` show what a push and its pipeline's end select.
+- `zeughaus-ci check` with a ci.toml refuses a pattern that names no repository of it; ci.toml refuses such a grant. `zeughaus-ci plan [--dir DIR] push <ref> --of <repo>` and `plan [--dir DIR] done <ref> --of <repo>` show what a push and its pipeline's end select.
 
 ## Placement
 

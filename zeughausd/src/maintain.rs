@@ -12,12 +12,12 @@
 //! swaps files under a build.
 //!
 //! `<state-dir>/maintain/<name>.json` records the last start of each task;
-//! it is what makes a task due again, and what `zeughaus-cli maintain`
+//! it is what makes a task due again, and what `zh maintenance list`
 //! prints. A failed task sends an [`Alert`], which the worker publishes to
 //! every editor.
 //!
 //! A task sees `ZEUGHAUS_MAINTAIN` (its name) and `ZEUGHAUS_STATE_DIR` (this
-//! worker's state directory), so a `zeughaus-cli tidy` task works on the
+//! worker's state directory), so a `zh checkout tidy` task works on the
 //! user's own state.
 
 use std::path::{Path, PathBuf};

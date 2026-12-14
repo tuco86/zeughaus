@@ -1,0 +1,276 @@
+[
+  {
+    "name": "a pipeline without jobs is its header",
+    "view": {
+      "repo": "demo",
+      "number": 3,
+      "channel": "dev",
+      "event": "push",
+      "git_ref": "main",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
+      "actor": "",
+      "subject": "",
+      "status": "no-jobs",
+      "note": "",
+      "created": 1000,
+      "finished": 1005,
+      "jobs": []
+    },
+    "text": "demo/dev #3 no-jobs push main 0123456\n"
+  },
+  {
+    "name": "a failed job says why and leads the load",
+    "view": {
+      "repo": "demo",
+      "number": 7,
+      "channel": "dev",
+      "event": "push",
+      "git_ref": "main",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
+      "actor": "hannes@tuco-pc",
+      "subject": "fix(ci): keep\nthe header short",
+      "status": "failed",
+      "note": "one job failed\n  see test",
+      "created": 1000,
+      "finished": 1110,
+      "jobs": [
+        {
+          "name": "build",
+          "needs": [],
+          "place": "tuco-pc image:trixie",
+          "status": "succeeded",
+          "note": "",
+          "started": 1000,
+          "finished": 1090,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": 999,
+          "transfers": [],
+          "expected_secs": 60,
+          "shared_with": [
+            "weida#3/check",
+            "demo#6/build"
+          ]
+        },
+        {
+          "name": "test",
+          "needs": [
+            "build"
+          ],
+          "place": "atik host",
+          "status": "failed",
+          "note": "exit code 101",
+          "started": 1090,
+          "finished": 1100,
+          "code": 101,
+          "cause": "error[E0425]: cannot find\nvalue `x`",
+          "excerpt": "line one\r\nline two\n\nline four",
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": 4,
+          "shared_with": []
+        },
+        {
+          "name": "lint",
+          "needs": [
+            "test"
+          ],
+          "place": "",
+          "status": "skipped",
+          "note": "a job it needs failed",
+          "started": null,
+          "finished": null,
+          "code": null,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": null
+        },
+        {
+          "name": "docs",
+          "needs": [],
+          "place": "tuco-pc host",
+          "status": "succeeded",
+          "note": "",
+          "started": 1000,
+          "finished": 1002,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": [
+            "weida#3/check"
+          ]
+        }
+      ]
+    },
+    "text": "demo/dev #7 failed push main 0123456 fix(ci): keep the header short (hannes@tuco-pc)\nnote: one job failed see test\nload: test 2.5x expected, runner not shared\n  build succeeded tuco-pc image:trixie (1.5x expected, shared its runner with 2 other jobs)\n    shared with: weida#3/check, demo#6/build\n  test failed atik host exit code 101 (2.5x expected, runner not shared)\n    cause: error[E0425]: cannot find value `x`\n    excerpt:\n      line one\n      line two\n      \n      line four\n  lint skipped a job it needs failed\n  docs succeeded tuco-pc host (shared its runner with 1 other job)\n    shared with: weida#3/check\n"
+  },
+  {
+    "name": "a finished pipeline leads with its slowest job, the first of equals",
+    "view": {
+      "repo": "demo",
+      "number": 8,
+      "channel": "nightly",
+      "event": "nightly",
+      "git_ref": "main",
+      "sha": "fedcba9876543210fedcba9876543210fedcba98",
+      "actor": "nightly",
+      "subject": "",
+      "status": "succeeded",
+      "note": "",
+      "created": 2000,
+      "finished": 2400,
+      "jobs": [
+        {
+          "name": "a",
+          "needs": [],
+          "place": "atik host",
+          "status": "succeeded",
+          "note": "",
+          "started": 2000,
+          "finished": 2120,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": 100,
+          "shared_with": null
+        },
+        {
+          "name": "b",
+          "needs": [],
+          "place": "atik host",
+          "status": "succeeded",
+          "note": "",
+          "started": 2000,
+          "finished": 2340,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": 100,
+          "shared_with": [
+            "demo#9/a",
+            "demo#9/c",
+            "weida#2/check"
+          ]
+        },
+        {
+          "name": "c",
+          "needs": [],
+          "place": "atik host",
+          "status": "succeeded",
+          "note": "",
+          "started": 2010,
+          "finished": 2350,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": 100,
+          "shared_with": null
+        },
+        {
+          "name": "d",
+          "needs": [
+            "a"
+          ],
+          "place": "atik host",
+          "status": "succeeded",
+          "note": "",
+          "started": 2120,
+          "finished": 2125,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": 3,
+          "shared_with": null
+        },
+        {
+          "name": "e",
+          "needs": [],
+          "place": "atik host",
+          "status": "succeeded",
+          "note": "",
+          "started": 2000,
+          "finished": 2001,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": null
+        }
+      ]
+    },
+    "text": "demo/nightly #8 succeeded nightly main fedcba9 (nightly)\nload: b 3.4x expected, shared its runner with 3 other jobs\n  a succeeded atik host (1.2x expected)\n  b succeeded atik host (3.4x expected, shared its runner with 3 other jobs)\n    shared with: demo#9/a, demo#9/c, weida#2/check\n  c succeeded atik host (3.4x expected)\n  d succeeded atik host (1.7x expected)\n  e succeeded atik host\n"
+  },
+  {
+    "name": "a running pipeline has no load yet",
+    "view": {
+      "repo": "demo",
+      "number": 9,
+      "channel": "dev",
+      "event": "manual",
+      "git_ref": "main",
+      "sha": null,
+      "actor": "hannes@tuco-pc",
+      "subject": "working tree",
+      "status": "running",
+      "note": "",
+      "created": 3000,
+      "finished": null,
+      "jobs": [
+        {
+          "name": "build-windows-amd64",
+          "needs": [],
+          "place": "wohnzimmer host",
+          "status": "running",
+          "note": "  building\n  the  workspace ",
+          "started": 3001,
+          "finished": null,
+          "code": null,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": 60,
+          "shared_with": [
+            "weida#3/check"
+          ]
+        },
+        {
+          "name": "check-windows-amd64",
+          "needs": [
+            "build-windows-amd64"
+          ],
+          "place": "wohnzimmer host",
+          "status": "queued",
+          "note": "",
+          "started": null,
+          "finished": null,
+          "code": null,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": null
+        }
+      ]
+    },
+    "text": "demo/dev #9 running manual main - working tree (hannes@tuco-pc)\n  build-windows-amd64 running wohnzimmer host building the workspace\n    shared with: weida#3/check\n  check-windows-amd64 queued wohnzimmer host\n"
+  }
+]

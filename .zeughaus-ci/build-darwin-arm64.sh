@@ -22,6 +22,6 @@ stage_share deploy/macos/net.doodleshnookie.zeughausd.plist
 step sh deploy/macos-app.sh "$stage" "$triple"
 step macos_sign net.doodleshnookie.Zeughaus "$stage/Zeughaus.app"
 release=$CARGO_TARGET_DIR/$triple/release
-cp "$release/zeughausd" "$release/zeughaus-cli" "$release/zeughaus-ci" "$stage/"
-step stamp_build "$release/zeughaus-cli" "$stage/zeughausd" "$stage/zeughaus-cli" "$stage/zeughaus-ci"
+cp "$release/zeughausd" "$release/zh" "$release/zeughaus-ci" "$stage/"
+step stamp_build "$release/zh" "$stage/zeughausd" "$stage/zh" "$stage/zeughaus-ci"
 step pack_tar

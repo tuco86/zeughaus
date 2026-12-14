@@ -1,7 +1,7 @@
 //! The clones agent sessions work in, and the user's work checkouts: where
 //! they live, and whether a master may start in its clone. The worker asks
 //! before it opens a master's terminal, so the CI sees a refusal at once;
-//! `zeughaus-cli master` asks again before every start of omp.
+//! `zh session master` asks again before every start of omp.
 //!
 //! The sessions' clones live in the state directory, never among the user's
 //! own checkouts: `<state-dir>/agent-work/{master,plan}/<host>/<owner>/<repo>`.

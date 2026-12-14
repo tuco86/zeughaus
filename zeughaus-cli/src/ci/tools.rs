@@ -1,20 +1,19 @@
-//! The nineteen tools, the schemas an agent sees and the text they answer with.
+//! The CI commands of `zh`: what they ask the CI and the text they answer
+//! with.
 //!
-//! The text is for a model, so it is short, one fact per line and in a shape
-//! that is the same every time. The functions that build it take the records
-//! and the clock as arguments and touch no network.
+//! The text is short, one fact per line and in a shape that is the same
+//! every time, for a person and for a model alike. The functions that build
+//! it take the records and the clock as arguments and touch no network; the
+//! omp plugin's tools port them character for character
+//! (`omp-plugin/src/text.ts`), held to the same fixtures.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
-use zeughaus_link::ci::{
-    LineSpan, MAX_LOG_CONTEXT, MAX_PIPELINES_PER_REQUEST, MAX_TIMING_LINES, MAX_TIMING_ROWS,
-};
+use serde_json::json;
+use zeughaus_link::ci::{LineSpan, MAX_PIPELINES_PER_REQUEST, MAX_TIMING_LINES, MAX_TIMING_ROWS};
 use zeughaus_link::manual::{MAX_MANUAL_JOBS, RunReply};
 use zeughaus_link::names::valid_name;
 use zeughaus_link::{
@@ -25,36 +24,8 @@ use zeughaus_link::{
 use super::client::Client;
 use super::docs;
 use super::repo;
-use super::rpc::{ResourceError, Tools};
 use super::snapshot;
-
-const INSTRUCTIONS: &str = "zeughaus is this person's CI: its runners are the machines they own. \
-run_jobs runs named jobs of the repository's pipeline (for example build-windows-amd64 and \
-check-windows-amd64) from the current working tree, uncommitted files and sibling path \
-dependencies included, in the same warm workspace the pipeline uses at that job's place, so the \
-build is incremental; it is the way to build, test or debug on another platform. ci_wait waits \
-for a pipeline or one job, also for the pipeline a push is about to start; ci_status, \
-ci_pipelines, ci_pipeline and ci_log show the CI's state and output; ci_timing says where the \
-time went; ci_run queues the default branch's push or nightly pipeline now, ci_rerun a pipeline \
-again. A nightly runs every test tier and takes half an hour or more; it is the owner's, never \
-a check of a change: run the tests the change touches or the test that failed by name instead, \
-locally or with run_jobs filtered to them. ci_repo says which repository of the CI the current \
-checkout is, its jobs and where \
-each runs, and whether HEAD and the default branch are green; in such a checkout `repo` can be \
-omitted. Tickets of a repository live in the CI too, one number from proposal through plan to \
-execution: docs lists them, doc_read reads one with its proposal, plan and links, \
-proposal_write stores an open ticket for another repository of the CI (instead of a \
-PROPOSAL-*.md in its root), onboard_request asks for a project the CI does not build yet to \
-join it, and a session executing a ticket's plan from zeughaus calls plan_done with its final \
-report once its work is committed and pushed. A ticket is also the resource \
-ticket://<repo>/<number>, which read shows like a file: #12 in a text names ticket 12 of the \
-repository at hand, #weida-12 ticket 12 \
-of weida. A job that names `state = [..]` in its header keeps data from one \
-pipeline to the next: ci_state lists those stores and their versions, ci_state_get downloads one \
-version into a directory and ci_state_delete removes a version or a whole store. The session \
-that starts or waits on a pipeline holds it: its failures, and a later pipeline's failure of the \
-same job, are that session's to fix; ci_pipeline and ci_wait name who is responsible, and \
-another session leaves that fix to it.";
+use crate::exit::{Answer, Exit, Failure};
 
 /// Pipelines listed when the call gives no limit.
 const DEFAULT_PIPELINES: u32 = 10;
@@ -62,11 +33,12 @@ const DEFAULT_PIPELINES: u32 = 10;
 const DEFAULT_TAIL: u32 = 200;
 /// The most lines of output one call returns; the CI cuts there too.
 const MAX_TAIL: u32 = 5000;
-/// Lines `ci_timing` names when the call gives no count.
+/// Lines `pipeline timing` names when the call gives no count.
 const DEFAULT_TOP: u32 = 15;
-/// How long a call waits for a manual run when it is not told.
+/// How long `job run` waits for its pipeline when it is not told.
 const DEFAULT_WAIT_SECONDS: u64 = 540;
-/// The most a call waits: the client's own timeout for a tool call is 660 s.
+/// The most `job run` waits: the omp plugin's tool runs it under a timeout
+/// of this plus two minutes for the snapshot and the upload.
 const MAX_WAIT_SECONDS: u64 = 600;
 /// Pause between two looks at a running pipeline.
 const POLL: Duration = Duration::from_secs(2);
@@ -88,9 +60,9 @@ pub struct Toolbox {
     error_grace: Duration,
     numbering_wait: Duration,
     /// The directory a call that names no `path` works in. `None` is the
-    /// working directory of this process, which is all a server ever uses; a
-    /// test sets one, because the process's own cannot be changed under the
-    /// tests that run beside it.
+    /// working directory of this process, which is all a command ever uses;
+    /// a test sets one, because the process's own cannot be changed under
+    /// the tests that run beside it.
     workdir: Option<PathBuf>,
     /// The checkout an omitted `repo` was last resolved for, and the
     /// repository the CI named it.
@@ -150,33 +122,40 @@ impl Toolbox {
         self
     }
 
-    async fn status(&self) -> Result<String, String> {
+    /// `ci status`: the CI at a glance.
+    pub(super) async fn status(&self) -> Result<Answer, Failure> {
         match self.client.ci(CiRequest::Overview).await? {
-            CiReply::Overview { overview } => Ok(status_text(&overview, now())),
+            CiReply::Overview { overview } => Ok(Answer::new(
+                status_text(&overview, now()),
+                json!({ "overview": overview }),
+            )),
             other => Err(unexpected(&other)),
         }
     }
 
-    /// `ci_repo`: which repository of the CI the checkout is, what the CI
-    /// knows of it and whether its setup is complete.
-    async fn ci_repo(&self, args: RepoArgs) -> Result<String, String> {
-        self.client.configured()?;
+    /// `repo show`: which repository of the CI the checkout is, what the CI
+    /// knows of it and whether its setup is complete. A directory that is no
+    /// checkout is wrong whatever the CI is doing, so it is read first.
+    pub(super) async fn ci_repo(&self, args: RepoArgs) -> Result<Answer, Failure> {
         let checkout = self.checkout_of(args.path.as_deref()).await?;
         let answer = repo::ask_with(&self.client, &checkout, true, true).await?;
         match (answer.repo, answer.pending) {
-            (Some(view), _) => Ok(repo::describe(&view, checkout.head.as_deref())),
-            (None, Some(doc)) => Err(repo::pending_text(&checkout.origin, &doc)),
-            (None, None) => Err(format!(
-                "{} is no repository of the CI's ci.toml: its jobs do not run there; \
-                 onboard_request asks for it to join",
-                checkout.origin
-            )),
+            (Some(view), _) => {
+                let text = repo::describe(&view, checkout.head.as_deref());
+                let json = json!({ "repo": view, "text": text });
+                Ok(Answer::new(text, json))
+            }
+            (None, Some(doc)) => Err(Failure::not_found(repo::pending_text(
+                &checkout.origin,
+                &doc,
+            ))),
+            (None, None) => Err(not_a_repository(&checkout.origin)),
         }
     }
 
     /// One channel's pipelines, or with no channel every channel's, each
     /// line then starting with its channel.
-    async fn pipelines(&self, args: PipelinesArgs) -> Result<String, String> {
+    pub(super) async fn pipelines(&self, args: PipelinesArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
         let limit = args
             .limit
@@ -190,31 +169,20 @@ impl Toolbox {
             limit,
         };
         match self.client.ci(request).await? {
-            CiReply::Pipelines { pipelines } if pipelines.is_empty() => Ok(if channel.is_empty() {
-                format!("no pipelines in {repo}")
-            } else {
-                format!("no pipelines in {repo}/{channel}")
-            }),
-            CiReply::Pipelines { pipelines } => Ok(pipelines
-                .iter()
-                .map(|pipeline| {
-                    if channel.is_empty() {
-                        format!("{} {}\n", pipeline.channel, pipeline_line(pipeline))
-                    } else {
-                        pipeline_line(pipeline) + "\n"
-                    }
-                })
-                .collect()),
+            CiReply::Pipelines { pipelines } => Ok(Answer::new(
+                pipelines_text(&repo, &channel, &pipelines),
+                json!({ "pipelines": pipelines }),
+            )),
             other => Err(unexpected(&other)),
         }
     }
 
-    async fn pipeline(&self, args: PipelineArgs) -> Result<String, String> {
+    /// `pipeline show`: the pipeline and who is responsible for it.
+    pub(super) async fn pipeline(&self, args: PipelineArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
         let view = self.view(&repo, args.number).await?;
-        let mut text = pipeline_text(&view);
-        text.push_str(&self.responsibility_line(&repo, view.number).await);
-        Ok(text)
+        let responsible = self.responsible(&repo, view.number).await;
+        Ok(pipeline_answer(&view, responsible))
     }
 
     /// Takes pipeline `number` of `repo` for the terminal this process runs
@@ -234,9 +202,10 @@ impl Toolbox {
         let _ = self.client.ci(request).await;
     }
 
-    /// `responsible: <holder> (holds #m)\n` for pipeline `number` of
-    /// `repo`; empty when nobody holds it or the CI cannot say.
-    async fn responsibility_line(&self, repo: &str, number: u64) -> String {
+    /// Who is responsible for pipeline `number` of `repo`: its holder, or
+    /// `<holder> (holds #m)` when that is the holder of an earlier failure
+    /// of its jobs; `None` when nobody holds it or the CI cannot say.
+    async fn responsible(&self, repo: &str, number: u64) -> Option<String> {
         let request = CiRequest::Responsible {
             repo: repo.to_owned(),
             number,
@@ -244,46 +213,53 @@ impl Toolbox {
         match self.client.ci(request).await {
             Ok(CiReply::Responsible { claim: Some(claim) }) => {
                 let held = claim.subject.number();
-                if held == number {
-                    format!("responsible: {}\n", claim.holder_text())
+                Some(if held == number {
+                    claim.holder_text()
                 } else {
-                    format!("responsible: {} (holds #{held})\n", claim.holder_text())
-                }
+                    format!("{} (holds #{held})", claim.holder_text())
+                })
             }
-            _ => String::new(),
+            _ => None,
         }
     }
 
-    async fn log(&self, args: LogArgs) -> Result<String, String> {
+    /// `job log`: the last lines of a job's output, the lines named, or
+    /// those that match a pattern.
+    pub(super) async fn log(&self, args: LogArgs) -> Result<Answer, Failure> {
         let lines = match (&args.lines, args.tail) {
-            (Some(_), Some(_)) => return Err("give tail or lines, not both".to_owned()),
-            (Some(lines), None) => LineSpan::parse_list(lines)?,
+            (Some(_), Some(_)) => return Err(Failure::usage("give tail or lines, not both")),
+            (Some(lines), None) => LineSpan::parse_list(lines).map_err(Failure::usage)?,
             (None, _) => Vec::new(),
         };
         if args.pattern.is_some() && args.tail.is_some() {
-            return Err("give pattern alone or with lines, not with tail".to_owned());
+            return Err(Failure::usage(
+                "give pattern alone or with lines, not with tail",
+            ));
         }
         if args.context.is_some() && args.pattern.is_none() {
-            return Err("context goes with pattern".to_owned());
+            return Err(Failure::usage("context goes with pattern"));
         }
         let request = CiRequest::Log {
             repo: self.repo_or_checkout(args.repo).await?,
             number: args.number,
             job: args.job,
             tail: args.tail.unwrap_or(DEFAULT_TAIL).clamp(1, MAX_TAIL),
-            timestamps: args.timestamps.unwrap_or(false),
+            timestamps: args.timestamps,
             lines,
             pattern: args.pattern,
             context: args.context.unwrap_or(0),
         };
         match self.client.ci(request).await? {
-            CiReply::Log { text, finished } => Ok(log_text(&text, finished)),
+            CiReply::Log { text, finished } => Ok(Answer::new(
+                log_text(&text, finished),
+                json!({ "text": text, "finished": finished }),
+            )),
             other => Err(unexpected(&other)),
         }
     }
 
     /// Where a pipeline's time went; with a job, where its output's did.
-    async fn timing(&self, args: TimingArgs) -> Result<String, String> {
+    pub(super) async fn timing(&self, args: TimingArgs) -> Result<Answer, Failure> {
         let TimingArgs {
             repo,
             number,
@@ -292,7 +268,8 @@ impl Toolbox {
         } = args;
         let repo = self.repo_or_checkout(repo).await?;
         let Some(job) = job else {
-            return Ok(timing_text(&self.view(&repo, number).await?));
+            let view = self.view(&repo, number).await?;
+            return Ok(Answer::new(timing_text(&view), json!({ "pipeline": view })));
         };
         let request = CiRequest::Timing {
             repo: repo.clone(),
@@ -301,12 +278,17 @@ impl Toolbox {
             top: top.unwrap_or(DEFAULT_TOP).clamp(1, MAX_TIMING_LINES),
         };
         match self.client.ci(request).await? {
-            CiReply::Timing { timing } => Ok(job_timing_text(&repo, number, &job, &timing)),
+            CiReply::Timing { timing } => Ok(Answer::new(
+                job_timing_text(&repo, number, &job, &timing),
+                json!({ "timing": timing }),
+            )),
             other => Err(unexpected(&other)),
         }
     }
 
-    async fn rerun(&self, args: PipelineArgs) -> Result<String, String> {
+    /// `pipeline rerun`: queues the pipeline's event again and answers with
+    /// the new pipeline once the CI has numbered it.
+    pub(super) async fn rerun(&self, args: PipelineArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
         let number = args.number;
         let above = self.newest(&repo).await?;
@@ -316,29 +298,30 @@ impl Toolbox {
         };
         accepted(self.client.ci(request).await?)?;
         let actor = format!("rerun of #{number}");
-        Ok(
-            match self.numbered(&repo, above, |p| p.actor == actor).await? {
-                Some(view) => {
-                    self.claim_pipeline(&repo, view.number).await;
-                    format!(
-                        "accepted: #{} reruns #{number}; ci_wait number={} waits for it\n",
-                        view.number, view.number
-                    )
-                }
-                None => format!(
-                    "accepted: the rerun of #{number} has no number yet: it waits behind a \
-                     running pipeline of the same ref; ci_pipelines lists it once it starts\n"
-                ),
-            },
-        )
+        let found = self.numbered(&repo, above, |p| p.actor == actor).await?;
+        let text = match &found {
+            Some(view) => {
+                self.claim_pipeline(&repo, view.number).await;
+                format!(
+                    "accepted: #{} reruns #{number}; `zh pipeline wait {} --repo {repo}` waits \
+                     for it\n",
+                    view.number, view.number
+                )
+            }
+            None => format!(
+                "accepted: the rerun of #{number} has no number yet: it waits behind a running \
+                 pipeline of the same ref; `zh pipeline list` lists it once it starts\n"
+            ),
+        };
+        Ok(Answer::new(text, json!({ "pipeline": found })))
     }
 
-    /// `ci_run`: queues a push or nightly event of the default branch.
-    async fn ci_run(&self, args: RunArgs) -> Result<String, String> {
+    /// `pipeline run`: queues a push or nightly event of the default branch.
+    pub(super) async fn ci_run(&self, args: RunArgs) -> Result<Answer, Failure> {
         let nightly = match args.event.as_str() {
             "push" => false,
             "nightly" => true,
-            _ => return Err("event is push or nightly".to_owned()),
+            _ => return Err(Failure::usage("event is push or nightly")),
         };
         let repo = self.repo_or_checkout(args.repo).await?;
         let above = self.newest(&repo).await?;
@@ -351,25 +334,27 @@ impl Toolbox {
         accepted(self.client.ci(request).await?)?;
         let event = args.event;
         let wanted = |p: &PipelineView| p.actor == actor && p.event == event;
-        Ok(match self.numbered(&repo, above, wanted).await? {
+        let found = self.numbered(&repo, above, wanted).await?;
+        let text = match &found {
             Some(view) => {
                 self.claim_pipeline(&repo, view.number).await;
                 format!(
-                    "accepted: {}\nci_wait number={} waits for it\n",
-                    pipeline_header(&view),
+                    "accepted: {}\n`zh pipeline wait {} --repo {repo}` waits for it\n",
+                    pipeline_header(view),
                     view.number
                 )
             }
             None => format!(
                 "accepted: the {event} event has no number yet: it waits behind a running \
                  pipeline of the same ref or a running nightly, or no job's on selects it; \
-                 ci_status lists the queue\n"
+                 `zh ci status` lists the queue\n"
             ),
-        })
+        };
+        Ok(Answer::new(text, json!({ "pipeline": found })))
     }
 
     /// The number of `repo`'s newest pipeline of any channel, 0 without one.
-    async fn newest(&self, repo: &str) -> Result<u64, String> {
+    async fn newest(&self, repo: &str) -> Result<u64, Failure> {
         let request = CiRequest::Pipelines {
             repo: repo.to_owned(),
             channel: String::new(),
@@ -390,7 +375,7 @@ impl Toolbox {
         repo: &str,
         above: u64,
         wanted: impl Fn(&PipelineView) -> bool,
-    ) -> Result<Option<PipelineView>, String> {
+    ) -> Result<Option<PipelineView>, Failure> {
         let deadline = Instant::now() + self.numbering_wait;
         loop {
             let request = CiRequest::Pipelines {
@@ -418,34 +403,36 @@ impl Toolbox {
         }
     }
 
-    async fn cancel(&self, args: PipelineArgs) -> Result<String, String> {
+    /// `pipeline cancel`.
+    pub(super) async fn cancel(&self, args: PipelineArgs) -> Result<Answer, Failure> {
         let request = CiRequest::Cancel {
             repo: self.repo_or_checkout(args.repo).await?,
             number: args.number,
         };
-        accepted(self.client.ci(request).await?)
+        let text = accepted(self.client.ci(request).await?)?;
+        Ok(Answer::new(text, json!({})))
     }
 
-    /// Snapshots the working tree, uploads it with the names of the jobs to
-    /// run and, once the CI has numbered the pipeline, waits for it as
-    /// `ci_wait` does with what is left of the call's time.
-    async fn run_jobs(&self, args: RunJobsArgs) -> Result<String, String> {
+    /// `job run`: snapshots the working tree, uploads it with the names of
+    /// the jobs to run and, once the CI has numbered the pipeline, waits for
+    /// it with what is left of the call's time.
+    pub(super) async fn run_jobs(&self, args: RunJobsArgs) -> Result<Waited, Failure> {
         let started = Instant::now();
         if !(1..=MAX_MANUAL_JOBS).contains(&args.jobs.len()) {
-            return Err(format!(
+            return Err(Failure::usage(format!(
                 "jobs has {} entries; it must have 1 to {MAX_MANUAL_JOBS}",
                 args.jobs.len()
-            ));
+            )));
         }
         for (index, name) in args.jobs.iter().enumerate() {
             if !valid_name(name) {
-                return Err(format!(
+                return Err(Failure::usage(format!(
                     "{name:?} is not a job name: the file of .zeughaus-ci/ without its \
                      extension, lowercase letters, digits and -"
-                ));
+                )));
             }
             if args.jobs[..index].contains(name) {
-                return Err(format!("job {name} is named twice"));
+                return Err(Failure::usage(format!("job {name} is named twice")));
             }
         }
         let given = given_secs(args.expected_minutes)?;
@@ -468,46 +455,52 @@ impl Toolbox {
         match reply {
             RunReply::Accepted { repo, number } => {
                 self.claim_pipeline(&repo, number).await;
-                let left = wait.saturating_sub(started.elapsed()).as_secs().max(1);
-                self.ci_wait(CiWaitArgs {
-                    repo: Some(repo),
-                    number: Some(number),
-                    sha: None,
-                    job: None,
-                    wait_seconds: Some(left),
-                    expected_minutes: given.map(|secs| secs / 60),
-                })
-                .await
+                let left = wait
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_secs(1));
+                self.wait(Some(repo), Some(number), None, None, given, left)
+                    .await
             }
-            RunReply::Refused { message } => Err(message),
+            RunReply::Refused { message } => Err(Failure::no_answer(message)),
         }
     }
 
-    /// `docs`: a repository's tickets, one line each.
-    async fn docs(&self, args: RepoOnlyArgs) -> Result<String, String> {
+    /// `ticket list`: a repository's tickets, one line each.
+    pub(super) async fn docs(&self, args: RepoOnlyArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
-        match read_docs(&self.client, &repo).await? {
-            docs if docs.is_empty() => Ok(format!("no tickets in {repo}")),
-            docs => Ok(docs::docs_text(&docs, now())),
-        }
+        let docs = read_docs(&self.client, &repo).await?;
+        let text = if docs.is_empty() {
+            format!("no tickets in {repo}")
+        } else {
+            docs::docs_text(&docs, now())
+        };
+        Ok(Answer::new(text, json!({ "docs": docs })))
     }
 
-    /// `doc_read`: one ticket with its texts and links.
-    async fn doc_read(&self, args: PipelineArgs) -> Result<String, String> {
+    /// `ticket read`: one ticket with its texts and links.
+    pub(super) async fn doc_read(&self, args: PipelineArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
         let doc = read_doc(&self.client, &repo, args.number).await?;
         let all = read_docs(&self.client, &repo).await.unwrap_or_default();
-        Ok(docs::doc_text(&doc, &all, now()))
+        let text = docs::doc_text(&doc, &all, now());
+        Ok(Answer::new(text, json!(doc)))
     }
 
-    /// `ci_state`: a repository's job state stores, or one store's versions.
-    async fn state(&self, args: StateArgs) -> Result<String, String> {
+    /// `state list`: a repository's job state stores, or one store's
+    /// versions.
+    pub(super) async fn state(&self, args: StateArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
         let states = self.states(&repo).await?;
-        states_text(&repo, &states, args.name.as_deref(), now())
+        let text =
+            states_text(&repo, &states, args.name.as_deref(), now()).map_err(Failure::not_found)?;
+        let listed: Vec<&StateView> = states
+            .iter()
+            .filter(|state| args.name.as_ref().is_none_or(|name| state.name == *name))
+            .collect();
+        Ok(Answer::new(text, json!({ "states": listed })))
     }
 
-    async fn states(&self, repo: &str) -> Result<Vec<StateView>, String> {
+    async fn states(&self, repo: &str) -> Result<Vec<StateView>, Failure> {
         let request = CiRequest::States {
             repo: repo.to_owned(),
         };
@@ -517,9 +510,9 @@ impl Toolbox {
         }
     }
 
-    /// `ci_state_get`: one version of a store, the newest unless named, into
-    /// a directory.
-    async fn state_get(&self, args: StateGetArgs) -> Result<String, String> {
+    /// `state get`: one version of a store, the newest unless named, into a
+    /// directory.
+    pub(super) async fn state_get(&self, args: StateGetArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
         let name = args.name;
         let version = match args.version {
@@ -531,7 +524,7 @@ impl Toolbox {
                 .find(|state| state.name == name)
                 .and_then(|state| state.versions.first())
                 .map(|version| version.number)
-                .ok_or_else(|| format!("no state {name} in {repo}"))?,
+                .ok_or_else(|| Failure::not_found(format!("no state {name} in {repo}")))?,
         };
         let dir = self.checkout_path(Some(&args.dir))?;
         let request = zeughaus_link::ci::StateDownload {
@@ -540,15 +533,24 @@ impl Toolbox {
             version,
         };
         let (files, bytes) = self.client.state_download(&request, &dir).await?;
-        Ok(format!(
+        let text = format!(
             "state {name} #{version} of {repo}: {files} files, {:.1} MB in {}",
             bytes as f64 / 1e6,
             dir.display()
-        ))
+        );
+        let json = json!({
+            "repo": repo,
+            "name": name,
+            "version": version,
+            "files": files,
+            "bytes": bytes,
+            "dir": dir,
+        });
+        Ok(Answer::new(text, json))
     }
 
-    /// `ci_state_delete`: one version of a store, or all of it.
-    async fn state_delete(&self, args: StateDeleteArgs) -> Result<String, String> {
+    /// `state delete`: one version of a store, or all of it.
+    pub(super) async fn state_delete(&self, args: StateDeleteArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
         let request = CiRequest::StateDelete {
             repo: repo.clone(),
@@ -556,15 +558,16 @@ impl Toolbox {
             version: args.version,
         };
         accepted(self.client.ci(request).await?)?;
-        Ok(match args.version {
+        let text = match args.version {
             Some(v) => format!("deleted version #{v} of state {} of {repo}", args.name),
             None => format!("deleted state {} of {repo}", args.name),
-        })
+        };
+        Ok(Answer::new(text, json!({})))
     }
 
-    /// `proposal_write`: stores a ticket for another repository of the CI,
-    /// from the project this server works in.
-    async fn proposal_write(&self, args: ProposalArgs) -> Result<String, String> {
+    /// `ticket propose`: stores a ticket for another repository of the CI,
+    /// from the project of the working directory.
+    pub(super) async fn proposal_write(&self, args: ProposalArgs) -> Result<Answer, Failure> {
         let ProposalArgs {
             path,
             repo,
@@ -572,7 +575,7 @@ impl Toolbox {
             runs_on,
         } = args;
         for selector in &runs_on {
-            zeughaus_link::selector::Selector::parse(selector)?;
+            zeughaus_link::selector::Selector::parse(selector).map_err(Failure::usage)?;
         }
         self.client.configured()?;
         let repo = match (path, repo) {
@@ -583,18 +586,25 @@ impl Toolbox {
                     (Some(view), _) => view.name,
                     (None, Some(doc)) => doc.repo,
                     (None, None) => {
-                        return Err(format!(
-                            "{} is no repository of the CI and has no onboarding request; file \
-                             one with onboard_request from that project, or write \
-                             PROPOSAL-<source>-<topic>.md into {} when it is not to join the CI",
-                            checkout.origin,
+                        return Err(Failure::not_found(format!(
+                            "{} is no repository of the CI and has no onboarding request",
+                            checkout.origin
+                        ))
+                        .with_hint(format!(
+                            "`zh ticket onboard` from that project asks for it to join; when \
+                             it is not to join the CI, write PROPOSAL-<source>-<topic>.md \
+                             into {}",
                             checkout.root.display()
-                        ));
+                        )));
                     }
                 }
             }
             (None, Some(repo)) => repo,
-            _ => return Err("name the receiving project: path of its checkout or repo".to_owned()),
+            _ => {
+                return Err(Failure::usage(
+                    "name the receiving project: path of its checkout or repo",
+                ));
+            }
         };
         let source = self.own_source().await?;
         let request = CiRequest::DocCreate {
@@ -606,14 +616,17 @@ impl Toolbox {
             onboard: None,
         };
         match self.client.ci(request).await? {
-            CiReply::DocCreated { number } => Ok(format!("stored ticket #{number} of {repo}")),
+            CiReply::DocCreated { number } => Ok(Answer::new(
+                format!("stored ticket #{number} of {repo}"),
+                json!({ "number": number }),
+            )),
             other => Err(unexpected(&other)),
         }
     }
 
     /// The source a document of this project names: the directory name of
     /// the working directory's checkout.
-    async fn own_source(&self) -> Result<String, String> {
+    async fn own_source(&self) -> Result<String, Failure> {
         let own = self.checkout_path(None)?;
         let root = tokio::task::spawn_blocking(move || snapshot::toplevel(&own))
             .await
@@ -621,12 +634,17 @@ impl Toolbox {
         root.file_name()
             .and_then(|name| name.to_str())
             .map(str::to_owned)
-            .ok_or_else(|| format!("{} has no name to give as the source", root.display()))
+            .ok_or_else(|| {
+                Failure::failed(format!(
+                    "{} has no name to give as the source",
+                    root.display()
+                ))
+            })
     }
 
-    /// `onboard_request`: asks for a project the CI does not build to join
-    /// it as repository `name`.
-    async fn onboard_request(&self, args: OnboardArgs) -> Result<String, String> {
+    /// `ticket onboard`: asks for a project the CI does not build to join it
+    /// as repository `name`.
+    pub(super) async fn onboard_request(&self, args: OnboardArgs) -> Result<Answer, Failure> {
         let OnboardArgs {
             path,
             url,
@@ -641,9 +659,9 @@ impl Toolbox {
             (Some(path), None) => self.checkout_of(Some(&path)).await?.origin,
             (None, Some(url)) => url,
             _ => {
-                return Err(
-                    "name the project that asks to join: path of its checkout or url".to_owned(),
-                );
+                return Err(Failure::usage(
+                    "name the project that asks to join: path of its checkout or url",
+                ));
             }
         };
         let source = self.own_source().await?;
@@ -661,17 +679,20 @@ impl Toolbox {
             }),
         };
         match self.client.ci(request).await? {
-            CiReply::DocCreated { number } => Ok(format!(
-                "onboarding request #{number} for {name} stored; the owner approves it in the \
-                 Plans tab of {name}"
+            CiReply::DocCreated { number } => Ok(Answer::new(
+                format!(
+                    "onboarding request #{number} for {name} stored; the owner approves it in \
+                     the Plans tab of {name}"
+                ),
+                json!({ "number": number }),
             )),
             other => Err(unexpected(&other)),
         }
     }
 
-    /// `plan_done`: the ticket this session executed is finished, with the
+    /// `ticket done`: the ticket this session executed is finished, with the
     /// session's final report.
-    async fn plan_done(&self, args: PlanDoneArgs) -> Result<String, String> {
+    pub(super) async fn plan_done(&self, args: PlanDoneArgs) -> Result<Answer, Failure> {
         let repo = self.repo_or_checkout(args.repo).await?;
         let request = CiRequest::DocDone {
             repo: repo.clone(),
@@ -679,39 +700,26 @@ impl Toolbox {
             report: args.report,
         };
         match self.client.ci(request).await? {
-            CiReply::Accepted => Ok(format!("ticket #{} of {repo} is done", args.number)),
+            CiReply::Accepted => Ok(Answer::new(
+                format!("ticket #{} of {repo} is done", args.number),
+                json!({}),
+            )),
             other => Err(unexpected(&other)),
         }
     }
 
-    /// `ci_wait`: [`Toolbox::wait`] for as long as the call may take.
-    async fn ci_wait(&self, args: CiWaitArgs) -> Result<String, String> {
-        let CiWaitArgs {
-            repo,
-            number,
-            sha,
-            job,
-            wait_seconds,
-            expected_minutes,
-        } = args;
-        let given = given_secs(expected_minutes)?;
-        self.wait(repo, number, sha, job, given, wait_for(wait_seconds))
-            .await
-            .map(|waited| waited.text)
-    }
-
     /// Looks at a pipeline, named by its number or by the sha of its commit,
     /// until it has settled (or, with `job`, until that job has) or `limit`
-    /// has passed, and answers as `ci_pipeline` does. Named by neither, it is
-    /// the pipeline of the commit the working directory's checkout is at. A
-    /// sha that matches no pipeline yet is waited for: the push may not have
-    /// reached the CI. Once it matches, the pipeline is followed by its
-    /// number, so a newer one of the same commit does not take its place.
+    /// has passed. Named by neither, it is the pipeline of the commit the
+    /// working directory's checkout is at. A sha that matches no pipeline
+    /// yet is waited for: the push may not have reached the CI. Once it
+    /// matches, the pipeline is followed by its number, so a newer one of
+    /// the same commit does not take its place.
     ///
-    /// It answers early, as late, when a running job reaches a multiple of
-    /// its expected time (`given` seconds, else the CI's measure) above the
-    /// one it was at on the first look: a job already past 1x when the call
-    /// starts is reported at its next multiple, so calling again right after
+    /// It ends early, as late, when a running job reaches a multiple of its
+    /// expected time (`given` seconds, else the CI's measure) above the one
+    /// it was at on the first look: a job already past 1x when the call
+    /// starts is reported at its next multiple, so waiting again right after
     /// a late answer waits for the next one.
     pub(super) async fn wait(
         &self,
@@ -721,15 +729,19 @@ impl Toolbox {
         job: Option<String>,
         given: Option<u64>,
         limit: Duration,
-    ) -> Result<Waited, String> {
+    ) -> Result<Waited, Failure> {
         let started = Instant::now();
         let named = match (number, sha) {
             (Some(number), None) => Some(Wanted::Number(number)),
             (None, Some(sha)) if is_sha_prefix(&sha) => Some(Wanted::Sha(sha)),
-            (None, Some(sha)) => return Err(format!("sha {sha:?} is not 4 to 40 hex digits")),
+            (None, Some(sha)) => {
+                return Err(Failure::usage(format!(
+                    "sha {sha:?} is not 4 to 40 hex digits"
+                )));
+            }
             // Neither: the commit the working directory is at.
             (None, None) => None,
-            (Some(_), Some(_)) => return Err("give either number or sha".to_owned()),
+            (Some(_), Some(_)) => return Err(Failure::usage("give either number or sha")),
         };
         self.client.configured()?;
         let mut wanted = match named {
@@ -742,7 +754,7 @@ impl Toolbox {
         // The multiple each running job was at on the first look.
         let mut baseline: Option<HashMap<String, u64>> = None;
         // Every look sets it before the loop can end.
-        let mut last_error: Option<String>;
+        let mut last_error: Option<Failure>;
         let mut failing_since: Option<Instant> = None;
         // The first look takes the pipeline for this terminal.
         let mut claimed = false;
@@ -766,24 +778,27 @@ impl Toolbox {
                             view.jobs.iter().find(|j| j.name == *name).ok_or_else(|| {
                                 let jobs: Vec<&str> =
                                     view.jobs.iter().map(|j| j.name.as_str()).collect();
-                                format!(
+                                Failure::not_found(format!(
                                     "no job {name} in {repo} #{}; its jobs are {}",
                                     view.number,
                                     jobs.join(", ")
-                                )
+                                ))
                             })?;
                         settled |=
                             matches!(found.status.as_str(), "succeeded" | "failed" | "skipped");
                     }
                     if settled {
-                        let mut text = pipeline_text(&view);
-                        if view.status == "failed" {
-                            text.push_str(&self.responsibility_line(&repo, view.number).await);
-                        }
+                        let responsible = if view.status == "failed" {
+                            self.responsible(&repo, view.number).await
+                        } else {
+                            None
+                        };
+                        let text = pipeline_answer(&view, responsible.clone()).text;
                         return Ok(Waited {
-                            settled: true,
-                            late: false,
+                            end: WaitEnd::Settled,
                             text,
+                            view: Some(view),
+                            responsible,
                         });
                     }
                     let late = lateness(&view, job.as_deref(), given, now());
@@ -801,9 +816,10 @@ impl Toolbox {
                                 let text =
                                     self.late_text(&view, &crossed, job.as_deref(), given).await;
                                 return Ok(Waited {
-                                    settled: false,
-                                    late: true,
+                                    end: WaitEnd::Late,
                                     text,
+                                    view: Some(view),
+                                    responsible: None,
                                 });
                             }
                         }
@@ -811,7 +827,9 @@ impl Toolbox {
                     latest = Some(view);
                 }
                 Ok(None) => match &wanted {
-                    Wanted::Number(number) => return Err(format!("no pipeline {repo} #{number}")),
+                    Wanted::Number(number) => {
+                        return Err(Failure::not_found(format!("no pipeline {repo} #{number}")));
+                    }
                     Wanted::Sha(_) => {
                         last_error = None;
                         failing_since = None;
@@ -822,7 +840,7 @@ impl Toolbox {
                 Err(e) => {
                     let since = *failing_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= self.error_grace {
-                        return Err(unreachable_text(&e, &wanted.describe(&repo), "ci_wait"));
+                        return Err(unreachable(&e, &wanted.describe(&repo)));
                     }
                     last_error = Some(e);
                 }
@@ -834,23 +852,24 @@ impl Toolbox {
             tokio::time::sleep(self.poll.min(deadline - now)).await;
         }
         let seconds = started.elapsed().as_secs();
-        let text = match (latest, &wanted, last_error) {
-            (Some(view), _, _) => waiting_text(&view, job.as_deref(), seconds),
+        let text = match (&latest, &wanted, last_error) {
+            (Some(view), _, _) => waiting_text(view, job.as_deref(), seconds),
             (None, wanted, Some(e)) => {
-                return Err(unreachable_text(&e, &wanted.describe(&repo), "ci_wait"));
+                return Err(unreachable(&e, &wanted.describe(&repo)));
             }
             (None, Wanted::Sha(sha), None) => format!(
                 "no pipeline of {sha} in {repo} after {seconds} s; the push may not have \
-                 reached the CI yet; call ci_wait again\n"
+                 reached the CI yet; `zh pipeline wait --sha {sha} --repo {repo}` waits again\n"
             ),
             (None, Wanted::Number(number), None) => {
-                return Err(format!("no pipeline {repo} #{number}"));
+                return Err(Failure::not_found(format!("no pipeline {repo} #{number}")));
             }
         };
         Ok(Waited {
-            settled: false,
-            late: false,
+            end: WaitEnd::RanOut,
             text,
+            view: latest,
+            responsible: None,
         })
     }
 
@@ -871,38 +890,19 @@ impl Toolbox {
             text.push_str(&late_block(
                 view,
                 late,
-                machines.as_deref().map_err(String::as_str),
-                log.as_deref().map_err(String::as_str),
+                machines
+                    .as_ref()
+                    .map(Vec::as_slice)
+                    .map_err(|e| e.message.as_str()),
+                log.as_deref().map_err(|e| e.message.as_str()),
             ));
         }
         text.push_str(&late_advice(view, job, given.map(|secs| secs / 60)));
         text
     }
 
-    /// The late report of one running job, measured against the CI's
-    /// expected time, for `zeughaus-cli ci overdue`.
-    pub(super) async fn late_report(
-        &self,
-        repo: &str,
-        number: u64,
-        job: &str,
-    ) -> Result<String, String> {
-        let view = self.view(repo, number).await?;
-        let late = late_job(&view, job, now())?;
-        let machines = self.machines().await;
-        let log = self.last_lines(repo, number, job).await;
-        let mut text = late_block(
-            &view,
-            &late,
-            machines.as_deref().map_err(String::as_str),
-            log.as_deref().map_err(String::as_str),
-        );
-        text.push_str(&late_advice(&view, None, None));
-        Ok(text)
-    }
-
     /// The machines of the CI and the jobs running on each.
-    async fn machines(&self) -> Result<Vec<MachineView>, String> {
+    async fn machines(&self) -> Result<Vec<MachineView>, Failure> {
         match self.client.ci(CiRequest::Overview).await? {
             CiReply::Overview { overview } => Ok(overview.machines),
             other => Err(unexpected(&other)),
@@ -910,7 +910,7 @@ impl Toolbox {
     }
 
     /// The last [`LATE_TAIL`] lines of a job's output.
-    async fn last_lines(&self, repo: &str, number: u64, job: &str) -> Result<String, String> {
+    async fn last_lines(&self, repo: &str, number: u64, job: &str) -> Result<String, Failure> {
         let request = CiRequest::Log {
             repo: repo.to_owned(),
             number,
@@ -928,19 +928,19 @@ impl Toolbox {
     }
 
     /// The commit the working directory's checkout is at.
-    async fn head(&self) -> Result<String, String> {
+    async fn head(&self) -> Result<String, Failure> {
         let checkout = self.checkout_of(None).await?;
         checkout.head.ok_or_else(|| {
-            format!(
-                "{} has no commit to wait for; give number or sha",
+            Failure::not_found(format!(
+                "{} has no commit to wait for; give a number or --sha",
                 checkout.root.display()
-            )
+            ))
         })
     }
 
     /// `repo` when the call names it, else the repository of the CI that the
     /// working directory's checkout is, by its origin.
-    async fn repo_or_checkout(&self, repo: Option<String>) -> Result<String, String> {
+    pub(super) async fn repo_or_checkout(&self, repo: Option<String>) -> Result<String, Failure> {
         if let Some(repo) = repo {
             return Ok(repo);
         }
@@ -962,25 +962,27 @@ impl Toolbox {
             // Not cached: the request's repository is soon a configured one,
             // which the next call should learn of.
             (None, Some(doc)) => Ok(doc.repo),
-            (None, None) => Err(format!(
+            (None, None) => Err(Failure::not_found(format!(
                 "repo omitted, and {} is no repository of the CI's ci.toml",
                 checkout.origin
-            )),
+            ))
+            .with_hint("name the repository with --repo")),
         }
     }
 
     /// The checkout of the directory a call works in, read on the blocking
     /// pool.
-    async fn checkout_of(&self, path: Option<&str>) -> Result<repo::Checkout, String> {
+    async fn checkout_of(&self, path: Option<&str>) -> Result<repo::Checkout, Failure> {
         let path = self.checkout_path(path)?;
-        tokio::task::spawn_blocking(move || repo::checkout(&path))
+        let checkout = tokio::task::spawn_blocking(move || repo::checkout(&path))
             .await
-            .map_err(|e| format!("the checkout could not be read: {e}"))?
+            .map_err(|e| format!("the checkout could not be read: {e}"))??;
+        Ok(checkout)
     }
 
     /// The directory a call works in: its `path`, else the working directory
-    /// of this server.
-    fn checkout_path(&self, path: Option<&str>) -> Result<PathBuf, String> {
+    /// of this process.
+    fn checkout_path(&self, path: Option<&str>) -> Result<PathBuf, Failure> {
         let cwd = match &self.workdir {
             Some(dir) => dir.clone(),
             None => std::env::current_dir()
@@ -994,7 +996,7 @@ impl Toolbox {
     }
 
     /// The pipeline as the CI has it; `None` while it has no record.
-    async fn look(&self, repo: &str, number: u64) -> Result<Option<PipelineView>, String> {
+    async fn look(&self, repo: &str, number: u64) -> Result<Option<PipelineView>, Failure> {
         let request = CiRequest::Pipeline {
             repo: repo.to_owned(),
             number,
@@ -1005,10 +1007,10 @@ impl Toolbox {
         }
     }
 
-    async fn view(&self, repo: &str, number: u64) -> Result<PipelineView, String> {
+    async fn view(&self, repo: &str, number: u64) -> Result<PipelineView, Failure> {
         self.look(repo, number)
             .await?
-            .ok_or_else(|| format!("no pipeline {repo} #{number}"))
+            .ok_or_else(|| Failure::not_found(format!("no pipeline {repo} #{number}")))
     }
 }
 
@@ -1018,7 +1020,7 @@ pub(super) async fn find(
     client: &Client,
     repo: &str,
     sha: &str,
-) -> Result<Option<PipelineView>, String> {
+) -> Result<Option<PipelineView>, Failure> {
     let request = CiRequest::Find {
         repo: repo.to_owned(),
         sha: sha.to_owned(),
@@ -1030,47 +1032,22 @@ pub(super) async fn find(
 }
 
 /// Document `number` of `repo` with its body.
-pub(super) async fn read_doc(client: &Client, repo: &str, number: u64) -> Result<DocView, String> {
-    find_doc(client, repo, number)
-        .await?
-        .ok_or_else(|| format!("no document #{number} in {repo}"))
-}
-
-/// Document `number` of `repo` with its body, `None` when the CI has none.
-pub(super) async fn find_doc(
-    client: &Client,
-    repo: &str,
-    number: u64,
-) -> Result<Option<DocView>, String> {
+pub(super) async fn read_doc(client: &Client, repo: &str, number: u64) -> Result<DocView, Failure> {
     let request = CiRequest::Doc {
         repo: repo.to_owned(),
         number,
     };
     match client.ci(request).await? {
-        CiReply::Doc { doc: Some(doc) } => Ok(Some(*doc)),
-        CiReply::Doc { doc: None } => Ok(None),
+        CiReply::Doc { doc: Some(doc) } => Ok(*doc),
+        CiReply::Doc { doc: None } => Err(Failure::not_found(format!(
+            "no document #{number} in {repo}"
+        ))),
         other => Err(unexpected(&other)),
     }
 }
 
-const TICKET_TEMPLATE: &str = "ticket://{repo}/{number}";
-
-/// The repository and number of a `ticket://<repo>/<number>` URI, exactly
-/// that and nothing appended.
-fn ticket_uri(uri: &str) -> Option<(&str, u64)> {
-    let (repo, number) = uri.strip_prefix("ticket://")?.split_once('/')?;
-    if !valid_name(repo) || repo.len() > 100 {
-        return None;
-    }
-    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let number: u64 = number.parse().ok()?;
-    (number > 0).then_some((repo, number))
-}
-
 /// Every ticket of `repo`, without their texts.
-pub(super) async fn read_docs(client: &Client, repo: &str) -> Result<Vec<DocView>, String> {
+pub(super) async fn read_docs(client: &Client, repo: &str) -> Result<Vec<DocView>, Failure> {
     let request = CiRequest::Docs {
         repo: repo.to_owned(),
     };
@@ -1080,234 +1057,136 @@ pub(super) async fn read_docs(client: &Client, repo: &str) -> Result<Vec<DocView
     }
 }
 
-impl Tools for Toolbox {
-    fn instructions(&self) -> &'static str {
-        INSTRUCTIONS
+/// An origin no repository of the CI has.
+fn not_a_repository(origin: &str) -> Failure {
+    Failure::not_found(format!("{origin} is no repository of the CI's ci.toml"))
+        .with_hint("`zh ticket onboard` asks for it to join the CI")
+}
+
+/// A pipeline and who is responsible for it, as `pipeline show` and a
+/// settled wait answer.
+fn pipeline_answer(view: &PipelineView, responsible: Option<String>) -> Answer {
+    let mut text = pipeline_text(view);
+    if let Some(holder) = &responsible {
+        text.push_str(&format!("responsible: {holder}\n"));
     }
-
-    fn definitions(&self) -> Vec<Value> {
-        definitions()
-    }
-
-    async fn call(&self, name: &str, arguments: Value) -> Result<String, String> {
-        match name {
-            "ci_status" => {
-                arguments_of::<NoArguments>(arguments)?;
-                self.status().await
-            }
-            "ci_repo" => self.ci_repo(arguments_of(arguments)?).await,
-            "ci_pipelines" => self.pipelines(arguments_of(arguments)?).await,
-            "ci_pipeline" => self.pipeline(arguments_of(arguments)?).await,
-            "ci_log" => self.log(arguments_of(arguments)?).await,
-            "ci_timing" => self.timing(arguments_of(arguments)?).await,
-            "ci_rerun" => self.rerun(arguments_of(arguments)?).await,
-            "ci_cancel" => self.cancel(arguments_of(arguments)?).await,
-            "ci_wait" => self.ci_wait(arguments_of(arguments)?).await,
-            "run_jobs" => self.run_jobs(arguments_of(arguments)?).await,
-            "docs" => self.docs(arguments_of(arguments)?).await,
-            "doc_read" => self.doc_read(arguments_of(arguments)?).await,
-            "proposal_write" => self.proposal_write(arguments_of(arguments)?).await,
-            "onboard_request" => self.onboard_request(arguments_of(arguments)?).await,
-            "plan_done" => self.plan_done(arguments_of(arguments)?).await,
-            "ci_run" => self.ci_run(arguments_of(arguments)?).await,
-            "ci_state" => self.state(arguments_of(arguments)?).await,
-            "ci_state_get" => self.state_get(arguments_of(arguments)?).await,
-            "ci_state_delete" => self.state_delete(arguments_of(arguments)?).await,
-            other => Err(format!(
-                "unknown tool {other:?}; the tools are {}",
-                definitions()
-                    .iter()
-                    .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-        }
-    }
-
-    fn resource_templates(&self) -> Vec<Value> {
-        vec![json!({
-            "uriTemplate": TICKET_TEMPLATE,
-            "name": "ticket",
-            "title": "Ticket",
-            "description": "One ticket of a repository of the CI with its whole text, as \
-                            doc_read tells it. #12 in a text is ticket://<the repository at \
-                            hand>/12, #weida-12 is ticket://weida/12.",
-            "mimeType": "text/plain",
-        })]
-    }
-
-    async fn read_resource(&self, uri: &str) -> Result<String, ResourceError> {
-        let Some((repo, number)) = ticket_uri(uri) else {
-            return Err(ResourceError::Invalid(format!(
-                "not a ticket: {uri}; a ticket is ticket://<repo>/<number>"
-            )));
-        };
-        match find_doc(&self.client, repo, number).await {
-            Ok(Some(doc)) => {
-                let all = read_docs(&self.client, repo).await.unwrap_or_default();
-                Ok(docs::doc_text(&doc, &all, now()))
-            }
-            Ok(None) => Err(ResourceError::NotFound(format!(
-                "no document #{number} in {repo}"
-            ))),
-            Err(e) => Err(ResourceError::Failed(e)),
-        }
-    }
+    Answer::new(
+        text,
+        json!({ "pipeline": view, "responsible": responsible }),
+    )
 }
 
-// The arguments of each tool. Strict: a name the tool does not know is a
-// mistake the model should be told about, not one to ignore.
+// The arguments of each command, as the command line gives them.
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoArguments {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RepoArgs {
-    path: Option<String>,
+#[derive(Debug, Default)]
+pub(super) struct RepoArgs {
+    pub path: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RepoOnlyArgs {
-    repo: Option<String>,
+#[derive(Debug, Default)]
+pub(super) struct RepoOnlyArgs {
+    pub repo: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StateArgs {
-    repo: Option<String>,
-    name: Option<String>,
+#[derive(Debug, Default)]
+pub(super) struct StateArgs {
+    pub repo: Option<String>,
+    pub name: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StateGetArgs {
-    repo: Option<String>,
-    name: String,
-    version: Option<u64>,
-    dir: String,
+#[derive(Debug, Default)]
+pub(super) struct StateGetArgs {
+    pub repo: Option<String>,
+    pub name: String,
+    pub version: Option<u64>,
+    pub dir: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StateDeleteArgs {
-    repo: Option<String>,
-    name: String,
-    version: Option<u64>,
+#[derive(Debug, Default)]
+pub(super) struct StateDeleteArgs {
+    pub repo: Option<String>,
+    pub name: String,
+    pub version: Option<u64>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProposalArgs {
-    path: Option<String>,
-    repo: Option<String>,
-    body: String,
-    #[serde(default)]
-    runs_on: Vec<String>,
+#[derive(Debug, Default)]
+pub(super) struct ProposalArgs {
+    pub path: Option<String>,
+    pub repo: Option<String>,
+    pub body: String,
+    pub runs_on: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OnboardArgs {
-    path: Option<String>,
-    url: Option<String>,
-    name: String,
-    body: String,
-    default_branch: Option<String>,
-    #[serde(default)]
-    grants: std::collections::BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    prerequisites: Vec<String>,
+#[derive(Debug, Default)]
+pub(super) struct OnboardArgs {
+    pub path: Option<String>,
+    pub url: Option<String>,
+    pub name: String,
+    pub body: String,
+    pub default_branch: Option<String>,
+    pub grants: std::collections::BTreeMap<String, Vec<String>>,
+    pub prerequisites: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PipelinesArgs {
-    repo: Option<String>,
-    channel: Option<String>,
-    limit: Option<u32>,
+#[derive(Debug, Default)]
+pub(super) struct PipelinesArgs {
+    pub repo: Option<String>,
+    pub channel: Option<String>,
+    pub limit: Option<u32>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PipelineArgs {
-    repo: Option<String>,
-    number: u64,
+#[derive(Debug, Default)]
+pub(super) struct PipelineArgs {
+    pub repo: Option<String>,
+    pub number: u64,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlanDoneArgs {
-    repo: Option<String>,
-    number: u64,
-    report: String,
+#[derive(Debug, Default)]
+pub(super) struct PlanDoneArgs {
+    pub repo: Option<String>,
+    pub number: u64,
+    pub report: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunArgs {
-    repo: Option<String>,
-    event: String,
+#[derive(Debug, Default)]
+pub(super) struct RunArgs {
+    pub repo: Option<String>,
+    pub event: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LogArgs {
-    repo: Option<String>,
-    number: u64,
-    job: String,
-    tail: Option<u32>,
-    timestamps: Option<bool>,
-    lines: Option<String>,
-    pattern: Option<String>,
-    context: Option<u32>,
+#[derive(Debug, Default)]
+pub(super) struct LogArgs {
+    pub repo: Option<String>,
+    pub number: u64,
+    pub job: String,
+    pub tail: Option<u32>,
+    pub timestamps: bool,
+    pub lines: Option<String>,
+    pub pattern: Option<String>,
+    pub context: Option<u32>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TimingArgs {
-    repo: Option<String>,
-    number: u64,
-    job: Option<String>,
-    top: Option<u32>,
+#[derive(Debug, Default)]
+pub(super) struct TimingArgs {
+    pub repo: Option<String>,
+    pub number: u64,
+    pub job: Option<String>,
+    pub top: Option<u32>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunJobsArgs {
-    jobs: Vec<String>,
-    path: Option<String>,
-    wait_seconds: Option<u64>,
-    expected_minutes: Option<u64>,
+#[derive(Debug, Default)]
+pub(super) struct RunJobsArgs {
+    pub jobs: Vec<String>,
+    pub path: Option<String>,
+    pub wait_seconds: Option<u64>,
+    pub expected_minutes: Option<u64>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CiWaitArgs {
-    repo: Option<String>,
-    number: Option<u64>,
-    sha: Option<String>,
-    job: Option<String>,
-    wait_seconds: Option<u64>,
-    expected_minutes: Option<u64>,
-}
-
-/// What a `ci_wait` is waiting for: a pipeline by number, or the newest one
-/// of a commit until it shows up.
+/// What a wait is waiting for: a pipeline by number, or the newest one of a
+/// commit until it shows up.
 enum Wanted {
     Number(u64),
     Sha(String),
-}
-
-/// What [`Toolbox::wait`] ended with: the text to show, and whether the
-/// pipeline (or the job waited for) has settled, a running job reached a
-/// multiple of its expected time (`late`), or the wait ran out.
-pub(super) struct Waited {
-    pub settled: bool,
-    pub late: bool,
-    pub text: String,
 }
 
 impl Wanted {
@@ -1319,13 +1198,45 @@ impl Wanted {
     }
 }
 
-/// 4 to 40 hex digits: what the CI accepts as the start of a commit id.
-pub(super) fn is_sha_prefix(sha: &str) -> bool {
-    (4..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+/// How [`Toolbox::wait`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitEnd {
+    /// The pipeline, or the job waited for, has settled.
+    Settled,
+    /// A running job reached a multiple of its expected time.
+    Late,
+    /// The limit passed first.
+    RanOut,
 }
 
-fn arguments_of<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
-    serde_json::from_value(arguments).map_err(|e| format!("invalid arguments: {e}"))
+/// What [`Toolbox::wait`] ended with: the text to show, the pipeline as last
+/// seen (`None` while no pipeline of the sha exists) and, for a failed one,
+/// who is responsible.
+pub(super) struct Waited {
+    pub end: WaitEnd,
+    pub text: String,
+    pub view: Option<PipelineView>,
+    pub responsible: Option<String>,
+}
+
+impl Waited {
+    /// The answer: the text, `{"pipeline", "responsible"}` for `--json`,
+    /// and exit 5 when a job is late.
+    pub(super) fn into_answer(self) -> Answer {
+        let answer = Answer::new(
+            self.text,
+            json!({ "pipeline": self.view, "responsible": self.responsible }),
+        );
+        match self.end {
+            WaitEnd::Late => answer.exiting(Exit::Late),
+            WaitEnd::Settled | WaitEnd::RanOut => answer,
+        }
+    }
+}
+
+/// 4 to 40 hex digits: what the CI accepts as the start of a commit id.
+pub(crate) fn is_sha_prefix(sha: &str) -> bool {
+    (4..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn wait_for(seconds: Option<u64>) -> Duration {
@@ -1337,13 +1248,13 @@ fn wait_for(seconds: Option<u64>) -> Duration {
 }
 
 /// A call's `expected_minutes` in seconds.
-fn given_secs(expected_minutes: Option<u64>) -> Result<Option<u64>, String> {
+pub(super) fn given_secs(expected_minutes: Option<u64>) -> Result<Option<u64>, Failure> {
     match expected_minutes {
         None => Ok(None),
         Some(minutes) if (1..=MAX_EXPECTED_MINUTES).contains(&minutes) => Ok(Some(minutes * 60)),
-        Some(_) => Err(format!(
-            "expected_minutes must be 1 to {MAX_EXPECTED_MINUTES}"
-        )),
+        Some(_) => Err(Failure::usage(format!(
+            "expected minutes must be 1 to {MAX_EXPECTED_MINUTES}"
+        ))),
     }
 }
 
@@ -1351,28 +1262,37 @@ fn now() -> u64 {
     crate::now_secs()
 }
 
-pub(crate) fn unexpected(reply: &CiReply) -> String {
-    format!("the CI answered something else than asked: {reply:?}")
+pub(crate) fn unexpected(reply: &CiReply) -> Failure {
+    Failure::failed(format!(
+        "the CI answered something else than asked: {reply:?}"
+    ))
 }
 
 /// Why a wait stopped: the CI could not be asked, and the pipeline it was
-/// waiting for goes on without it. `again` is the tool that asks again.
-fn unreachable_text(error: &str, pipeline: &str, again: &str) -> String {
-    format!("{error} (the pipeline is {pipeline}; {again} asks again)")
+/// waiting for goes on without it.
+fn unreachable(error: &Failure, pipeline: &str) -> Failure {
+    Failure::new(
+        error.exit,
+        format!(
+            "{} (the pipeline is {pipeline}; `zh pipeline wait` asks again)",
+            error.message
+        ),
+    )
 }
 
-fn accepted(reply: CiReply) -> Result<String, String> {
+/// `accepted`, or why the reply is no acceptance.
+pub(super) fn accepted(reply: CiReply) -> Result<String, Failure> {
     match reply {
         CiReply::Accepted => Ok("accepted".to_owned()),
         other => Err(unexpected(&other)),
     }
 }
 
-// What the tools print.
+// What the commands print.
 
 /// `ci_status`: the CI at a glance, led by the CI's own build when it has
 /// one.
-fn status_text(overview: &CiOverview, now: u64) -> String {
+pub(super) fn status_text(overview: &CiOverview, now: u64) -> String {
     let mut text = String::new();
     if overview.build > 0 {
         text.push_str(&format!("ci build {}\n", overview.build));
@@ -1466,8 +1386,30 @@ fn section(text: &mut String, title: &str, lines: impl Iterator<Item = String>) 
     }
 }
 
+/// `ci_pipelines`: one line per pipeline, newest first; without a channel
+/// each line starts with its channel.
+pub(super) fn pipelines_text(repo: &str, channel: &str, pipelines: &[PipelineView]) -> String {
+    if pipelines.is_empty() {
+        return if channel.is_empty() {
+            format!("no pipelines in {repo}")
+        } else {
+            format!("no pipelines in {repo}/{channel}")
+        };
+    }
+    pipelines
+        .iter()
+        .map(|pipeline| {
+            if channel.is_empty() {
+                format!("{} {}\n", pipeline.channel, pipeline_line(pipeline))
+            } else {
+                pipeline_line(pipeline) + "\n"
+            }
+        })
+        .collect()
+}
+
 /// `#<n> <status> <event> <ref> <sha7> <subject> (<actor>)`
-fn pipeline_line(pipeline: &PipelineView) -> String {
+pub(super) fn pipeline_line(pipeline: &PipelineView) -> String {
     let mut line = format!(
         "#{} {} {} {} {}",
         pipeline.number,
@@ -1489,7 +1431,7 @@ fn pipeline_line(pipeline: &PipelineView) -> String {
 
 /// `<repo>/<channel>` and the pipeline's line: how every text about one
 /// pipeline begins.
-fn pipeline_header(pipeline: &PipelineView) -> String {
+pub(super) fn pipeline_header(pipeline: &PipelineView) -> String {
     format!(
         "{}/{} {}",
         pipeline.repo,
@@ -1529,17 +1471,17 @@ pub(super) fn pipeline_text(pipeline: &PipelineView) -> String {
     text
 }
 
-/// A `ci_wait` that stopped before what it waited for happened: the
-/// pipeline as it stands, and how to wait on.
+/// A wait that stopped before what it waited for happened: the pipeline as
+/// it stands, and how to wait on.
 fn waiting_text(pipeline: &PipelineView, job: Option<&str>, waited_seconds: u64) -> String {
     let job_arg = job.map(|job| format!(" job={job}")).unwrap_or_default();
-    let job_operand = job.map(|job| format!(" {job}")).unwrap_or_default();
+    let job_flag = job.map(|job| format!(" --job {job}")).unwrap_or_default();
     let mut text = pipeline_text(pipeline);
     text.push_str(&format!(
         "still running after {waited_seconds} s; call ci_wait again with repo={} number={}{job_arg}\n\
-         to keep working meanwhile, run `zeughaus-cli ci wait {} {}{job_operand}` as a \
+         to keep working meanwhile, run `zh pipeline wait {} --repo {}{job_flag}` as a \
          background command; it answers once the pipeline has settled\n",
-        pipeline.repo, pipeline.number, pipeline.repo, pipeline.number
+        pipeline.repo, pipeline.number, pipeline.number, pipeline.repo
     ));
     text
 }
@@ -1586,7 +1528,10 @@ fn lateness(view: &PipelineView, job: Option<&str>, given: Option<u64>, now: u64
 }
 
 /// How far `job` of `view`, which must be running and have an expected time,
-/// is into that time at `now`. The error says why there is no measure.
+/// is into that time at `now`. The error says why there is no measure. The
+/// omp plugin's push watch reports a late job this way, and the shared
+/// fixtures hold its port to this original.
+#[cfg(test)]
 fn late_job(view: &PipelineView, job: &str, now: u64) -> Result<Lateness, String> {
     let (repo, number) = (&view.repo, view.number);
     let found = view
@@ -1686,20 +1631,20 @@ fn late_block(
 fn late_advice(view: &PipelineView, job: Option<&str>, given_minutes: Option<u64>) -> String {
     let (repo, number) = (&view.repo, view.number);
     let job_arg = job.map(|job| format!(" job={job}")).unwrap_or_default();
-    let job_operand = job.map(|job| format!(" {job}")).unwrap_or_default();
+    let job_flag = job.map(|job| format!(" --job {job}")).unwrap_or_default();
     let minutes = given_minutes
         .map(|m| format!(" expected_minutes={m}"))
         .unwrap_or_default();
     format!(
         "the CI stops it only at its timeout_minutes; to wait on call ci_wait repo={repo} \
          number={number}{job_arg}{minutes} (it answers again at the next multiple) or run \
-         `zeughaus-cli ci wait {repo} {number}{job_operand}` in the background; to stop it \
+         `zh pipeline wait {number} --repo {repo}{job_flag}` in the background; to stop it \
          call ci_cancel repo={repo} number={number}\n"
     )
 }
 
 /// `  <name> <status> <place> <note> (<load>)`
-fn job_line(job: &JobView) -> String {
+pub(super) fn job_line(job: &JobView) -> String {
     let note = one_line(&job.note);
     let parts = [job.name.as_str(), &job.status, &job.place, &note];
     let mut line = format!(
@@ -1718,7 +1663,7 @@ fn job_line(job: &JobView) -> String {
 }
 
 /// `ci_log`: the lines, and a note when the job may still add to them.
-fn log_text(text: &str, finished: bool) -> String {
+pub(super) fn log_text(text: &str, finished: bool) -> String {
     let mut out = text.trim_end_matches('\n').to_owned();
     out.push('\n');
     if !finished {
@@ -1731,7 +1676,7 @@ fn log_text(text: &str, finished: bool) -> String {
 /// took, then for every job when it was assigned, started and ended (seconds
 /// after the pipeline's creation), how long it staged (assigned to started)
 /// and ran, and under it the inputs that moved to its runner.
-fn timing_text(pipeline: &PipelineView) -> String {
+pub(super) fn timing_text(pipeline: &PipelineView) -> String {
     let created = pipeline.created;
     let day = created % 86_400;
     let mut text = pipeline_header(pipeline);
@@ -1781,7 +1726,7 @@ fn timing_text(pipeline: &PipelineView) -> String {
 /// early)` when the set was there before the job was assigned; `failed:
 /// <error>` or `receiving` in place of all of it when it did not arrive or
 /// has not yet.
-fn transfer_line(transfer: &TransferView, assigned: Option<u64>) -> String {
+pub(super) fn transfer_line(transfer: &TransferView, assigned: Option<u64>) -> String {
     let mb = |bytes: u64| format!("{:.1} MB", bytes as f64 / 1e6);
     let what = match (&transfer.error, transfer.finished) {
         (Some(error), _) => format!("failed: {}", one_line(error)),
@@ -1810,7 +1755,7 @@ fn transfer_line(transfer: &TransferView, assigned: Option<u64>) -> String {
 /// then the lines that the longest pauses follow, each with its number (for
 /// `ci_log`'s `lines`), when it began (seconds after the job's first output)
 /// and how long it stood.
-fn job_timing_text(repo: &str, number: u64, job: &str, timing: &JobTiming) -> String {
+pub(super) fn job_timing_text(repo: &str, number: u64, job: &str, timing: &JobTiming) -> String {
     let seconds = |ms: u64| ms as f64 / 1000.0;
     let mut text = format!(
         "{repo} #{number} {job}: {} lines over {:.1} s of output",
@@ -1863,7 +1808,7 @@ pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn age(seconds: u64) -> String {
+pub(super) fn age(seconds: u64) -> String {
     match seconds {
         0..120 => format!("{seconds} s"),
         120..7200 => format!("{} min", seconds / 60),
@@ -1873,7 +1818,7 @@ fn age(seconds: u64) -> String {
 
 /// `ci_state`'s text: one line per store of `repo` with its newest version,
 /// or with `name` one line per version of that store.
-fn states_text(
+pub(super) fn states_text(
     repo: &str,
     states: &[StateView],
     name: Option<&str>,
@@ -1922,480 +1867,6 @@ fn states_text(
     }
 }
 
-// What the agent is told about the tools.
-
-fn definitions() -> Vec<Value> {
-    let repo = json!({
-        "type": "string",
-        "description": "Repository name as ci_status lists it, for example zeughaus, default: \
-                        the repository of the working directory's checkout.",
-    });
-    let number = json!({
-        "type": "integer",
-        "minimum": 1,
-        "description": "Pipeline number.",
-    });
-    let doc_number = json!({
-        "type": "integer",
-        "minimum": 1,
-        "description": "Number of the ticket, as docs lists it.",
-    });
-    let state_name = json!({
-        "type": "string",
-        "description": "Name of the state store, as ci_state lists it.",
-    });
-    let state_version = json!({
-        "type": "integer",
-        "minimum": 1,
-        "description": "Version: the number of the pipeline that saved it, as ci_state lists \
-                        it.",
-    });
-    // No `maximum` anywhere: omp refuses a call above a schema maximum, while
-    // the server clamps every limit and says so in the description, or
-    // refuses it with the range (`expected_minutes`).
-    let wait = |what: &str| {
-        json!({
-            "type": "integer",
-            "minimum": 0,
-            "default": DEFAULT_WAIT_SECONDS,
-            "description": format!(
-                "{what} At most {MAX_WAIT_SECONDS}; a larger value waits {MAX_WAIT_SECONDS}."
-            ),
-        })
-    };
-    let expected_minutes = json!({
-        "type": "integer",
-        "minimum": 1,
-        "description": "How long a job is expected to run, 1 to 1440. Default: the median of \
-                        its last 5 successful runs at its place (at least 1 minute). The answer \
-                        comes early when a running job reaches 1x, 2x, ... of it, so you can \
-                        decide to wait on or ci_cancel; nothing is stopped by it.",
-    });
-    vec![
-        tool(
-            "ci_status",
-            "The CI at a glance: the CI's build, every channel with its newest pipeline and \
-             status, every runner and machine with its state, the build it runs and the jobs \
-             on it, the events waiting in the queue, and the platforms (name -> runner or \
-             machine). Start here; after a publish, the builds say which hosts updated.",
-            json!({}),
-            &[],
-            true,
-        ),
-        tool(
-            "ci_repo",
-            "Which repository of the CI the checkout at `path` (default: the working directory) \
-             is, by its origin: the default branch's state, the pipeline of HEAD, the channels, \
-             every job of its .zeughaus-ci/ with the runner and place it runs at and whether \
-             run_jobs can run it, the runners and the platforms. Start here in a checkout.",
-            json!({
-                "path": {
-                    "type": "string",
-                    "description": "A directory inside the checkout. Default: the working \
-                                    directory of this server.",
-                },
-            }),
-            &[],
-            true,
-        ),
-        tool(
-            "ci_pipelines",
-            "A repository's pipelines, newest first, of one channel or all, one line each: \
-             #number status event ref sha subject (actor).",
-            json!({
-                "repo": repo,
-                "channel": {
-                    "type": "string",
-                    "description": "Channel name as ci_status lists it, for example dev, \
-                                    nightly or release; without it, every channel, each line \
-                                    starting with its channel.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": DEFAULT_PIPELINES,
-                    "description": format!(
-                        "How many pipelines to list, at most {MAX_PIPELINES_PER_REQUEST}."
-                    ),
-                },
-            }),
-            &[],
-            true,
-        ),
-        tool(
-            "ci_pipeline",
-            "One pipeline: its header line, then every job with status, place and note. A \
-             failed job adds the line that says why it failed and the stored excerpt of its \
-             output.",
-            json!({ "repo": repo, "number": number }),
-            &["number"],
-            true,
-        ),
-        tool(
-            "ci_log",
-            "One job's output in a pipeline, live while the job runs: its last lines, the \
-             lines you name like read does, or the lines that match a pattern. Every line \
-             starts with its number; numbers count the lines that have text.",
-            json!({
-                "repo": repo,
-                "number": number,
-                "job": {
-                    "type": "string",
-                    "description": "Job name as ci_pipeline lists it.",
-                },
-                "tail": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": DEFAULT_TAIL,
-                    "description": format!("How many lines from the end, at most {MAX_TAIL}."),
-                },
-                "lines": {
-                    "type": "string",
-                    "description": "Lines to show instead of the last ones: 120-180, 120+40 \
-                                    (40 lines from 120), 120- (to the end), -60 (the last \
-                                    60), comma-joined like 1-20,400-420. Not together with \
-                                    tail.",
-                },
-                "timestamps": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Prefix every line with the seconds since the job's first \
-                                    output; ci_timing names the slowest lines by number.",
-                },
-                "pattern": {
-                    "type": "string",
-                    "description": "A regular expression (Rust regex syntax): only the lines \
-                                    that match it, searched over all of the job's stored \
-                                    output, or within `lines` when given. Not together with \
-                                    tail. For a failed test run: `panicked at|FAIL \\[|error(\\[|:)`.",
-                },
-                "context": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "default": 0,
-                    "description": format!(
-                        "With pattern: lines before and after each match, at most \
-                         {MAX_LOG_CONTEXT}."
-                    ),
-                },
-            }),
-            &["number", "job"],
-            true,
-        ),
-        tool(
-            "ci_timing",
-            "Where a pipeline's time went. Without job: each job's assignment, start and end \
-             relative to the pipeline's creation, its staging time and the inputs it received. \
-             With job: the lines of that job's output that the longest pauses follow, with \
-             when each began and how long it stood. Each line comes with its number for \
-             ci_log's lines.",
-            json!({
-                "repo": repo,
-                "number": number,
-                "job": {
-                    "type": "string",
-                    "description": "Job name as ci_pipeline lists it: tell where the time of \
-                                    its output went instead of the pipeline's.",
-                },
-                "top": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "default": DEFAULT_TOP,
-                    "description": format!(
-                        "With job: how many lines to name, at most {MAX_TIMING_LINES}."
-                    ),
-                },
-            }),
-            &["number"],
-            true,
-        ),
-        tool(
-            "ci_wait",
-            "Wait until a pipeline, or one job of it, has settled, and answer with the pipeline \
-             as ci_pipeline does. Name the pipeline by number, or by the sha of its commit right \
-             after a push: a pipeline that does not exist yet is waited for. With neither, it \
-             waits for the pipeline of the working directory's HEAD. For a wait longer than a \
-             few minutes, run `zeughaus-cli ci wait <repo> <number>` as a background command \
-             instead and keep working. When a running job reaches a multiple of its expected \
-             time it answers early, with the job's last lines and what else runs on its \
-             machine; the CI stops a job only at its timeout_minutes.",
-            json!({
-                "repo": repo,
-                "number": number,
-                "sha": {
-                    "type": "string",
-                    "pattern": "^[0-9a-fA-F]{4,40}$",
-                    "description": "The start of the commit id, instead of number: the newest \
-                                    pipeline of that commit in any channel.",
-                },
-                "job": {
-                    "type": "string",
-                    "description": "Wait for this job only; it has settled when it ended or \
-                                    was skipped because a job it needs failed.",
-                },
-                "wait_seconds": wait("How long to wait for it to settle."),
-                "expected_minutes": expected_minutes,
-            }),
-            &[],
-            true,
-        ),
-        tool(
-            "ci_rerun",
-            "Queue the pipeline's event again, pinned to the commit it ran for. Answers with \
-             the new pipeline's number once the CI has numbered it. A manual run cannot be \
-             rerun: start a new one with run_jobs. A nightly is not rerun to check a fix: run \
-             the failed test by name instead.",
-            json!({ "repo": repo, "number": number }),
-            &["number"],
-            false,
-        ),
-        tool(
-            "ci_cancel",
-            "Stop a running pipeline: its jobs are killed and the rest are skipped. Answers \
-             `accepted`.",
-            json!({ "repo": repo, "number": number }),
-            &["number"],
-            false,
-        ),
-        tool(
-            "run_jobs",
-            "Run jobs of this repository's pipeline from the current working tree, each in the \
-             warm workspace of its place, where the pipeline builds too, so builds and tests \
-             are incremental. The checkout at `path` is snapshotted as it is on disk (its \
-             commit, the changes to it, untracked files that are not ignored) with the sibling \
-             checkouts its Cargo path dependencies point to. Only the named jobs run; a need \
-             on a job that is not named is dropped, and no secrets are given. Answers as \
-             ci_wait does once the run has settled, or says how to continue with ci_wait. \
-             When a running job reaches a multiple of its expected time it answers early, with \
-             the job's last lines and what else runs on its machine; the CI stops a job only at \
-             its timeout_minutes.",
-            json!({
-                "jobs": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "minItems": 1,
-                    "maxItems": MAX_MANUAL_JOBS,
-                    "description": "Job names: the files of .zeughaus-ci/ without extension, \
-                                    e.g. build-windows-amd64.",
-                },
-                "path": {
-                    "type": "string",
-                    "description": "A directory inside the checkout to snapshot. Default: \
-                                    the working directory of this server.",
-                },
-                "wait_seconds": wait(
-                    "How long this call may take in all, snapshot and upload included. A \
-                     run that has not settled by then is picked up with ci_wait."
-                ),
-                "expected_minutes": expected_minutes,
-            }),
-            &["jobs"],
-            false,
-        ),
-        tool(
-            "docs",
-            "The tickets of a repository, one line each, grouped: awaiting review, the queue \
-             of approved tickets in the order they run, in progress, planning, open, then the \
-             history. A ticket that waits for the tickets it depends on says `(after #n)`.",
-            json!({ "repo": repo }),
-            &[],
-            true,
-        ),
-        tool(
-            "doc_read",
-            "One ticket of a repository with its whole text: number, kind, state, title, where \
-             it came from, its age, its links, then its proposal and its plan.",
-            json!({ "repo": repo, "number": doc_number }),
-            &["number"],
-            true,
-        ),
-        tool(
-            "proposal_write",
-            "Store a proposal for another repository of the CI, or for a project with an \
-             onboarding request: what changed in this project and why, what the receiving \
-             project would change, and the checks. It is an open ticket there, which keeps its \
-             number through its plan and execution. Name the receiving project by the path of \
-             its checkout or by its repository name. Answers with its number.",
-            json!({
-                "path": {
-                    "type": "string",
-                    "description": "The receiving project's checkout, for example \
-                                    ~/work/git.doodleshnookie.net/tuco86/weida. Not together \
-                                    with repo.",
-                },
-                "repo": {
-                    "type": "string",
-                    "description": "The receiving repository's name as ci_status lists it, \
-                                    instead of path.",
-                },
-                "body": {
-                    "type": "string",
-                    "description": "The ticket in Markdown: its first line `# <title>`, then \
-                                    optional `Depends on:` and `Related:` lines (`#12` for a \
-                                    ticket of the receiving repository, `#<repo>-<n>` for \
-                                    another), then the text.",
-                },
-                "runs_on": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Label selectors of the machines the work needs, one per \
-                                    machine, the first hosts the session; for example \
-                                    [\"os=windows\"]",
-                },
-            }),
-            &["body"],
-            false,
-        ),
-        tool(
-            "onboard_request",
-            "A project the CI does not build asks to join it: stores an onboarding request the \
-             owner approves in the editor's Plans tab, after which the CI adds its bot and \
-             webhook on the forge, stores the webhook secret, registers the repository and \
-             starts its first push pipeline. The body covers the project's purpose, the events \
-             it builds on (including `push main of <repo>` to follow another repository), the \
-             secrets each event needs, host prerequisites, and whether the project brings its \
-             own .zeughaus-ci/. Proposals to the project can be written with proposal_write as \
-             soon as the request is stored. Name the project by the path of its checkout or by \
-             its forge url.",
-            json!({
-                "path": {
-                    "type": "string",
-                    "description": "The joining project's checkout; its origin names it. Not \
-                                    together with url.",
-                },
-                "url": {
-                    "type": "string",
-                    "description": "The joining project's forge url, instead of path.",
-                },
-                "name": {
-                    "type": "string",
-                    "description": "The repository name in ci.toml, [a-z0-9][a-z0-9-]*.",
-                },
-                "body": {
-                    "type": "string",
-                    "description": "The request in Markdown, starting with its `# <title>` line.",
-                },
-                "default_branch": {
-                    "type": "string",
-                    "description": "Default: main.",
-                },
-                "grants": {
-                    "type": "object",
-                    "additionalProperties": { "type": "array", "items": { "type": "string" } },
-                    "description": "Secret name to the event patterns it is released to, as \
-                                    ci.toml's grants; for example {\"DEPLOY_KEY\": [\"push main\"]}",
-                },
-                "prerequisites": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Host prerequisites the owner sets up by hand, one line \
-                                    each, for example a sudo rule for an install script.",
-                },
-            }),
-            &["name", "body"],
-            false,
-        ),
-        tool(
-            "plan_done",
-            "Mark the ticket this session executed as done, once its work is committed and \
-             pushed, with the session's final report. The ticket must be in progress; the \
-             tickets its plan includes close with it.",
-            json!({
-                "repo": repo,
-                "number": doc_number,
-                "report": {
-                    "type": "string",
-                    "description": "The session's final report in Markdown, the same text it \
-                                    ends with: what was done, the verification run with its \
-                                    figures, every target of the plan met or missed, and \
-                                    anything left open or deviating from the plan. It is \
-                                    shown on the ticket after its plan.",
-                },
-            }),
-            &["number", "report"],
-            false,
-        ),
-        tool(
-            "ci_run",
-            "Queue a pipeline for the repository's default branch at its current head, as a \
-             push to it or the CI's nightly round would start it: the push pipeline again on \
-             the newest commit, or the nightly for the owner. A nightly runs every test tier \
-             and is no check of a change: run the tests the change touches or the test that \
-             failed by name instead. Tags (releases) are not queued here. Answers with the new \
-             pipeline's number once the CI has numbered it.",
-            json!({
-                "repo": repo,
-                "event": {
-                    "type": "string",
-                    "enum": ["push", "nightly"],
-                    "description": "push: as a push to the default branch; nightly: the \
-                                    repository's nightly, which the CI runs one after another \
-                                    with the other repositories' nightlies.",
-                },
-            }),
-            &["event"],
-            false,
-        ),
-        tool(
-            "ci_state",
-            "The job state stores of a repository (a job keeps one with `state = [..]` in its \
-             header): one line per store with its newest version, its size, files, age and \
-             how many versions the CI keeps; with name, one line per version of that store.",
-            json!({ "repo": repo, "name": state_name }),
-            &[],
-            true,
-        ),
-        tool(
-            "ci_state_get",
-            "Download one version of a job state store into a directory, the newest unless \
-             version names one. The directory must be empty or missing.",
-            json!({
-                "repo": repo,
-                "name": state_name,
-                "version": state_version,
-                "dir": {
-                    "type": "string",
-                    "description": "Directory to put the files in, relative to the working \
-                                    directory unless absolute; must be empty or missing.",
-                },
-            }),
-            &["name", "dir"],
-            false,
-        ),
-        tool(
-            "ci_state_delete",
-            "Delete one version of a job state store, or the whole store without version. The \
-             next run of its job starts from the newest version that is left, or empty.",
-            json!({ "repo": repo, "name": state_name, "version": state_version }),
-            &["name"],
-            false,
-        ),
-    ]
-}
-
-fn tool(
-    name: &str,
-    description: &str,
-    properties: Value,
-    required: &[&str],
-    read_only: bool,
-) -> Value {
-    let mut schema = json!({
-        "type": "object",
-        "properties": properties,
-        "additionalProperties": false,
-    });
-    if !required.is_empty() {
-        schema["required"] = json!(required);
-    }
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": schema,
-        "annotations": { "readOnlyHint": read_only },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use zeughaus_link::{ChannelView, DocState, MachineJob, MachineView, QueuedView, TimedLine};
@@ -2411,8 +1882,8 @@ mod tests {
     use zeughaus_link::manual::{RunReply, RunUpload};
     use zeughaus_link::{CI_PATH, JobDefView, MANUAL_PATH, RepoView};
 
-    use crate::mcp::client::Link;
-    use crate::mcp::{CiCommand, ci_answer};
+    use crate::ci::client::Link;
+    use crate::cli::{PipelineCommand, RepoArg, RepoCommand, TicketCommand};
     use crate::sim::Endpoint;
 
     /// The omp plugin ports the late report of `ci overdue`; both are held
@@ -2490,134 +1961,6 @@ mod tests {
             finished,
             jobs,
         }
-    }
-
-    #[test]
-    fn there_are_nineteen_tools_and_each_takes_an_object() {
-        let definitions = definitions();
-        let names: Vec<&str> = definitions
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "ci_status",
-                "ci_repo",
-                "ci_pipelines",
-                "ci_pipeline",
-                "ci_log",
-                "ci_timing",
-                "ci_wait",
-                "ci_rerun",
-                "ci_cancel",
-                "run_jobs",
-                "docs",
-                "doc_read",
-                "proposal_write",
-                "onboard_request",
-                "plan_done",
-                "ci_run",
-                "ci_state",
-                "ci_state_get",
-                "ci_state_delete"
-            ]
-        );
-        for tool in &definitions {
-            assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
-            assert!(tool["description"].as_str().unwrap().len() > 20, "{tool}");
-            // A property that is required must exist.
-            for required in tool["inputSchema"]["required"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                let key = required.as_str().unwrap();
-                assert!(tool["inputSchema"]["properties"][key].is_object(), "{tool}");
-            }
-            // omp refuses a call above a schema maximum; the server clamps
-            // instead, so no property may carry one.
-            for (key, property) in tool["inputSchema"]["properties"]
-                .as_object()
-                .into_iter()
-                .flatten()
-            {
-                assert_eq!(property.get("maximum"), None, "{key} of {tool}");
-            }
-        }
-        fn schema<'a>(definitions: &'a [Value], name: &str) -> &'a Value {
-            &definitions
-                .iter()
-                .find(|tool| tool["name"] == name)
-                .unwrap_or_else(|| panic!("no tool {name}"))["inputSchema"]
-        }
-        let run = schema(&definitions, "run_jobs");
-        assert_eq!(run["required"], json!(["jobs"]));
-        assert_eq!(run["properties"]["jobs"]["minItems"], 1);
-        assert_eq!(run["properties"]["jobs"]["maxItems"], 16);
-        assert_eq!(run["properties"]["wait_seconds"]["default"], 540);
-        assert_eq!(definitions[9]["annotations"]["readOnlyHint"], false);
-        assert_eq!(definitions[1]["annotations"]["readOnlyHint"], true);
-        for (name, read_only) in [
-            ("ci_state", true),
-            ("ci_state_get", false),
-            ("ci_state_delete", false),
-        ] {
-            let tool = definitions
-                .iter()
-                .find(|tool| tool["name"] == name)
-                .unwrap();
-            assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
-        }
-        assert_eq!(
-            schema(&definitions, "ci_state_get")["required"],
-            json!(["name", "dir"])
-        );
-        assert_eq!(
-            schema(&definitions, "ci_state_delete")["required"],
-            json!(["name"])
-        );
-        let log = schema(&definitions, "ci_log");
-        assert_eq!(log["required"], json!(["number", "job"]));
-        assert_eq!(log["properties"]["timestamps"]["type"], "boolean");
-        assert_eq!(log["properties"]["timestamps"]["default"], false);
-        assert_eq!(log["properties"]["lines"]["type"], "string");
-        let timing = schema(&definitions, "ci_timing");
-        assert_eq!(timing["required"], json!(["number"]));
-        assert_eq!(timing["properties"]["top"]["default"], 15);
-        // Where a checkout names the repository, `repo` is optional.
-        for name in [
-            "ci_pipelines",
-            "ci_pipeline",
-            "ci_log",
-            "ci_timing",
-            "ci_wait",
-            "ci_rerun",
-            "ci_cancel",
-            "ci_run",
-            "ci_state",
-            "ci_state_get",
-            "ci_state_delete",
-        ] {
-            let shape = schema(&definitions, name);
-            let required = shape["required"].as_array().cloned().unwrap_or_default();
-            assert!(!required.contains(&json!("repo")), "{name}: {shape}");
-            let description = shape["properties"]["repo"]["description"].as_str().unwrap();
-            assert!(
-                description.contains("default: the repository of the working directory's checkout"),
-                "{name}: {description}"
-            );
-        }
-        let run = schema(&definitions, "ci_run");
-        assert_eq!(run["required"], json!(["event"]));
-        assert_eq!(
-            run["properties"]["event"]["enum"],
-            json!(["push", "nightly"])
-        );
-        assert_eq!(schema(&definitions, "ci_wait").get("required"), None);
-        let repo_tool = schema(&definitions, "ci_repo");
-        assert_eq!(repo_tool["properties"]["path"]["type"], "string");
-        assert_eq!(repo_tool.get("required"), None);
     }
 
     #[test]
@@ -2948,119 +2291,291 @@ mod tests {
         );
     }
 
+    const NO_CI: &str = "no CI configured: add ci = [..] to /x/zeughaus.toml";
+
     fn toolbox_without_a_ci() -> Toolbox {
-        Toolbox::new(Arc::new(Client::new(Err(
-            "no CI configured: add ci = [..] to /x/zeughaus.toml".to_owned(),
-        ))))
+        Toolbox::new(Arc::new(Client::new(Err(NO_CI.to_owned()))))
     }
 
+    /// Every command that asks the CI says why it cannot. `repo show` is not
+    /// among them: it reads the checkout first (an `io` test below).
     #[tokio::test]
-    async fn without_a_ci_every_tool_says_why() {
+    async fn without_a_ci_every_command_says_why() {
         let tools = toolbox_without_a_ci();
-        for (name, arguments) in [
-            ("ci_status", json!({})),
-            ("ci_repo", json!({})),
-            ("ci_pipelines", json!({ "repo": "r", "channel": "c" })),
-            ("ci_pipeline", json!({ "repo": "r", "number": 1 })),
-            ("ci_log", json!({ "repo": "r", "number": 1, "job": "j" })),
+        let r = || Some("r".to_owned());
+        let corpus = || "corpus".to_owned();
+        let dir = || "/nonexistent/zh-state".to_owned();
+        let one = |repo| PipelineArgs { repo, number: 1 };
+        let log = |repo, timestamps| LogArgs {
+            repo,
+            number: 1,
+            job: "j".to_owned(),
+            timestamps,
+            ..Default::default()
+        };
+        let timing = |repo, job: Option<&str>, top| TimingArgs {
+            repo,
+            number: 1,
+            job: job.map(str::to_owned),
+            top,
+        };
+        let wait =
+            |repo, number| tools.wait(repo, number, None, None, None, Duration::from_secs(1));
+        let channel = || Some("c".to_owned());
+        let failures = [
+            ("status", tools.status().await.err()),
             (
-                "ci_log",
-                json!({ "repo": "r", "number": 1, "job": "j", "timestamps": true }),
-            ),
-            ("ci_timing", json!({ "repo": "r", "number": 1 })),
-            (
-                "ci_timing",
-                json!({ "repo": "r", "number": 1, "job": "j", "top": 3 }),
-            ),
-            ("ci_rerun", json!({ "repo": "r", "number": 1 })),
-            ("ci_cancel", json!({ "repo": "r", "number": 1 })),
-            ("ci_wait", json!({ "repo": "r", "number": 1 })),
-            ("ci_pipelines", json!({ "channel": "c" })),
-            ("ci_pipeline", json!({ "number": 1 })),
-            ("ci_log", json!({ "number": 1, "job": "j" })),
-            ("ci_timing", json!({ "number": 1 })),
-            ("ci_rerun", json!({ "number": 1 })),
-            ("ci_cancel", json!({ "number": 1 })),
-            ("ci_wait", json!({ "number": 1 })),
-            ("ci_wait", json!({})),
-            ("ci_run", json!({ "repo": "r", "event": "push" })),
-            ("ci_state", json!({ "repo": "r" })),
-            ("ci_state", json!({ "repo": "r", "name": "corpus" })),
-            (
-                "ci_state_get",
-                json!({ "repo": "r", "name": "corpus", "dir": "/nonexistent/zh-state" }),
+                "pipelines",
+                tools
+                    .pipelines(PipelinesArgs {
+                        repo: r(),
+                        channel: channel(),
+                        limit: None,
+                    })
+                    .await
+                    .err(),
             ),
             (
-                "ci_state_get",
-                json!({ "repo": "r", "name": "corpus", "version": 3, "dir": "/nonexistent/zh-state" }),
+                "pipelines without repo",
+                tools
+                    .pipelines(PipelinesArgs {
+                        channel: channel(),
+                        ..Default::default()
+                    })
+                    .await
+                    .err(),
             ),
-            ("ci_state_delete", json!({ "repo": "r", "name": "corpus" })),
+            ("pipeline", tools.pipeline(one(r())).await.err()),
             (
-                "ci_state_delete",
-                json!({ "repo": "r", "name": "corpus", "version": 3 }),
+                "pipeline without repo",
+                tools.pipeline(one(None)).await.err(),
             ),
-            ("run_jobs", json!({ "jobs": ["build-x"] })),
-        ] {
-            let err = tools.call(name, arguments).await.expect_err(name);
-            assert!(err.starts_with("no CI configured"), "{name}: {err}");
+            ("log", tools.log(log(r(), false)).await.err()),
+            ("log with timestamps", tools.log(log(r(), true)).await.err()),
+            ("log without repo", tools.log(log(None, false)).await.err()),
+            ("timing", tools.timing(timing(r(), None, None)).await.err()),
+            (
+                "timing of a job",
+                tools.timing(timing(r(), Some("j"), Some(3))).await.err(),
+            ),
+            (
+                "timing without repo",
+                tools.timing(timing(None, None, None)).await.err(),
+            ),
+            ("rerun", tools.rerun(one(r())).await.err()),
+            ("rerun without repo", tools.rerun(one(None)).await.err()),
+            ("cancel", tools.cancel(one(r())).await.err()),
+            ("cancel without repo", tools.cancel(one(None)).await.err()),
+            ("wait", wait(r(), Some(1)).await.err()),
+            ("wait without repo", wait(None, Some(1)).await.err()),
+            (
+                "wait for the checkout's commit",
+                wait(None, None).await.err(),
+            ),
+            (
+                "run",
+                tools
+                    .ci_run(RunArgs {
+                        repo: r(),
+                        event: "push".to_owned(),
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "state",
+                tools
+                    .state(StateArgs {
+                        repo: r(),
+                        name: None,
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "state of a store",
+                tools
+                    .state(StateArgs {
+                        repo: r(),
+                        name: Some(corpus()),
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "state get",
+                tools
+                    .state_get(StateGetArgs {
+                        repo: r(),
+                        name: corpus(),
+                        version: None,
+                        dir: dir(),
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "state get of a version",
+                tools
+                    .state_get(StateGetArgs {
+                        repo: r(),
+                        name: corpus(),
+                        version: Some(3),
+                        dir: dir(),
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "state delete",
+                tools
+                    .state_delete(StateDeleteArgs {
+                        repo: r(),
+                        name: corpus(),
+                        version: None,
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "state delete of a version",
+                tools
+                    .state_delete(StateDeleteArgs {
+                        repo: r(),
+                        name: corpus(),
+                        version: Some(3),
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "tickets",
+                tools.docs(RepoOnlyArgs { repo: r() }).await.err(),
+            ),
+            ("ticket", tools.doc_read(one(r())).await.err()),
+            (
+                "ticket done",
+                tools
+                    .plan_done(PlanDoneArgs {
+                        repo: r(),
+                        number: 1,
+                        report: "Done.".to_owned(),
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "proposal",
+                tools
+                    .proposal_write(ProposalArgs {
+                        repo: r(),
+                        body: "# t\n".to_owned(),
+                        ..Default::default()
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "onboarding request",
+                tools
+                    .onboard_request(OnboardArgs {
+                        url: Some("https://h/o/x".to_owned()),
+                        name: "x".to_owned(),
+                        body: "# t\n".to_owned(),
+                        ..Default::default()
+                    })
+                    .await
+                    .err(),
+            ),
+            (
+                "job run",
+                tools
+                    .run_jobs(RunJobsArgs {
+                        jobs: vec!["build-x".to_owned()],
+                        ..Default::default()
+                    })
+                    .await
+                    .err(),
+            ),
+        ];
+        for (what, failure) in failures {
+            assert_eq!(failure, Some(Failure::no_answer(NO_CI)), "{what}");
         }
     }
 
     #[tokio::test]
     async fn arguments_are_checked_before_anything_is_done() {
         let tools = toolbox_without_a_ci();
-        let unknown = tools.call("ci_nothing", json!({})).await.err().unwrap();
-        assert!(unknown.contains("unknown tool \"ci_nothing\""), "{unknown}");
-        assert!(unknown.contains("run_jobs"), "{unknown}");
-
+        let owned = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
         let many: Vec<String> = (0..=MAX_MANUAL_JOBS).map(|i| format!("job-{i}")).collect();
-        for (arguments, expected) in [
-            (json!({}), "missing field `jobs`"),
-            (json!({ "jobs": ["a"], "wait": 1 }), "unknown field `wait`"),
-            (json!({ "jobs": "a" }), "invalid type"),
+        for (jobs, expected) in [
+            (Vec::new(), "jobs has 0 entries; it must have 1 to 16"),
+            (many, "jobs has 17 entries; it must have 1 to 16"),
             (
-                json!({ "jobs": ["a"], "wait_seconds": "5" }),
-                "invalid type",
+                owned(&["Build Windows"]),
+                "\"Build Windows\" is not a job name",
             ),
-            (
-                json!({ "jobs": [] }),
-                "jobs has 0 entries; it must have 1 to 16",
-            ),
-            (
-                json!({ "jobs": many }),
-                "jobs has 17 entries; it must have 1 to 16",
-            ),
-            (json!({ "jobs": ["Build Windows"] }), "is not a job name"),
-            (json!({ "jobs": ["a/b"] }), "is not a job name"),
-            (json!({ "jobs": ["a", "b", "a"] }), "job a is named twice"),
+            (owned(&["a/b"]), "\"a/b\" is not a job name"),
+            (owned(&["a", "b", "a"]), "job a is named twice"),
         ] {
-            let err = tools
-                .call("run_jobs", arguments.clone())
-                .await
-                .err()
-                .unwrap();
-            assert!(err.contains(expected), "{arguments}: {err}");
+            let args = RunJobsArgs {
+                jobs: jobs.clone(),
+                ..Default::default()
+            };
+            let failure = tools.run_jobs(args).await.err().expect("refused");
+            assert_eq!(failure.exit, Exit::Usage, "{jobs:?}");
+            assert!(
+                failure.message.contains(expected),
+                "{jobs:?}: {}",
+                failure.message
+            );
         }
-        // A bad line selection is the agent's to fix, before the CI is asked.
-        for (arguments, expected) in [
+        let args = RunJobsArgs {
+            jobs: owned(&["a"]),
+            expected_minutes: Some(1441),
+            ..Default::default()
+        };
+        let failure = tools.run_jobs(args).await.err().expect("refused");
+        assert_eq!(
+            failure,
+            Failure::usage("expected minutes must be 1 to 1440")
+        );
+
+        // A bad line selection is the caller's to fix, before the CI is asked.
+        for (args, expected) in [
             (
-                json!({ "repo": "r", "number": 1, "job": "j", "tail": 5, "lines": "1-2" }),
+                LogArgs {
+                    tail: Some(5),
+                    lines: Some("1-2".to_owned()),
+                    ..Default::default()
+                },
                 "give tail or lines, not both",
             ),
             (
-                json!({ "repo": "r", "number": 1, "job": "j", "lines": "0-3" }),
+                LogArgs {
+                    lines: Some("0-3".to_owned()),
+                    ..Default::default()
+                },
                 "lines: line numbers count from 1 in \"0-3\"",
             ),
         ] {
-            let err = tools.call("ci_log", arguments.clone()).await.err().unwrap();
-            assert_eq!(err, expected, "{arguments}");
+            let args = LogArgs {
+                repo: Some("r".to_owned()),
+                number: 1,
+                job: "j".to_owned(),
+                ..args
+            };
+            let failure = tools.log(args).await.expect_err(expected);
+            assert_eq!(failure, Failure::usage(expected));
         }
-        let err = tools
-            .call("ci_status", json!({ "repo": "x" }))
-            .await
-            .err()
-            .unwrap();
-        assert!(err.contains("unknown field `repo`"), "{err}");
+        let args = RunArgs {
+            repo: Some("r".to_owned()),
+            event: "tag".to_owned(),
+        };
+        let failure = tools.ci_run(args).await.expect_err("no such event");
+        assert_eq!(failure, Failure::usage("event is push or nightly"));
     }
 
     #[test]
@@ -3069,32 +2584,49 @@ mod tests {
         assert_eq!(wait_for(Some(30)), Duration::from_secs(30));
         assert_eq!(wait_for(Some(0)), Duration::ZERO);
         assert_eq!(wait_for(Some(86_400)), Duration::from_secs(600));
+        assert_eq!(given_secs(None), Ok(None));
+        assert_eq!(given_secs(Some(1440)), Ok(Some(86_400)));
+        assert_eq!(
+            given_secs(Some(0)),
+            Err(Failure::usage("expected minutes must be 1 to 1440"))
+        );
     }
 
     #[tokio::test]
-    async fn ci_wait_takes_a_number_or_a_sha_or_neither_but_not_both() {
+    async fn a_wait_takes_a_number_or_a_sha_or_neither_but_not_both() {
         let tools = toolbox_without_a_ci();
-        for arguments in [
-            json!({ "repo": "r", "number": 1, "sha": "abcd" }),
-            json!({ "number": 1, "sha": "abcd" }),
-        ] {
-            let err = tools.call("ci_wait", arguments).await.expect_err("both");
-            assert_eq!(err, "give either number or sha");
+        let limit = Duration::from_secs(1);
+        let wait = |repo: Option<&str>, number, sha: &str| {
+            tools.wait(
+                repo.map(str::to_owned),
+                number,
+                Some(sha.to_owned()),
+                None,
+                None,
+                limit,
+            )
+        };
+        for repo in [Some("r"), None] {
+            let failure = wait(repo, Some(1), "abcd").await.err().expect("both");
+            assert_eq!(failure, Failure::usage("give either number or sha"));
         }
         for sha in ["abc", "xyz1", ""] {
-            let err = tools
-                .call("ci_wait", json!({ "repo": "r", "sha": sha }))
-                .await
-                .expect_err(sha);
-            assert!(err.contains("is not 4 to 40 hex digits"), "{sha}: {err}");
+            let failure = wait(Some("r"), None, sha).await.err().expect(sha);
+            assert_eq!(failure.exit, Exit::Usage, "{sha}");
+            assert!(
+                failure.message.contains("is not 4 to 40 hex digits"),
+                "{sha}: {}",
+                failure.message
+            );
         }
         // Neither is the commit of the working directory, which takes a CI
         // to ask about.
-        let err = tools
-            .call("ci_wait", json!({ "repo": "r" }))
+        let failure = tools
+            .wait(Some("r".to_owned()), None, None, None, None, limit)
             .await
-            .expect_err("no CI");
-        assert!(err.starts_with("no CI configured"), "{err}");
+            .err()
+            .expect("no CI");
+        assert_eq!(failure, Failure::no_answer(NO_CI));
     }
 
     fn running(name: &str, started: u64, expected: Option<u64>) -> JobView {
@@ -3590,24 +3122,38 @@ mod tests {
         }
     }
 
+    fn demo() -> Option<String> {
+        Some("demo".to_owned())
+    }
+
+    /// What a wait ended with, which must not be a failure.
+    fn waited(result: Result<Waited, Failure>) -> Waited {
+        result.unwrap_or_else(|failure| panic!("{failure:?}"))
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_document_tools_list_and_read_tickets() {
         let ci = fake_ci(0, None).await;
         let tools = toolbox_for(&ci);
 
         let list = tools
-            .call("docs", json!({ "repo": "demo" }))
+            .docs(RepoOnlyArgs { repo: demo() })
             .await
-            .expect("docs");
+            .expect("docs")
+            .text;
         assert!(
             list.starts_with("Awaiting review:\n  #2 ticket review: Smoke plan ("),
             "{list}"
         );
 
         let read = tools
-            .call("doc_read", json!({ "repo": "demo", "number": 2 }))
+            .doc_read(PipelineArgs {
+                repo: demo(),
+                number: 2,
+            })
             .await
-            .expect("doc");
+            .expect("doc")
+            .text;
         assert!(
             read.starts_with("#2 ticket review: Smoke plan\nfrom demo\ncreated "),
             "{read}"
@@ -3618,44 +3164,13 @@ mod tests {
         );
 
         let err = tools
-            .call("doc_read", json!({ "repo": "demo", "number": 9 }))
+            .doc_read(PipelineArgs {
+                repo: demo(),
+                number: 9,
+            })
             .await
             .expect_err("no such document");
-        assert_eq!(err, "no document #9 in demo");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_ticket_reads_as_a_resource() {
-        let ci = fake_ci(0, None).await;
-        let tools = toolbox_for(&ci);
-
-        let read = tools
-            .read_resource("ticket://demo/2")
-            .await
-            .expect("a ticket");
-        assert!(
-            read.starts_with("#2 ticket review: Smoke plan\nfrom demo\n"),
-            "{read}"
-        );
-        assert_eq!(
-            tools.read_resource("ticket://demo/9").await,
-            Err(ResourceError::NotFound("no document #9 in demo".into()))
-        );
-        for uri in [
-            "ticket://demo/x",
-            "ticket://Demo/2",
-            "ticket://demo/0",
-            "ticket://demo/2/x",
-            "issue://demo/2",
-        ] {
-            assert!(
-                matches!(
-                    tools.read_resource(uri).await,
-                    Err(ResourceError::Invalid(_))
-                ),
-                "{uri}"
-            );
-        }
+        assert_eq!(err, Failure::not_found("no document #9 in demo"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3663,12 +3178,14 @@ mod tests {
         let ci = fake_ci(0, None).await;
         let tools = toolbox_for(&ci);
         let text = tools
-            .call(
-                "plan_done",
-                json!({ "repo": "demo", "number": 2, "report": "# Done\n\nAll targets met." }),
-            )
+            .plan_done(PlanDoneArgs {
+                repo: demo(),
+                number: 2,
+                report: "# Done\n\nAll targets met.".to_owned(),
+            })
             .await
-            .expect("done");
+            .expect("done")
+            .text;
         assert_eq!(text, "ticket #2 of demo is done");
         assert_eq!(
             ci.seen.asked.lock().unwrap().last(),
@@ -3679,24 +3196,18 @@ mod tests {
             })
         );
         let err = tools
-            .call("plan_done", json!({ "repo": "demo", "number": 2 }))
-            .await
-            .expect_err("no report");
-        assert!(
-            err.starts_with("invalid arguments: missing field `report`"),
-            "{err}"
-        );
-        let err = tools
-            .call(
-                "plan_done",
-                json!({ "repo": "demo", "number": 5, "report": "Done." }),
-            )
+            .plan_done(PlanDoneArgs {
+                repo: demo(),
+                number: 5,
+                report: "Done.".to_owned(),
+            })
             .await
             .expect_err("refused");
-        assert_eq!(err, "no document #5 in demo");
+        assert_eq!(err, Failure::failed("no document #5 in demo"));
     }
 
-    /// A `zeughaus-cli ci` client of the fake CI.
+    /// A client of the fake CI, for the commands that ask it beside the
+    /// toolbox.
     fn ci_client(ci: &FakeCi) -> Arc<Client> {
         Arc::new(client_for(ci))
     }
@@ -3705,43 +3216,38 @@ mod tests {
     async fn ci_wait_for_a_job_returns_when_that_job_has_settled() {
         let ci = fake_ci(0, None).await;
         let tools = toolbox_for(&ci);
+        let wait =
+            |job: &str, limit| tools.wait(demo(), Some(4), None, Some(job.to_owned()), None, limit);
         // The pipeline runs on, the skipped job is settled.
-        let text = tools
-            .call(
-                "ci_wait",
-                json!({ "repo": "demo", "number": 4, "job": "publish", "wait_seconds": 30 }),
-            )
-            .await
-            .expect("publish is skipped");
+        let done = waited(wait("publish", Duration::from_secs(30)).await);
+        assert_eq!(done.end, WaitEnd::Settled);
+        let text = done.text;
         assert!(text.contains("\n  publish skipped agent\n"), "{text}");
         assert!(text.contains("\n  build running agent\n"), "{text}");
         assert!(!text.contains("still running"), "{text}");
 
         // A job that has not settled by the end of the wait says how to go on.
-        let text = tools
-            .call(
-                "ci_wait",
-                json!({ "repo": "demo", "number": 4, "job": "build", "wait_seconds": 0 }),
-            )
-            .await
-            .expect("still running is not an error");
+        let going = waited(wait("build", Duration::ZERO).await);
+        assert_eq!(going.end, WaitEnd::RanOut);
+        let text = going.text;
         assert!(
             text.ends_with(
                 "still running after 0 s; call ci_wait again with repo=demo number=4 \
-                     job=build\nto keep working meanwhile, run `zeughaus-cli ci wait demo 4 \
-                     build` as a background command; it answers once the pipeline has settled\n"
+                 job=build\nto keep working meanwhile, run `zh pipeline wait 4 --repo demo \
+                 --job build` as a background command; it answers once the pipeline has \
+                 settled\n"
             ),
             "{text}"
         );
 
-        let err = tools
-            .call(
-                "ci_wait",
-                json!({ "repo": "demo", "number": 4, "job": "deploy" }),
-            )
+        let err = wait("deploy", Duration::from_secs(30))
             .await
-            .expect_err("no such job");
-        assert_eq!(err, "no job deploy in demo #4; its jobs are build, publish");
+            .err()
+            .expect("no such job");
+        assert_eq!(
+            err,
+            Failure::not_found("no job deploy in demo #4; its jobs are build, publish")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3751,9 +3257,14 @@ mod tests {
 
         // Without a job it is the pipeline's own record, one look at it.
         let text = tools
-            .call("ci_timing", json!({ "repo": "demo", "number": 1 }))
+            .timing(TimingArgs {
+                repo: demo(),
+                number: 1,
+                ..Default::default()
+            })
             .await
-            .expect("the pipeline");
+            .expect("the pipeline")
+            .text;
         assert!(
             text.starts_with(
                 "demo/dev #1 succeeded manual main 0123456 cargo test (hannes@tuco-pc)\n\
@@ -3769,15 +3280,15 @@ mod tests {
 
         // With one the CI is asked, for 15 lines unless told otherwise and
         // for no more than it gives.
-        let timing = |extra: Value| {
-            let mut arguments = json!({ "repo": "demo", "number": 1, "job": "build" });
-            arguments
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            tools.call("ci_timing", arguments)
+        let timing = |job: &str, top| {
+            tools.timing(TimingArgs {
+                repo: demo(),
+                number: 1,
+                job: Some(job.to_owned()),
+                top,
+            })
         };
-        let text = timing(json!({})).await.expect("the job's pauses");
+        let text = timing("build", None).await.expect("the job's pauses").text;
         assert_eq!(
             text,
             "demo #1 build: 3 lines over 31.2 s of output, still running\n\
@@ -3794,36 +3305,30 @@ mod tests {
                 top: 15,
             })
         );
-        let text = timing(json!({ "top": 1000 })).await.expect("clamped");
+        let text = timing("build", Some(1000)).await.expect("clamped").text;
         assert!(text.contains("build: asked for 100\n"), "{text}");
-        let text = timing(json!({ "top": 0 })).await.expect("clamped");
+        let text = timing("build", Some(0)).await.expect("clamped").text;
         assert!(text.contains("build: asked for 1\n"), "{text}");
 
-        // The CI's refusal is the tool's error.
-        let err = tools
-            .call(
-                "ci_timing",
-                json!({ "repo": "demo", "number": 1, "job": "nothing" }),
-            )
-            .await
-            .expect_err("no output");
-        assert_eq!(err, "no output for nothing of #1");
+        // The CI's refusal is the command's failure.
+        let err = timing("nothing", None).await.expect_err("no output");
+        assert_eq!(err, Failure::failed("no output for nothing of #1"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ci_log_passes_timestamps_and_lines_only_when_told_to() {
         let ci = fake_ci(0, None).await;
         let tools = toolbox_for(&ci);
-        let log = |extra: Value| {
-            let mut arguments = json!({ "repo": "demo", "number": 1, "job": "build" });
-            arguments
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            tools.call("ci_log", arguments)
+        let log = |args: LogArgs| {
+            tools.log(LogArgs {
+                repo: demo(),
+                number: 1,
+                job: "build".to_owned(),
+                ..args
+            })
         };
 
-        let plain = log(json!({})).await.expect("log");
+        let plain = log(LogArgs::default()).await.expect("log").text;
         assert_eq!(
             plain,
             "job build, 200 lines, 0 spans\ntest result: ok. 1 passed\n"
@@ -3837,7 +3342,13 @@ mod tests {
             })
         ));
 
-        let stamped = log(json!({ "timestamps": true })).await.expect("log");
+        let stamped = log(LogArgs {
+            timestamps: true,
+            ..Default::default()
+        })
+        .await
+        .expect("log")
+        .text;
         assert_eq!(
             stamped,
             "[+     0.0s] job build, 200 lines, 0 spans\ntest result: ok. 1 passed\n"
@@ -3850,7 +3361,13 @@ mod tests {
             })
         ));
 
-        let ranged = log(json!({ "lines": "5-9,-2" })).await.expect("log");
+        let ranged = log(LogArgs {
+            lines: Some("5-9,-2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("log")
+        .text;
         assert_eq!(
             ranged,
             "job build, 200 lines, 2 spans\ntest result: ok. 1 passed\n"
@@ -3871,16 +3388,25 @@ mod tests {
 
         // Both a tail and lines: refused before the CI is asked.
         let asked = ci.seen.asked.lock().unwrap().len();
-        let err = log(json!({ "tail": 5, "lines": "1-2" }))
-            .await
-            .expect_err("tail and lines");
-        assert_eq!(err, "give tail or lines, not both");
+        let err = log(LogArgs {
+            tail: Some(5),
+            lines: Some("1-2".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("tail and lines");
+        assert_eq!(err, Failure::usage("give tail or lines, not both"));
         assert_eq!(ci.seen.asked.lock().unwrap().len(), asked);
 
         // A pattern and its context travel; with lines it searches them.
-        log(json!({ "pattern": "panicked at", "context": 3, "lines": "10-" }))
-            .await
-            .expect("search");
+        log(LogArgs {
+            pattern: Some("panicked at".to_owned()),
+            context: Some(3),
+            lines: Some("10-".to_owned()),
+            ..Default::default()
+        })
+        .await
+        .expect("search");
         match ci.seen.asked.lock().unwrap().last() {
             Some(CiRequest::Log {
                 pattern,
@@ -3896,14 +3422,24 @@ mod tests {
         }
         // A pattern with a tail, or context without a pattern: refused
         // before the CI is asked.
-        let err = log(json!({ "pattern": "x", "tail": 5 }))
-            .await
-            .expect_err("pattern and tail");
-        assert_eq!(err, "give pattern alone or with lines, not with tail");
-        let err = log(json!({ "context": 2 }))
-            .await
-            .expect_err("context alone");
-        assert_eq!(err, "context goes with pattern");
+        let err = log(LogArgs {
+            pattern: Some("x".to_owned()),
+            tail: Some(5),
+            ..Default::default()
+        })
+        .await
+        .expect_err("pattern and tail");
+        assert_eq!(
+            err,
+            Failure::usage("give pattern alone or with lines, not with tail")
+        );
+        let err = log(LogArgs {
+            context: Some(2),
+            ..Default::default()
+        })
+        .await
+        .expect_err("context alone");
+        assert_eq!(err, Failure::usage("context goes with pattern"));
         assert_eq!(ci.seen.asked.lock().unwrap().len(), asked + 1);
     }
 
@@ -3911,11 +3447,12 @@ mod tests {
     async fn the_read_tools_answer_from_the_cis_records() {
         let ci = fake_ci(0, None).await;
         let tools = toolbox_for(&ci);
+        let one = || PipelineArgs {
+            repo: demo(),
+            number: 1,
+        };
 
-        let text = tools
-            .call("ci_pipeline", json!({ "repo": "demo", "number": 1 }))
-            .await
-            .expect("pipeline");
+        let text = tools.pipeline(one()).await.expect("pipeline").text;
         assert!(
             text.starts_with("demo/dev #1 succeeded manual main 0123456"),
             "{text}"
@@ -3923,60 +3460,64 @@ mod tests {
         assert!(text.contains("\n  build succeeded agent\n"), "{text}");
 
         let log = tools
-            .call(
-                "ci_log",
-                json!({ "repo": "demo", "number": 1, "job": "build", "tail": 9_999 }),
-            )
+            .log(LogArgs {
+                repo: demo(),
+                number: 1,
+                job: "build".to_owned(),
+                tail: Some(9_999),
+                ..Default::default()
+            })
             .await
-            .expect("log");
+            .expect("log")
+            .text;
         // Asked for more than the CI gives: asked for what it gives.
         assert_eq!(
             log,
             "job build, 5000 lines, 0 spans\ntest result: ok. 1 passed\n"
         );
 
-        let text = tools
-            .call("ci_rerun", json!({ "repo": "demo", "number": 1 }))
-            .await
-            .expect("accepted");
+        let text = tools.rerun(one()).await.expect("accepted").text;
         assert_eq!(
             text,
-            "accepted: #2 reruns #1; ci_wait number=2 waits for it\n"
+            "accepted: #2 reruns #1; `zh pipeline wait 2 --repo demo` waits for it\n"
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ci_find_prints_the_newest_pipeline_of_a_commit_or_null_while_there_is_none() {
+    async fn pipeline_find_answers_the_newest_pipeline_of_a_commit_or_not_found() {
         let ci = fake_ci(0, None).await;
         let client = ci_client(&ci);
-        let find = |json: bool| {
-            ci_answer(
-                &client,
-                CiCommand::Find {
-                    json,
-                    repo: "demo".to_owned(),
-                    sha: "deadbeef".to_owned(),
-                },
-            )
+        let tools = Toolbox::new(Arc::clone(&client)).holding(None);
+        let find = || {
+            let command = PipelineCommand::Find {
+                sha: "deadbeef".to_owned(),
+                repo: RepoArg { repo: demo() },
+            };
+            crate::ci::pipeline(&client, &tools, command)
         };
 
         // The push of `dead..` reaches the fake CI after two questions.
-        assert_eq!(
-            find(false).await.expect("none"),
-            "no pipeline of deadbeef in demo\n"
-        );
-        assert_eq!(find(true).await.expect("none"), "null\n");
-        let line = find(true).await.expect("one");
-        assert_eq!(line.matches('\n').count(), 1, "one line: {line}");
-        let json: Value = serde_json::from_str(&line).expect("JSON");
-        assert_eq!(json["number"], 1);
-        assert_eq!(json["status"], "succeeded");
-        let text = find(false).await.expect("one");
+        for _ in 0..2 {
+            assert_eq!(
+                find().await,
+                Err(Failure::not_found("no pipeline of deadbeef in demo"))
+            );
+        }
+        let answer = find().await.expect("one");
+        assert_eq!(answer.json["pipeline"]["number"], 1);
+        assert_eq!(answer.json["pipeline"]["status"], "succeeded");
         assert!(
-            text.starts_with("demo/dev #1 succeeded manual main 0123456"),
-            "{text}"
+            answer
+                .text
+                .starts_with("demo/dev #1 succeeded manual main 0123456"),
+            "{}",
+            answer.text
         );
-        assert!(text.ends_with("\n  build succeeded agent\n"), "{text}");
+        assert!(
+            answer.text.ends_with("\n  build succeeded agent\n"),
+            "{}",
+            answer.text
+        );
         client.shutdown().await;
     }
 
@@ -3989,13 +3530,9 @@ mod tests {
 
         use zeughaus_link::enlist::UploadDir;
 
-        use crate::mcp::Failure;
-
         fn checkout(tag: &str) -> PathBuf {
-            let dir = std::env::temp_dir().join(format!(
-                "zeughaus-mcp-demo-{tag}-{}/demo",
-                std::process::id()
-            ));
+            let dir =
+                std::env::temp_dir().join(format!("zh-ci-demo-{tag}-{}/demo", std::process::id()));
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
             std::fs::create_dir_all(dir.join("sub")).unwrap();
             std::fs::write(dir.join("sub/file.txt"), "in a subdirectory\n").unwrap();
@@ -4012,6 +3549,11 @@ mod tests {
                 assert!(status.success());
             }
             dir
+        }
+
+        /// A path as a command line gives it.
+        fn arg(path: &Path) -> Option<String> {
+            Some(path.to_string_lossy().into_owned())
         }
 
         /// Serves version 4 of `demo`'s store `corpus` on `/state` as the CI
@@ -4054,13 +3596,12 @@ mod tests {
             }
         }
 
-        /// `ci_state_get` lays the files of the version out in the named
+        /// `state get` lays the files of the version out in the named
         /// directory, and refuses one that holds something already.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn ci_state_get_puts_a_versions_files_into_a_directory() {
             let ci = fake_ci(0, None).await;
-            let root =
-                std::env::temp_dir().join(format!("zeughaus-mcp-state-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("zh-ci-state-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             let src = root.join("src");
             std::fs::create_dir_all(src.join("seeds")).unwrap();
@@ -4073,14 +3614,16 @@ mod tests {
                 .expect("/state");
             tokio::spawn(serve_state(replier, src));
             let tools = toolbox_for(&ci).working_in(root.clone());
+            let get = |version, dir: &str| {
+                tools.state_get(StateGetArgs {
+                    repo: demo(),
+                    name: "corpus".to_owned(),
+                    version: Some(version),
+                    dir: dir.to_owned(),
+                })
+            };
 
-            let text = tools
-                .call(
-                    "ci_state_get",
-                    json!({ "repo": "demo", "name": "corpus", "version": 4, "dir": "got" }),
-                )
-                .await
-                .expect("the download");
+            let text = get(4, "got").await.expect("the download").text;
             let got = root.join("got");
             assert_eq!(
                 text,
@@ -4095,22 +3638,18 @@ mod tests {
                 b"pipeline 1\npipeline 2\n"
             );
 
-            let err = tools
-                .call(
-                    "ci_state_get",
-                    json!({ "repo": "demo", "name": "corpus", "version": 4, "dir": "got" }),
-                )
-                .await
-                .expect_err("occupied");
-            assert_eq!(err, format!("{} is not empty", got.display()));
-            let err = tools
-                .call(
-                    "ci_state_get",
-                    json!({ "repo": "demo", "name": "corpus", "version": 5, "dir": "other" }),
-                )
-                .await
-                .expect_err("no such version");
-            assert!(err.ends_with("no version #5 of state corpus"), "{err}");
+            let err = get(4, "got").await.expect_err("occupied");
+            assert_eq!(
+                err,
+                Failure::failed(format!("{} is not empty", got.display()))
+            );
+            let err = get(5, "other").await.expect_err("no such version");
+            assert_eq!(err.exit, Exit::NoAnswer);
+            assert!(
+                err.message.ends_with("no version #5 of state corpus"),
+                "{}",
+                err.message
+            );
             let _ = std::fs::remove_dir_all(&root);
         }
 
@@ -4123,18 +3662,19 @@ mod tests {
             let tools = toolbox_for(&ci);
             let dir = checkout("run");
 
-            let text = tools
-                .call(
-                    "run_jobs",
-                    json!({
-                        "jobs": ["build-x", "check-x"],
-                        "path": dir.join("sub"),
-                        "wait_seconds": 30,
-                    }),
-                )
-                .await
-                .expect("the run");
+            let run = waited(
+                tools
+                    .run_jobs(RunJobsArgs {
+                        jobs: vec!["build-x".to_owned(), "check-x".to_owned()],
+                        path: arg(&dir.join("sub")),
+                        wait_seconds: Some(30),
+                        expected_minutes: None,
+                    })
+                    .await,
+            );
 
+            assert_eq!(run.end, WaitEnd::Settled);
+            let text = run.text;
             assert!(
                 text.starts_with("demo/dev #1 succeeded manual main 0123456"),
                 "{text}"
@@ -4178,13 +3718,18 @@ mod tests {
             let tools = toolbox_for(&ci);
             let dir = checkout("again");
 
-            let text = tools
-                .call(
-                    "run_jobs",
-                    json!({ "jobs": ["build-x"], "path": dir, "wait_seconds": 1 }),
-                )
-                .await
-                .expect("still running is not an error");
+            let run = waited(
+                tools
+                    .run_jobs(RunJobsArgs {
+                        jobs: vec!["build-x".to_owned()],
+                        path: arg(&dir),
+                        wait_seconds: Some(1),
+                        expected_minutes: None,
+                    })
+                    .await,
+            );
+            assert_eq!(run.end, WaitEnd::RanOut);
+            let text = run.text;
             assert!(
                 text.starts_with("demo/dev #1 running manual main"),
                 "{text}"
@@ -4192,7 +3737,7 @@ mod tests {
             assert!(
                 text.ends_with(
                     "still running after 1 s; call ci_wait again with repo=demo number=1\n\
-                     to keep working meanwhile, run `zeughaus-cli ci wait demo 1` as a \
+                     to keep working meanwhile, run `zh pipeline wait 1 --repo demo` as a \
                      background command; it answers once the pipeline has settled\n"
                 ),
                 "{text}"
@@ -4209,15 +3754,16 @@ mod tests {
             let tools = toolbox_for(&ci).tolerating_errors_for(Duration::from_millis(100));
             let started = Instant::now();
             let err = tools
-                .call(
-                    "ci_wait",
-                    json!({ "repo": "demo", "number": 3, "wait_seconds": 30 }),
-                )
+                .wait(demo(), Some(3), None, None, None, Duration::from_secs(30))
                 .await
-                .expect_err("the CI fails");
+                .err()
+                .expect("the CI fails");
             assert_eq!(
                 err,
-                "the scheduler is restarting (the pipeline is demo #3; ci_wait asks again)"
+                Failure::failed(
+                    "the scheduler is restarting (the pipeline is demo #3; `zh pipeline wait` \
+                     asks again)"
+                )
             );
             assert!(
                 started.elapsed() < Duration::from_secs(10),
@@ -4236,16 +3782,22 @@ mod tests {
                 session: None,
             };
             let tools = toolbox_for(&ci).holding(Some(holder.clone()));
-            let text = tools
-                .call(
-                    "ci_wait",
-                    json!({ "repo": "demo", "number": 5, "wait_seconds": 30 }),
-                )
-                .await
-                .expect("the pipeline has failed");
+            let failed = waited(
+                tools
+                    .wait(demo(), Some(5), None, None, None, Duration::from_secs(30))
+                    .await,
+            );
+            assert_eq!(failed.end, WaitEnd::Settled);
+            assert_eq!(
+                failed.responsible.as_deref(),
+                Some("master demo #38 on atik, terminal 7 (holds #1)")
+            );
             assert!(
-                text.ends_with("\nresponsible: master demo #38 on atik, terminal 7 (holds #1)\n"),
-                "{text}"
+                failed
+                    .text
+                    .ends_with("\nresponsible: master demo #38 on atik, terminal 7 (holds #1)\n"),
+                "{}",
+                failed.text
             );
             let asked = ci.seen.asked.lock().unwrap().clone();
             let claims: Vec<&CiRequest> = asked
@@ -4268,29 +3820,30 @@ mod tests {
         async fn ci_wait_returns_once_the_pipeline_has_finished() {
             let ci = fake_ci(2, None).await;
             let tools = toolbox_for(&ci);
-            let text = tools
-                .call(
-                    "ci_wait",
-                    json!({ "repo": "demo", "number": 1, "wait_seconds": 30 }),
+            let wait = |number| {
+                tools.wait(
+                    demo(),
+                    Some(number),
+                    None,
+                    None,
+                    None,
+                    Duration::from_secs(30),
                 )
-                .await
-                .expect("the pipeline finishes");
+            };
+            let done = waited(wait(1).await);
+            assert_eq!(done.end, WaitEnd::Settled);
             assert!(
-                text.starts_with("demo/dev #1 succeeded manual main 0123456"),
-                "{text}"
+                done.text
+                    .starts_with("demo/dev #1 succeeded manual main 0123456"),
+                "{}",
+                done.text
             );
-            assert!(!text.contains("still running"), "{text}");
+            assert!(!done.text.contains("still running"), "{}", done.text);
             assert_eq!(ci.seen.running_looks.load(Ordering::Relaxed), 3);
 
             // A number the CI does not know is an error at once, not a wait.
-            let err = tools
-                .call(
-                    "ci_wait",
-                    json!({ "repo": "demo", "number": 2, "wait_seconds": 30 }),
-                )
-                .await
-                .expect_err("unknown pipeline");
-            assert_eq!(err, "no pipeline demo #2");
+            let err = wait(2).await.err().expect("unknown pipeline");
+            assert_eq!(err, Failure::not_found("no pipeline demo #2"));
         }
 
         /// A pipeline named by the sha of its commit may not exist yet: it is
@@ -4299,14 +3852,16 @@ mod tests {
         async fn ci_wait_for_a_sha_waits_for_the_pipeline_to_appear() {
             let ci = fake_ci(1, None).await;
             let tools = toolbox_for(&ci);
-            let text = tools
-                .call(
-                    "ci_wait",
-                    json!({ "repo": "demo", "sha": "deadbeef", "wait_seconds": 30 }),
-                )
-                .await
-                .expect("the pipeline appears and finishes");
-            assert!(text.starts_with("demo/dev #1 succeeded"), "{text}");
+            let wait = |sha: &str, limit| {
+                tools.wait(demo(), None, Some(sha.to_owned()), None, None, limit)
+            };
+            let done = waited(wait("deadbeef", Duration::from_secs(30)).await);
+            assert_eq!(done.end, WaitEnd::Settled);
+            assert!(
+                done.text.starts_with("demo/dev #1 succeeded"),
+                "{}",
+                done.text
+            );
             let find = CiRequest::Find {
                 repo: "demo".to_owned(),
                 sha: "deadbeef".to_owned(),
@@ -4325,22 +3880,18 @@ mod tests {
             );
 
             // Nothing matches: the end of the wait says so.
-            let text = tools
-                .call(
-                    "ci_wait",
-                    json!({ "repo": "demo", "sha": "beef", "wait_seconds": 0 }),
-                )
-                .await
-                .expect("a missing pipeline is waited for");
+            let none = waited(wait("beef", Duration::ZERO).await);
+            assert_eq!(none.end, WaitEnd::RanOut);
+            assert!(none.view.is_none());
             assert_eq!(
-                text,
+                none.text,
                 "no pipeline of beef in demo after 0 s; the push may not have reached the CI \
-             yet; call ci_wait again\n"
+                 yet; `zh pipeline wait --sha beef --repo demo` waits again\n"
             );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn the_cis_refusal_of_a_run_is_the_tools_error() {
+        async fn the_cis_refusal_of_a_run_is_the_commands_failure() {
             let ci = fake_ci(
                 0,
                 Some("git@example.invalid:o/demo.git is no repository of ci.toml"),
@@ -4349,12 +3900,17 @@ mod tests {
             let tools = toolbox_for(&ci);
             let dir = checkout("refuse");
             let err = tools
-                .call("run_jobs", json!({ "jobs": ["build-x"], "path": dir }))
+                .run_jobs(RunJobsArgs {
+                    jobs: vec!["build-x".to_owned()],
+                    path: arg(&dir),
+                    ..Default::default()
+                })
                 .await
-                .expect_err("refused");
+                .err()
+                .expect("refused");
             assert_eq!(
                 err,
-                "git@example.invalid:o/demo.git is no repository of ci.toml"
+                Failure::no_answer("git@example.invalid:o/demo.git is no repository of ci.toml")
             );
             assert!(ci.seen.uploads.lock().unwrap().is_empty());
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
@@ -4368,8 +3924,7 @@ mod tests {
             const SIZE: usize = 48 << 20;
             let ci = fake_ci(0, Some("no repository matches x")).await;
             let client = client_for(&ci);
-            let bundle =
-                std::env::temp_dir().join(format!("zeughaus-mcp-big-{}", std::process::id()));
+            let bundle = std::env::temp_dir().join(format!("zh-ci-big-{}", std::process::id()));
             std::fs::write(&bundle, vec![7u8; SIZE]).unwrap();
             let upload = RunUpload {
                 origin: "x".to_owned(),
@@ -4405,11 +3960,19 @@ mod tests {
             let ci = fake_ci(0, None).await;
             let tools = toolbox_for(&ci).numbering_for(Duration::from_millis(100));
             let text = tools
-                .call("ci_run", json!({ "repo": "demo", "event": "nightly" }))
+                .ci_run(RunArgs {
+                    repo: demo(),
+                    event: "nightly".to_owned(),
+                })
                 .await
-                .expect("accepted");
+                .expect("accepted")
+                .text;
             assert!(
                 text.starts_with("accepted: the nightly event has no number yet: "),
+                "{text}"
+            );
+            assert!(
+                text.ends_with("; `zh ci status` lists the queue\n"),
                 "{text}"
             );
             let asked = ci.seen.asked.lock().unwrap().clone();
@@ -4424,27 +3987,30 @@ mod tests {
         }
 
         /// A proposal names its receiver by the path of its checkout; the
-        /// source is the checkout this server works in.
+        /// source is the checkout this process works in.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_proposal_goes_to_the_repository_of_the_named_checkout() {
             let ci = fake_ci(0, None).await;
             let receiving = checkout("proposal-to");
-            let own = std::env::temp_dir().join(format!(
-                "zeughaus-mcp-proposal-from-{}/weida",
-                std::process::id()
-            ));
+            let own = std::env::temp_dir()
+                .join(format!("zh-ci-proposal-from-{}/weida", std::process::id()));
             let _ = std::fs::remove_dir_all(own.parent().unwrap());
             std::fs::create_dir_all(own.join("src")).unwrap();
             fx(&own, &["init", "-q"]);
             let tools = toolbox_for(&ci).working_in(own.join("src"));
+            let propose = |path: Option<String>, repo: Option<String>, body: &str| {
+                tools.proposal_write(ProposalArgs {
+                    path,
+                    repo,
+                    body: body.to_owned(),
+                    runs_on: Vec::new(),
+                })
+            };
 
-            let text = tools
-                .call(
-                    "proposal_write",
-                    json!({ "path": receiving, "body": "# Expose the clock\n\nWhy." }),
-                )
+            let text = propose(arg(&receiving), None, "# Expose the clock\n\nWhy.")
                 .await
-                .expect("stored");
+                .expect("stored")
+                .text;
             assert_eq!(text, "stored ticket #7 of demo");
             assert_eq!(
                 ci.seen.asked.lock().unwrap().last(),
@@ -4458,17 +4024,11 @@ mod tests {
                 })
             );
 
-            for both_or_neither in [
-                json!({ "body": "# t\n" }),
-                json!({ "path": receiving, "repo": "demo", "body": "# t\n" }),
-            ] {
-                let err = tools
-                    .call("proposal_write", both_or_neither)
-                    .await
-                    .expect_err("no receiver");
+            for (path, repo) in [(None, None), (arg(&receiving), demo())] {
+                let err = propose(path, repo, "# t\n").await.expect_err("no receiver");
                 assert_eq!(
                     err,
-                    "name the receiving project: path of its checkout or repo"
+                    Failure::usage("name the receiving project: path of its checkout or repo")
                 );
             }
 
@@ -4482,23 +4042,22 @@ mod tests {
                     "git@example.invalid:o/other.git",
                 ],
             );
-            let err = tools
-                .call(
-                    "proposal_write",
-                    json!({ "path": receiving, "body": "# t\n" }),
-                )
+            let err = propose(arg(&receiving), None, "# t\n")
                 .await
                 .expect_err("not in the CI");
-            // The refusal names the checkout as git spells its top level:
+            // The hint names the checkout as git spells its top level:
             // `/private/var/...` on macOS, forward slashes on Windows.
             let root = fx(&receiving, &["rev-parse", "--show-toplevel"]);
             assert_eq!(
                 err,
-                format!(
+                Failure::not_found(
                     "git@example.invalid:o/other.git is no repository of the CI and has no \
-                     onboarding request; file one with onboard_request from that project, or \
-                     write PROPOSAL-<source>-<topic>.md into {root} when it is not to join the CI"
+                     onboarding request"
                 )
+                .with_hint(format!(
+                    "`zh ticket onboard` from that project asks for it to join; when it is not \
+                     to join the CI, write PROPOSAL-<source>-<topic>.md into {root}"
+                ))
             );
             let _ = std::fs::remove_dir_all(receiving.parent().unwrap());
             let _ = std::fs::remove_dir_all(own.parent().unwrap());
@@ -4520,18 +4079,19 @@ mod tests {
             let tools = toolbox_for(&ci).working_in(joining.clone());
 
             let text = tools
-                .call(
-                    "onboard_request",
-                    json!({
-                        "path": joining,
-                        "name": "scan-rs",
-                        "body": "# Join\n\nScans.",
-                        "grants": { "DEPLOY_KEY": ["push main"] },
-                        "prerequisites": ["a sudo rule"],
-                    }),
-                )
+                .onboard_request(OnboardArgs {
+                    path: arg(&joining),
+                    name: "scan-rs".to_owned(),
+                    body: "# Join\n\nScans.".to_owned(),
+                    grants: [("DEPLOY_KEY".to_owned(), vec!["push main".to_owned()])]
+                        .into_iter()
+                        .collect(),
+                    prerequisites: vec!["a sudo rule".to_owned()],
+                    ..Default::default()
+                })
                 .await
-                .expect("stored");
+                .expect("stored")
+                .text;
             assert_eq!(
                 text,
                 "onboarding request #7 for scan-rs stored; the owner approves it in the Plans \
@@ -4561,17 +4121,25 @@ mod tests {
                 })
             );
 
-            for both_or_neither in [
-                json!({ "name": "x", "body": "# t\n" }),
-                json!({ "path": joining, "url": "https://h/o/x", "name": "x", "body": "# t\n" }),
+            for (path, url) in [
+                (None, None),
+                (arg(&joining), Some("https://h/o/x".to_owned())),
             ] {
                 let err = tools
-                    .call("onboard_request", both_or_neither)
+                    .onboard_request(OnboardArgs {
+                        path,
+                        url,
+                        name: "x".to_owned(),
+                        body: "# t\n".to_owned(),
+                        ..Default::default()
+                    })
                     .await
                     .expect_err("no project");
                 assert_eq!(
                     err,
-                    "name the project that asks to join: path of its checkout or url"
+                    Failure::usage(
+                        "name the project that asks to join: path of its checkout or url"
+                    )
                 );
             }
             let _ = std::fs::remove_dir_all(joining.parent().unwrap());
@@ -4603,24 +4171,31 @@ mod tests {
             (dir, head)
         }
 
-        /// `ci wait` answers once the pipeline has settled, with the text
-        /// `ci_wait` gives.
+        /// `zh pipeline wait` answers once the pipeline has settled, with the
+        /// text of the wait.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn the_cli_wait_answers_once_the_pipeline_has_settled() {
+        async fn pipeline_wait_answers_once_the_pipeline_has_settled() {
             let ci = fake_ci(1, None).await;
             let client = ci_client(&ci);
-            let text = ci_answer(
-                &client,
-                CiCommand::Wait {
-                    repo: "demo".to_owned(),
-                    number: Some(1),
-                    sha: None,
-                    job: None,
-                },
-            )
-            .await
-            .expect("settled");
-            assert!(text.starts_with("demo/dev #1 succeeded"), "{text}");
+            let tools = toolbox_for(&ci);
+            let command = PipelineCommand::Wait {
+                number: Some(1),
+                sha: None,
+                job: None,
+                expected_minutes: None,
+                limit_minutes: 1,
+                repo: RepoArg { repo: demo() },
+            };
+            let answer = crate::ci::pipeline(&client, &tools, command)
+                .await
+                .expect("settled");
+            assert_eq!(answer.exit, Exit::Done);
+            assert!(
+                answer.text.starts_with("demo/dev #1 succeeded"),
+                "{}",
+                answer.text
+            );
+            assert_eq!(answer.json["pipeline"]["number"], 1);
             client.shutdown().await;
         }
 
@@ -4633,9 +4208,13 @@ mod tests {
             let tools = toolbox_for(&ci).working_in(dir.clone());
 
             let text = tools
-                .call("ci_pipelines", json!({ "channel": "dev" }))
+                .pipelines(PipelinesArgs {
+                    channel: Some("dev".to_owned()),
+                    ..Default::default()
+                })
                 .await
-                .expect("the pipelines of demo");
+                .expect("the pipelines of demo")
+                .text;
             assert_eq!(
                 text,
                 "#1 succeeded manual main 0123456 cargo test (hannes@tuco-pc)\n"
@@ -4660,10 +4239,8 @@ mod tests {
             );
 
             // The answer is kept: the next call goes to the pipeline itself.
-            let text = tools
-                .call("ci_pipeline", json!({ "number": 1 }))
-                .await
-                .expect("the pipeline");
+            let one = |repo| PipelineArgs { repo, number: 1 };
+            let text = tools.pipeline(one(None)).await.expect("the pipeline").text;
             assert!(
                 text.starts_with("demo/dev #1 succeeded manual main 0123456"),
                 "{text}"
@@ -4691,7 +4268,7 @@ mod tests {
 
             // A repo that is named is used as it is, whatever the checkout is.
             tools
-                .call("ci_pipeline", json!({ "repo": "named", "number": 1 }))
+                .pipeline(one(Some("named".to_owned())))
                 .await
                 .expect("the pipeline");
             let asked = ci.seen.asked.lock().unwrap().clone();
@@ -4724,26 +4301,34 @@ mod tests {
 
             for _ in 0..2 {
                 let err = tools
-                    .call("ci_pipeline", json!({ "number": 1 }))
+                    .pipeline(PipelineArgs {
+                        repo: None,
+                        number: 1,
+                    })
                     .await
                     .expect_err("no such repository");
                 assert_eq!(
                     err,
-                    "repo omitted, and https://git.example.invalid/o/other.git is no repository \
-                 of the CI's ci.toml"
+                    Failure::not_found(
+                        "repo omitted, and https://git.example.invalid/o/other.git is no \
+                         repository of the CI's ci.toml"
+                    )
+                    .with_hint("name the repository with --repo")
                 );
             }
             // An unknown origin is not remembered: ci.toml may be fixed meanwhile.
             assert_eq!(ci.seen.asked.lock().unwrap().len(), 2);
 
             let err = tools
-                .call("ci_repo", json!({}))
+                .ci_repo(RepoArgs::default())
                 .await
                 .expect_err("no such repository");
             assert_eq!(
                 err,
-                "https://git.example.invalid/o/other.git is no repository of the CI's ci.toml: \
-             its jobs do not run there; onboard_request asks for it to join"
+                Failure::not_found(
+                    "https://git.example.invalid/o/other.git is no repository of the CI's ci.toml"
+                )
+                .with_hint("`zh ticket onboard` asks for it to join the CI")
             );
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         }
@@ -4754,24 +4339,30 @@ mod tests {
             let (dir, head) = committed_checkout("repo");
             let tools = toolbox_for(&ci).working_in(dir.clone());
 
-            let text = tools.call("ci_repo", json!({})).await.expect("the view");
+            let text = tools
+                .ci_repo(RepoArgs::default())
+                .await
+                .expect("the view")
+                .text;
             let sha = &head[..7];
             assert_eq!(
                 text,
                 repo::describe(&demo_repo(Some(&head), true), Some(&head))
             );
             assert!(
-            text.starts_with(&format!(
-                "demo (none): main green\nHEAD {sha}: dev #5 succeeded\nchannels: dev #5 succeeded\n"
-            )),
-            "{text}"
-        );
+                text.starts_with(&format!(
+                    "demo (none): main green\nHEAD {sha}: dev #5 succeeded\nchannels: dev #5 \
+                     succeeded\n"
+                )),
+                "{text}"
+            );
             assert!(
-            text.contains(&format!(
-                "jobs at {sha} (run_jobs takes these names):\n  build  agent host  on push main\n"
-            )),
-            "{text}"
-        );
+                text.contains(&format!(
+                    "jobs at {sha} (run_jobs takes these names):\n  build  agent host  on push \
+                     main\n"
+                )),
+                "{text}"
+            );
             assert_eq!(
                 *ci.seen.asked.lock().unwrap(),
                 [CiRequest::Repo {
@@ -4785,9 +4376,12 @@ mod tests {
             // A `path` inside the checkout names it, whatever the working
             // directory is.
             let by_path = toolbox_for(&ci)
-                .call("ci_repo", json!({ "path": dir.join("sub") }))
+                .ci_repo(RepoArgs {
+                    path: arg(&dir.join("sub")),
+                })
                 .await
-                .expect("by path");
+                .expect("by path")
+                .text;
             assert_eq!(by_path, text);
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         }
@@ -4797,16 +4391,15 @@ mod tests {
             let ci = fake_ci(0, None).await;
             let (dir, head) = committed_checkout("head");
             let tools = toolbox_for(&ci).working_in(dir.clone());
+            let at_head = |repo| tools.wait(repo, None, None, None, None, Duration::ZERO);
 
-            let text = tools
-                .call("ci_wait", json!({ "wait_seconds": 0 }))
-                .await
-                .expect("no pipeline yet is not an error");
+            let none = waited(at_head(None).await);
+            assert_eq!(none.end, WaitEnd::RanOut);
             assert_eq!(
-                text,
+                none.text,
                 format!(
-                    "no pipeline of {head} in demo after 0 s; the push may not have reached the CI \
-                 yet; call ci_wait again\n"
+                    "no pipeline of {head} in demo after 0 s; the push may not have reached the \
+                     CI yet; `zh pipeline wait --sha {head} --repo demo` waits again\n"
                 )
             );
             assert_eq!(
@@ -4827,10 +4420,7 @@ mod tests {
 
             // A repo that is named is taken as it is; the commit is still the
             // checkout's.
-            let text = tools
-                .call("ci_wait", json!({ "repo": "named", "wait_seconds": 0 }))
-                .await
-                .expect("no pipeline yet is not an error");
+            let text = waited(at_head(Some("named".to_owned())).await).text;
             assert!(
                 text.starts_with(&format!("no pipeline of {head} in named after 0 s")),
                 "{text}"
@@ -4840,68 +4430,67 @@ mod tests {
             let unborn = checkout("head-unborn");
             let err = toolbox_for(&ci)
                 .working_in(unborn.clone())
-                .call("ci_wait", json!({}))
+                .wait(None, None, None, None, None, Duration::ZERO)
                 .await
-                .expect_err("no commit");
+                .err()
+                .expect("no commit");
+            assert_eq!(err.exit, Exit::NotFound);
             assert!(
-                err.ends_with("has no commit to wait for; give number or sha"),
-                "{err}"
+                err.message
+                    .ends_with("has no commit to wait for; give a number or --sha"),
+                "{}",
+                err.message
             );
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
             let _ = std::fs::remove_dir_all(unborn.parent().unwrap());
         }
 
-        // `zeughaus-cli ci` is tested here because the fake CI is: what a
-        // script gets, and the exit code that goes with it.
+        // The command functions of `zh` are tested here because the fake CI
+        // is: what a script gets, and the exit code that goes with it.
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn ci_repo_prints_the_text_or_one_line_of_json() {
+        async fn repo_show_answers_the_text_and_the_repository_as_json() {
             let ci = fake_ci(0, None).await;
             let (dir, head) = committed_checkout("cli-repo");
-            let client = ci_client(&ci);
-            let command = |json| CiCommand::Repo {
-                json,
-                path: Some(dir.to_string_lossy().into_owned()),
-            };
+            let tools = toolbox_for(&ci);
             let expected = repo::describe(&demo_repo(Some(&head), true), Some(&head));
 
-            let text = ci_answer(&client, command(false)).await.expect("the text");
-            assert_eq!(text, format!("{expected}\n"));
-
-            let line = ci_answer(&client, command(true)).await.expect("the JSON");
-            assert_eq!(line.matches('\n').count(), 1, "one line: {line}");
-            assert!(line.ends_with('\n'), "{line}");
-            let json: Value = serde_json::from_str(&line).expect("JSON");
+            let answer = crate::ci::repo(&tools, RepoCommand::Show { path: arg(&dir) })
+                .await
+                .expect("the answer");
+            assert_eq!(answer.text, expected);
+            assert_eq!(answer.exit, Exit::Done);
+            let json = &answer.json;
             assert_eq!(json["text"], expected);
             assert_eq!(json["repo"]["name"], "demo");
             assert_eq!(json["repo"]["head"]["number"], 5);
             assert_eq!(json["repo"]["jobs"][0]["name"], "build");
             assert_eq!(json["repo"]["jobs"][0]["manual"], true);
-            client.shutdown().await;
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn plan_write_stores_the_plan_on_its_ticket() {
             let ci = fake_ci(0, None).await;
-            let file = std::env::temp_dir()
-                .join(format!("zeughaus-mcp-plan-write-{}.md", std::process::id()));
+            let file =
+                std::env::temp_dir().join(format!("zh-ci-plan-write-{}.md", std::process::id()));
             std::fs::write(&file, "# T\nIncludes: #3\n\nbody\n").unwrap();
             let client = ci_client(&ci);
-            let line = ci_answer(
-                &client,
-                CiCommand::PlanWrite {
-                    json: true,
-                    repo: "demo".to_owned(),
-                    ticket: Some(4),
-                    omp_session: None,
-                    file: file.clone(),
-                },
-            )
-            .await
-            .expect("stored");
-            let json: Value = serde_json::from_str(&line).expect("JSON");
-            assert_eq!(json, json!({"repo": "demo", "number": 7}));
+            let tools = toolbox_for(&ci);
+            let command = TicketCommand::WritePlan {
+                file: file.clone(),
+                ticket: Some(4),
+                omp_session: None,
+                repo: RepoArg { repo: demo() },
+            };
+            let answer = crate::ci::ticket(&client, &tools, command)
+                .await
+                .expect("stored");
+            assert_eq!(
+                answer.text,
+                "stored the plan as ticket #7 of demo for review"
+            );
+            assert_eq!(answer.json, json!({"repo": "demo", "number": 7}));
             assert_eq!(
                 ci.seen.asked.lock().unwrap().last(),
                 Some(&CiRequest::PlanWrite {
@@ -4920,7 +4509,7 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn ci_repo_exits_3_for_an_origin_the_ci_lacks_and_1_for_what_is_no_checkout() {
+        async fn repo_show_is_not_found_for_an_origin_the_ci_lacks_and_failed_for_no_checkout() {
             let ci = fake_ci(0, None).await;
             let (dir, _) = committed_checkout("cli-unknown");
             fx(
@@ -4934,73 +4523,51 @@ mod tests {
             );
             let plain = dir.parent().unwrap().join("plain");
             std::fs::create_dir_all(&plain).unwrap();
-            let client = ci_client(&ci);
-            let ask = |path: &Path| {
-                ci_answer(
-                    &client,
-                    CiCommand::Repo {
-                        json: true,
-                        path: Some(path.to_string_lossy().into_owned()),
-                    },
-                )
-            };
+            let tools = toolbox_for(&ci);
+            let ask = |path: &Path| tools.ci_repo(RepoArgs { path: arg(path) });
 
             assert_eq!(
                 ask(&dir).await,
-                Err(Failure {
-                    code: 3,
-                    message: "git@example.invalid:o/other.git is no repository of the CI's ci.toml"
-                        .to_owned()
-                })
+                Err(Failure::not_found(
+                    "git@example.invalid:o/other.git is no repository of the CI's ci.toml"
+                )
+                .with_hint("`zh ticket onboard` asks for it to join the CI"))
             );
             let failure = ask(&plain).await.expect_err("no checkout");
-            assert_eq!(failure.code, 1);
+            assert_eq!(failure.exit, Exit::Failed);
             assert!(
                 failure.message.contains("is not inside a git checkout"),
                 "{}",
                 failure.message
             );
             let failure = ask(&dir.join("missing")).await.expect_err("no directory");
-            assert_eq!(failure.code, 1);
+            assert_eq!(failure.exit, Exit::Failed);
             // Only the first question reached the CI.
             assert_eq!(ci.seen.asked.lock().unwrap().len(), 1);
-            client.shutdown().await;
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         }
 
+        /// Without a CI a command has no answer, but one that reads a
+        /// checkout says first what is wrong with it.
         #[tokio::test]
-        async fn without_a_ci_a_command_exits_2_but_a_checkout_is_checked_first() {
-            let reason = "no CI configured: add ci = [..] to /x/zeughaus.toml";
-            let client = Arc::new(Client::new(Err(reason.to_owned())));
+        async fn without_a_ci_a_command_has_no_answer_but_a_checkout_is_checked_first() {
+            let client = Arc::new(Client::new(Err(NO_CI.to_owned())));
+            let tools = Toolbox::new(Arc::clone(&client));
             let (dir, _) = committed_checkout("cli-noci");
-            let in_dir = |path: &Path| CiCommand::Repo {
-                json: false,
-                path: Some(path.to_string_lossy().into_owned()),
-            };
+            let show = |path: &Path| tools.ci_repo(RepoArgs { path: arg(path) });
 
-            assert_eq!(
-                ci_answer(&client, in_dir(&dir)).await,
-                Err(Failure {
-                    code: 2,
-                    message: reason.to_owned()
-                })
-            );
-            let find = CiCommand::Find {
-                json: true,
-                repo: "demo".to_owned(),
+            assert_eq!(show(&dir).await, Err(Failure::no_answer(NO_CI)));
+            let find = PipelineCommand::Find {
                 sha: "deadbeef".to_owned(),
+                repo: RepoArg { repo: demo() },
             };
             assert_eq!(
-                ci_answer(&client, find).await,
-                Err(Failure {
-                    code: 2,
-                    message: reason.to_owned()
-                })
+                crate::ci::pipeline(&client, &tools, find).await,
+                Err(Failure::no_answer(NO_CI))
             );
-            let failure = ci_answer(&client, in_dir(&dir.join("missing")))
-                .await
-                .expect_err("no directory");
-            assert_eq!(failure.code, 1);
+            let failure = show(&dir.join("missing")).await.expect_err("no directory");
+            assert_eq!(failure.exit, Exit::Failed);
+            assert_ne!(failure.message, NO_CI);
             let _ = std::fs::remove_dir_all(dir.parent().unwrap());
         }
     }

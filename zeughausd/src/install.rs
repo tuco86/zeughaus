@@ -29,7 +29,7 @@
 //!   registered or updated (automatic start, started again 5 s after it
 //!   stopped for a restart or failed) and started or restarted.
 //!
-//! Every profile puts `zeughausd` and `zeughaus-cli` side by side: the
+//! Every profile puts `zeughausd` and `zh` side by side: the
 //! daemon's workers start the client from there, and the updater replaces
 //! both together.
 //!
@@ -46,9 +46,6 @@ use std::process::Command;
 use zeughaus_update::Product;
 use zeughaus_update::host::{self, FileStep, InstallConfig};
 
-const USAGE: &str = "usage: zeughausd [--state-dir D] install \
-<system|desktop|macos|windows> [--channel C] [--bin-dir B] [--from DIR] [--service NAME] [--no-service]";
-
 /// The systemd unit of the system and the desktop profile.
 const UNIT: &str = "zeughausd.service";
 
@@ -56,7 +53,7 @@ const UNIT: &str = "zeughausd.service";
 const LABEL: &str = "net.doodleshnookie.zeughausd";
 
 /// The command line client, installed beside the daemon.
-const CLI: &str = "zeughaus-cli";
+const CLI: &str = "zh";
 
 /// The editor's binary.
 const EDITOR: &str = "zeughaus";
@@ -75,8 +72,8 @@ const VM_FILES: [(&str, u32); 6] = [
     ("vm/win11/prepare.ps1", 0o644),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Profile {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Profile {
     /// The root daemon of a Linux host, for every mapped user.
     System,
     /// A Linux user's own daemon and editor: systemd user unit, desktop
@@ -322,53 +319,33 @@ fn binaries(dirs: &Dirs, from: &Path) -> Vec<(PathBuf, PathBuf)> {
     binaries
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Request {
+/// What `zeughausd install` is asked for.
+#[derive(Debug, PartialEq, Eq, clap::Args)]
+pub(crate) struct Request {
+    /// The way the daemon is run on this host.
+    #[arg(value_enum)]
     profile: Profile,
+    /// The release channel the daemon follows from then on.
+    #[arg(long, value_name = "C", default_value = "dev")]
     channel: String,
+    /// Where the binaries go, instead of the profile's directory.
+    #[arg(long, value_name = "B")]
     bin_dir: Option<PathBuf>,
+    /// The unpacked release to install, instead of this binary's directory.
+    #[arg(long, value_name = "DIR")]
     from: Option<PathBuf>,
-    /// The Windows service's name.
+    /// The Windows service's name, which a second service beside the
+    /// first changes.
+    #[arg(long, value_name = "NAME", default_value = zeughaus_route::client::SERVICE)]
     service: String,
     /// Leaves the service alone: for a caller that controls it itself.
+    #[arg(long)]
     no_service: bool,
-}
-
-fn parse(args: &[String]) -> Result<Request, String> {
-    let (name, rest) = args.split_first().ok_or_else(|| USAGE.to_owned())?;
-    let profile = Profile::parse(name).ok_or_else(|| format!("no profile {name:?}\n{USAGE}"))?;
-    let mut request = Request {
-        profile,
-        channel: "dev".to_owned(),
-        bin_dir: None,
-        from: None,
-        service: zeughaus_route::client::SERVICE.to_owned(),
-        no_service: false,
-    };
-    let mut rest = rest.iter();
-    while let Some(flag) = rest.next() {
-        if flag == "--no-service" {
-            request.no_service = true;
-            continue;
-        }
-        let value = rest
-            .next()
-            .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
-        match flag.as_str() {
-            "--channel" => request.channel = value.clone(),
-            "--bin-dir" => request.bin_dir = Some(PathBuf::from(value)),
-            "--from" => request.from = Some(PathBuf::from(value)),
-            "--service" => request.service = value.clone(),
-            _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
-        }
-    }
-    Ok(request)
 }
 
 /// `install`, from the command line: answers the line to print.
 /// `state_dir` is the daemon's when `--state-dir` named it.
-pub fn run(args: &[String], state_dir: Option<&Path>) -> Result<String, String> {
-    let request = parse(args)?;
+pub fn run(request: &Request, state_dir: Option<&Path>) -> Result<String, String> {
     if !request.profile.fits_host() {
         return Err(format!(
             "the {} profile is not for {}",
@@ -397,8 +374,8 @@ pub fn run(args: &[String], state_dir: Option<&Path>) -> Result<String, String> 
             .ok_or("this executable has no directory")?,
     };
     let env = Env::from_process()?;
-    let state_dir = state_dir.map_or_else(|| default_state_dir(&request, &env), Path::to_path_buf);
-    install(&request, &state_dir, &from, &env)
+    let state_dir = state_dir.map_or_else(|| default_state_dir(request, &env), Path::to_path_buf);
+    install(request, &state_dir, &from, &env)
 }
 
 /// The daemon's state directory a profile records itself in: the root
@@ -718,6 +695,18 @@ mod tests {
         }
     }
 
+    /// `zeughausd install <line>`, through the binary's parser.
+    fn parse(line: &str) -> Result<Request, clap::Error> {
+        use clap::Parser;
+        let argv = ["zeughausd", "install"]
+            .into_iter()
+            .chain(line.split(' ').filter(|word| !word.is_empty()));
+        match crate::cli::Cli::try_parse_from(argv)?.command {
+            crate::cli::Command::Install(request) => Ok(request),
+            other => panic!("parsed as {other:?}"),
+        }
+    }
+
     fn dirs<'a>(profile: Profile, env: &'a Env, bin: &'a Path) -> Dirs<'a> {
         Dirs {
             profile,
@@ -782,8 +771,7 @@ mod tests {
     #[test]
     fn the_windows_profile_is_a_service_with_its_state_under_program_data() {
         let env = env();
-        let args = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
-        let request = parse(&args("windows")).unwrap();
+        let request = parse("windows").unwrap();
         assert_eq!(request.service, "zeughausd");
         // LocalSystem runs these binaries: only the administrators write
         // there.
@@ -806,7 +794,7 @@ mod tests {
             }]
         );
         // A second service beside it keeps its own state and binaries.
-        let trial = parse(&args("windows --service zeughausd-try --bin-dir /try/bin")).unwrap();
+        let trial = parse("windows --service zeughausd-try --bin-dir /try/bin").unwrap();
         assert_eq!(trial.service, "zeughausd-try");
         assert_eq!(
             default_state_dir(&trial, &env),
@@ -832,7 +820,7 @@ mod tests {
             assert_eq!(daemon.parent(), cli.parent(), "{profile:?}");
             assert_eq!(
                 cli.file_name().unwrap().to_string_lossy(),
-                format!("zeughaus-cli{}", std::env::consts::EXE_SUFFIX)
+                format!("zh{}", std::env::consts::EXE_SUFFIX)
             );
         }
         let macos = binaries(&dirs(Profile::Macos, &env, bin), from);
@@ -871,20 +859,19 @@ mod tests {
 
     #[test]
     fn the_command_line_names_a_profile_and_its_flags() {
-        let args = |s: &str| s.split(' ').map(str::to_owned).collect::<Vec<_>>();
-        let request = parse(&args("system --channel nightly --bin-dir /opt/zh")).unwrap();
+        let request = parse("system --channel nightly --bin-dir /opt/zh").unwrap();
         assert_eq!(request.profile, Profile::System);
         assert_eq!(request.channel, "nightly");
         assert_eq!(request.bin_dir.as_deref(), Some(Path::new("/opt/zh")));
         assert!(!request.no_service);
-        assert_eq!(parse(&args("desktop")).unwrap().channel, "dev");
-        assert!(parse(&args("desktop --no-service")).unwrap().no_service);
+        assert_eq!(parse("desktop").unwrap().channel, "dev");
+        assert!(parse("desktop --no-service").unwrap().no_service);
         // The daemon listens where zeughausd.toml says.
-        assert!(parse(&args("desktop --feed-addr 10.8.0.1:7443")).is_err());
-        assert!(parse(&args("service")).is_err());
-        assert!(parse(&args("windows --service")).is_err());
-        assert!(parse(&args("desktop --channel")).is_err());
-        assert!(parse(&[]).is_err());
+        assert!(parse("desktop --feed-addr 10.8.0.1:7443").is_err());
+        assert!(parse("service").is_err());
+        assert!(parse("windows --service").is_err());
+        assert!(parse("desktop --channel").is_err());
+        assert!(parse("").is_err());
     }
 
     /// Tests that write files: the integration tier.
@@ -914,7 +901,7 @@ mod tests {
                 )
                 .unwrap();
                 std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
-                std::fs::write(release.join("zeughaus-cli"), "client").unwrap();
+                std::fs::write(release.join("zh"), "client").unwrap();
                 std::fs::write(release.join("zeughaus"), "editor").unwrap();
                 let fx = Fixture { root };
                 for (share, _) in VM_FILES {
@@ -969,9 +956,8 @@ mod tests {
             }
 
             fn install(&self, args: &str) -> Result<String, String> {
-                let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
                 install(
-                    &parse(&args).unwrap(),
+                    &parse(args).unwrap(),
                     &self.state(),
                     &self.root.join("release"),
                     &self.env(),
@@ -991,11 +977,11 @@ mod tests {
             let answer = fx.install("system --no-service").unwrap();
             assert_eq!(answer, "[install] system from build 42");
 
-            for binary in ["zeughausd", "zeughaus-cli", "zeughaus"] {
+            for binary in ["zeughausd", "zh", "zeughaus"] {
                 assert_eq!(fx.mode(&format!("sys/usr/local/bin/{binary}")), 0o755);
             }
             assert!(fx.text("sys/usr/local/bin/zeughausd").contains("build 42"));
-            assert_eq!(fx.text("sys/usr/local/bin/zeughaus-cli"), "client");
+            assert_eq!(fx.text("sys/usr/local/bin/zh"), "client");
             assert_eq!(
                 fx.text("sys/usr/local/lib/zeughausd/vm/win11/vm.sh"),
                 "vm/win11/vm.sh body"
@@ -1043,9 +1029,9 @@ mod tests {
 
             // The daemon is not put in place without its client.
             fx.share("deploy/runner/ssh_config", "Host win11-ci\n");
-            std::fs::remove_file(fx.root.join("release/zeughaus-cli")).unwrap();
+            std::fs::remove_file(fx.root.join("release/zh")).unwrap();
             let err = fx.install("system --no-service").unwrap_err();
-            assert!(err.contains("zeughaus-cli"), "{err}");
+            assert_eq!(err, "the archive has no zh");
             assert!(!fx.root.join("sys/usr/local/bin/zeughausd").exists());
             assert!(
                 !fx.root

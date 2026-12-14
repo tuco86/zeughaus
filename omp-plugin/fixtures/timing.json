@@ -1,0 +1,309 @@
+[
+  {
+    "name": "a pipeline that has not finished has no duration",
+    "view": {
+      "repo": "demo",
+      "number": 7,
+      "channel": "dev",
+      "event": "manual",
+      "git_ref": "main",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
+      "actor": "hannes@tuco-pc",
+      "subject": "cargo test",
+      "status": "running",
+      "note": "",
+      "created": 45000,
+      "finished": null,
+      "jobs": [
+        {
+          "name": "a",
+          "needs": [],
+          "place": "tuco-pc",
+          "status": "running",
+          "note": "",
+          "started": 45002,
+          "finished": null,
+          "code": null,
+          "cause": null,
+          "excerpt": null,
+          "assigned": 45000,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": null
+        },
+        {
+          "name": "b",
+          "needs": [
+            "a"
+          ],
+          "place": "tuco-pc",
+          "status": "pending",
+          "note": "",
+          "started": null,
+          "finished": null,
+          "code": null,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": null
+        }
+      ]
+    },
+    "text": "demo/dev #7 running manual main 0123456 cargo test (hannes@tuco-pc)\ncreated 12:30:00 UTC, running\n  a                    running   assigned +0 s started +2 s ended - staging 2 s ran -\n  b                    pending   assigned - started - ended - staging - ran -\n"
+  },
+  {
+    "name": "each job's times with the inputs that moved to it",
+    "view": {
+      "repo": "demo",
+      "number": 8,
+      "channel": "dev",
+      "event": "push",
+      "git_ref": "main",
+      "sha": "0123456789abcdef0123456789abcdef01234567",
+      "actor": "hannes@tuco-pc",
+      "subject": "cargo test",
+      "status": "failed",
+      "note": "",
+      "created": 284709,
+      "finished": 284769,
+      "jobs": [
+        {
+          "name": "a",
+          "needs": [],
+          "place": "tuco-pc",
+          "status": "succeeded",
+          "note": "",
+          "started": 284711,
+          "finished": 284719,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": 284709,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": null
+        },
+        {
+          "name": "build-windows-amd64-release",
+          "needs": [],
+          "place": "wohnzimmer",
+          "status": "succeeded",
+          "note": "",
+          "started": 284710,
+          "finished": 284739,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": 284709,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": null
+        },
+        {
+          "name": "c",
+          "needs": [
+            "a"
+          ],
+          "place": "tuco-pc",
+          "status": "cancelled",
+          "note": "",
+          "started": 284740,
+          "finished": 284749,
+          "code": null,
+          "cause": null,
+          "excerpt": null,
+          "assigned": 284739,
+          "transfers": [
+            {
+              "need": "a",
+              "started": 284719,
+              "finished": 284725,
+              "bytes": 300000000,
+              "moved": 2100000,
+              "error": null
+            }
+          ],
+          "expected_secs": null,
+          "shared_with": null
+        },
+        {
+          "name": "d",
+          "needs": [
+            "c",
+            "x",
+            "y",
+            "z",
+            "w"
+          ],
+          "place": "tuco-pc",
+          "status": "failed",
+          "note": "",
+          "started": 284755,
+          "finished": 284767,
+          "code": 1,
+          "cause": null,
+          "excerpt": null,
+          "assigned": 284749,
+          "transfers": [
+            {
+              "need": "c",
+              "started": 284750,
+              "finished": 284754,
+              "bytes": 1250000,
+              "moved": 1250000,
+              "error": null
+            },
+            {
+              "need": "x",
+              "started": 284750,
+              "finished": 284751,
+              "bytes": null,
+              "moved": null,
+              "error": "the upload ended\nbefore the end of the set"
+            },
+            {
+              "need": "y",
+              "started": 284751,
+              "finished": null,
+              "bytes": null,
+              "moved": null,
+              "error": null
+            },
+            {
+              "need": "z",
+              "started": 284748,
+              "finished": 284749,
+              "bytes": 250000,
+              "moved": 12250000,
+              "error": null
+            },
+            {
+              "need": "w",
+              "started": 284760,
+              "finished": 284750,
+              "bytes": null,
+              "moved": 750000,
+              "error": null
+            }
+          ],
+          "expected_secs": null,
+          "shared_with": null
+        },
+        {
+          "name": "e",
+          "needs": [
+            "d"
+          ],
+          "place": "tuco-pc",
+          "status": "skipped",
+          "note": "",
+          "started": null,
+          "finished": null,
+          "code": null,
+          "cause": null,
+          "excerpt": null,
+          "assigned": null,
+          "transfers": [],
+          "expected_secs": null,
+          "shared_with": null
+        },
+        {
+          "name": "f",
+          "needs": [],
+          "place": "tuco-pc",
+          "status": "succeeded",
+          "note": "",
+          "started": 284700,
+          "finished": 284705,
+          "code": 0,
+          "cause": null,
+          "excerpt": null,
+          "assigned": 284701,
+          "transfers": [
+            {
+              "need": "v",
+              "started": 284702,
+              "finished": 284703,
+              "bytes": 0,
+              "moved": 0,
+              "error": null
+            }
+          ],
+          "expected_secs": null,
+          "shared_with": null
+        }
+      ]
+    },
+    "text": "demo/dev #8 failed push main 0123456 cargo test (hannes@tuco-pc)\ncreated 07:05:09 UTC, took 60 s\n  a                    succeeded assigned +0 s started +2 s ended +10 s staging 2 s ran 8 s\n  build-windows-amd64-release succeeded assigned +0 s started +1 s ended +30 s staging 1 s ran 29 s\n  c                    cancelled assigned +30 s started +31 s ended +40 s staging 1 s ran 9 s\n    input a: 300.0 MB in 6 s, 2.1 MB moved (fetched early)\n  d                    failed    assigned +40 s started +46 s ended +58 s staging 6 s ran 12 s\n    input c: 1.2 MB in 4 s\n    input x: failed: the upload ended before the end of the set\n    input y: receiving\n    input z: 0.2 MB in 1 s, 12.2 MB moved (fetched early)\n    input w: - in 0 s, 0.8 MB moved\n  e                    skipped   assigned - started - ended - staging - ran -\n  f                    succeeded assigned +0 s started +0 s ended +0 s staging 0 s ran 5 s\n    input v: 0.0 MB in 1 s\n"
+  },
+  {
+    "name": "output that has not begun has no lines to name",
+    "repo": "demo",
+    "number": 7,
+    "job": "build",
+    "timing": {
+      "lines": 0,
+      "span_ms": 0,
+      "slowest": [],
+      "finished": true,
+      "truncated": false
+    },
+    "text": "demo #7 build: 0 lines over 0.0 s of output\n"
+  },
+  {
+    "name": "the longest pauses of a running job whose output was cut",
+    "repo": "demo",
+    "number": 12,
+    "job": "check-linux-amd64",
+    "timing": {
+      "lines": 105,
+      "span_ms": 40250,
+      "slowest": [
+        {
+          "line": 2,
+          "at_ms": 250,
+          "took_ms": 30000,
+          "text": "compiling a"
+        },
+        {
+          "line": 12,
+          "at_ms": 31000,
+          "took_ms": 9040,
+          "text": "link"
+        },
+        {
+          "line": 105,
+          "at_ms": 31250,
+          "took_ms": 1250,
+          "text": "test x ... running"
+        }
+      ],
+      "finished": false,
+      "truncated": true
+    },
+    "text": "demo #12 check-linux-amd64: 105 lines over 40.2 s of output, still running\n(only the last 200000 rows of output were read)\nthe 3 lines followed by the longest pauses, in output order:\n    2| +0.2 s  30.0 s  compiling a\n   12| +31.0 s  9.0 s  link\n  105| +31.2 s  1.2 s  test x ... running\n"
+  },
+  {
+    "name": "a finished job's pauses",
+    "repo": "demo",
+    "number": 13,
+    "job": "build",
+    "timing": {
+      "lines": 9,
+      "span_ms": 1750,
+      "slowest": [
+        {
+          "line": 9,
+          "at_ms": 1000,
+          "took_ms": 750,
+          "text": "done"
+        }
+      ],
+      "finished": true,
+      "truncated": false
+    },
+    "text": "demo #13 build: 9 lines over 1.8 s of output\nthe 1 lines followed by the longest pauses, in output order:\n  9| +1.0 s  0.8 s  done\n"
+  }
+]

@@ -21,7 +21,7 @@
 //! rename of a file written next to it, the replaced one kept as
 //! `<binary>.previous`. A daemon also replaces what is installed beside it
 //! ([`companion`]): the editor (`zeughaus` in the daemon's directory, or
-//! `~/Applications/Zeughaus.app` on macOS) and `zeughaus-cli`, so they all
+//! `~/Applications/Zeughaus.app` on macOS) and `zh`, so they all
 //! run one build, and asks running editors to restart by `SIGUSR1`. The
 //! process then restarts the way the caller's `request_restart` makes it.
 //!
@@ -867,7 +867,7 @@ mod tests {
                 std::fs::create_dir_all(root.join("bin")).unwrap();
                 std::fs::write(root.join("bin/zeughausd"), "old runner").unwrap();
                 std::fs::write(root.join("bin/zeughaus"), "old editor").unwrap();
-                std::fs::write(root.join("bin/zeughaus-cli"), "old cli").unwrap();
+                std::fs::write(root.join("bin/zh"), "old cli").unwrap();
                 let root = std::fs::canonicalize(&root).unwrap();
                 Fixture { root }
             }
@@ -906,7 +906,7 @@ mod tests {
                 .unwrap();
                 std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
                 std::fs::write(top.join("zeughaus"), "new editor").unwrap();
-                std::fs::write(top.join("zeughaus-cli"), "new cli").unwrap();
+                std::fs::write(top.join("zh"), "new cli").unwrap();
                 std::fs::write(top.join("LICENSE-MIT"), "licence").unwrap();
                 let archive = self.path(&manifest::archive_name(VERSION, PLATFORM));
                 let packed = Command::new("tar")
@@ -982,10 +982,10 @@ mod tests {
             fn assert_untouched(&self) {
                 assert_eq!(self.text("bin/zeughausd"), "old runner");
                 assert_eq!(self.text("bin/zeughaus"), "old editor");
-                assert_eq!(self.text("bin/zeughaus-cli"), "old cli");
+                assert_eq!(self.text("bin/zh"), "old cli");
                 assert!(!self.path("bin/zeughausd.new").exists());
                 assert!(!self.path("bin/zeughaus.new").exists());
-                assert!(!self.path("bin/zeughaus-cli.new").exists());
+                assert!(!self.path("bin/zh.new").exists());
             }
         }
 
@@ -1040,26 +1040,26 @@ mod tests {
             let installed = fx.updater().install(7).unwrap();
             assert_eq!(fx.text("bin/zeughaus"), "new editor");
             assert_eq!(fx.text("bin/zeughaus.previous"), "old editor");
-            assert_eq!(fx.text("bin/zeughaus-cli"), "new cli");
-            assert_eq!(fx.text("bin/zeughaus-cli.previous"), "old cli");
+            assert_eq!(fx.text("bin/zh"), "new cli");
+            assert_eq!(fx.text("bin/zh.previous"), "old cli");
             assert!(fx.runner_is_new());
             assert_eq!(
                 installed.companions.editor,
                 Some(Editor::Binary(fx.path("bin/zeughaus")))
             );
             assert!(!fx.path("bin/zeughaus.new").exists());
-            assert!(!fx.path("bin/zeughaus-cli.new").exists());
+            assert!(!fx.path("bin/zh.new").exists());
 
             // Without them beside it only the daemon is installed.
             let fx = Fixture::new("no-editor");
             std::fs::remove_file(fx.path("bin/zeughaus")).unwrap();
-            std::fs::remove_file(fx.path("bin/zeughaus-cli")).unwrap();
+            std::fs::remove_file(fx.path("bin/zh")).unwrap();
             fx.publish_build(7);
             let installed = fx.updater().install(7).unwrap();
             assert_eq!(installed.companions, Companions::default());
             assert!(fx.runner_is_new());
             assert!(!fx.path("bin/zeughaus").exists());
-            assert!(!fx.path("bin/zeughaus-cli").exists());
+            assert!(!fx.path("bin/zh").exists());
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -1095,10 +1095,10 @@ mod tests {
         fn assert_untouched_after_rollback(fx: &Fixture) {
             assert_eq!(fx.text("bin/zeughausd"), "old runner");
             assert_eq!(fx.text("bin/zeughaus"), "old editor");
-            assert_eq!(fx.text("bin/zeughaus-cli"), "old cli");
+            assert_eq!(fx.text("bin/zh"), "old cli");
             assert!(!fx.path("bin/zeughausd.previous").exists());
             assert!(!fx.path("bin/zeughaus.previous").exists());
-            assert!(!fx.path("bin/zeughaus-cli.previous").exists());
+            assert!(!fx.path("bin/zh.previous").exists());
         }
 
         #[cfg(not(target_os = "macos"))]

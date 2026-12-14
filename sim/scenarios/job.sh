@@ -23,10 +23,10 @@ log=$(ci log sim "$n" hello) || fail "zeughaus-ci log of hello failed"
 [ "$log" = "$(printf 'hello 1\nhello 2\nhello 3')" ] || fail "hello's log is not its three lines:
 $log"
 
-# The times of the three lines, as the CI's ci_log tool stamps them.
-stamped=$(mcp_tool ci_log "{\"repo\":\"sim\",\"number\":$n,\"job\":\"hello\",\"timestamps\":true}")
+# The times of the three lines, as `zh job log --timestamps` stamps them.
+stamped=$(cli job log --repo sim "$n" hello --timestamps) || fail "zh job log of hello failed"
 stamps=$(sed -n 's/.*\[+ *\([0-9.]*\)s\] hello [123] *$/\1/p' <<<"$stamped")
-[ "$(wc -l <<<"$stamps")" -eq 3 ] || fail "ci_log stamps no three hellos:
+[ "$(wc -l <<<"$stamps")" -eq 3 ] || fail "zh job log stamps no three hellos:
 $stamped"
 awk 'NR > 1 { d = $1 - prev; if (d < 0.7 || d > 1.3) bad = 1 } { prev = $1 } END { exit bad }' \
     <<<"$stamps" || fail "the hellos are not 1.0 s +- 0.3 s apart: $(tr '\n' ' ' <<<"$stamps")"

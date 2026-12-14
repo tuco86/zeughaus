@@ -62,7 +62,7 @@ pub struct Shared {
     /// The exchanges shims and workers parked here.
     pub pool: Pool<Key>,
     pub spawner: Spawner,
-    /// `zeughaus-cli`, for the work shells of projects.
+    /// `zh`, for the work shells of projects.
     pub cli: PathBuf,
     /// This binary's build, as `Park` reports it.
     pub build: u64,
@@ -93,9 +93,6 @@ const WORKER_CHECK: Duration = Duration::from_secs(5);
 /// still run and park again by themselves.
 const REEXEC_ENV: &str = "ZEUGHAUSD_REEXEC";
 
-const USAGE: &str =
-    "usage: zeughausd serve [--state-dir <dir>] [--config <file>] [--service <name>]";
-
 /// What a daemon serves with.
 pub struct Serve {
     /// Whether it serves every mapped user: root, or LocalSystem.
@@ -110,32 +107,13 @@ pub struct Serve {
     pub exe: PathBuf,
 }
 
-/// `zeughausd serve [--state-dir D] [--config F] [--service NAME]`.
-pub fn main(args: &[String]) -> ExitCode {
-    let mut state_dir = None;
-    let mut config_path = None;
-    let mut service = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        let slot = match arg.as_str() {
-            "--state-dir" => &mut state_dir,
-            "--config" => &mut config_path,
-            "--service" => &mut service,
-            _ => {
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
-            }
-        };
-        let Some(value) = it.next() else {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        };
-        *slot = Some(value.clone());
-    }
-    if cfg!(not(windows)) && service.is_some() {
-        eprintln!("[daemon] --service runs the Windows service\n{USAGE}");
-        return ExitCode::from(2);
-    }
+/// `zeughausd serve`: `state_dir`, `config` and `service` are what
+/// `--state-dir`, `--config` and `--service` named.
+pub fn main(
+    state_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    service: Option<String>,
+) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -145,10 +123,10 @@ pub fn main(args: &[String]) -> ExitCode {
     };
     let root = users::is_root();
     let name = service.clone().unwrap_or_else(|| SERVICE.to_owned());
-    let state_dir = state_dir.map_or_else(|| default_state_dir(root, &name), PathBuf::from);
+    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(root, &name));
     let serve = Serve {
         root,
-        config: config_path.map_or_else(|| state_dir.join("zeughausd.toml"), PathBuf::from),
+        config: config_path.unwrap_or_else(|| state_dir.join("zeughausd.toml")),
         state_dir,
         name,
         exe,
@@ -243,7 +221,7 @@ fn run(serve: &Serve, controls: Controls) -> Result<Signal, String> {
         .fingerprint()
         .map_err(|e| format!("cannot fingerprint the host identity: {e}"))?
         .to_string();
-    let cli = sibling_or_path(exe, "zeughaus-cli");
+    let cli = sibling_or_path(exe, "zh");
     // A build on trial counts this start, and one that failed to come up
     // too often is replaced by the previous build here, before anything is
     // bound.

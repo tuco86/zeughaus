@@ -4,139 +4,57 @@
 //! one of its addresses or of the `remotes = [..]` of `zeughaus.toml`, else
 //! through a CI of its `ci = [..]` that the host is parked at.
 //!
-//! A command names its host with `--host <alias|fingerprint>` and the user
-//! there with `--user <name>`. Without `--host` it is this machine's host,
-//! and without `--user` the user this process runs as on this machine; on
-//! another host no user is named, so the host picks the one its `allow`
-//! gives this machine's key.
+//! A command names its host with `--host <alias|fingerprint|address>` and
+//! the user there with `--user <name>`. Without `--host` it is this
+//! machine's host, and without `--user` the user this process runs as on
+//! this machine; on another host no user is named, so the host picks the one
+//! its `allow` gives this machine's key.
 //!
 //! The CIs are asked for their hosts (`CiOverview.hosts`) only when the host
-//! is not this machine, or when every host is listed (`hosts`): a command on
-//! the own host runs without a CI.
+//! is not this machine, or when every host is listed (`zh host list`): a
+//! command on the own host runs without a CI.
 //!
-//! `hosts` prints one line per host: `<alias> <fingerprint> <route>`, the
-//! route as `local <socket>`, `direct <address>`, `ci <url>`, or `-` for a
-//! host no route reaches now.
+//! `zh host list` prints one line per host: `<alias> <fingerprint> <route>`,
+//! the route as `local <socket>`, `direct <address>`, `ci <url>`, or `-` for
+//! a host no route reaches now.
 
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weida::{ClientTls, EndpointAddr, Runtime, RuntimeConfig, Trust};
 use zeughaus_link::ci::HostView;
-use zeughaus_link::route::{Address, Service};
+use zeughaus_link::route::{Address, Refusal, Service};
 use zeughaus_link::{CiReply, CiRequest, credentials};
 use zeughaus_route::client::{HostEntry, LocalInfo, Route, Routes};
 use zeughaus_route::{Duplex, OpenDial};
 
-use crate::mcp::client::{Client, Link};
+use crate::ci::client::{Client, Link};
+use crate::cli::HostArgs;
+use crate::exit::{Answer, Failure};
 
 /// How long a route to a host may take to open, a CI route included: the
 /// route waits up to 10 s for an answer per hop, and a host whose daemon
 /// re-parks after a restart needs a few seconds more.
 const OPEN_WAIT: Duration = Duration::from_secs(30);
 
-/// How long `hosts` waits for the route of one host: a local socket has no
+/// How long `host list` waits for the route of one host: a local socket has no
 /// probe deadline of its own, and a stale one must not hold the list.
 const ROUTE_WAIT: Duration = Duration::from_secs(5);
 
-/// The host and user a command names.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct Selector {
-    pub host: Option<String>,
-    pub user: Option<String>,
-}
-
-/// A command's arguments: `--host` and `--user`, the value flags it takes
-/// besides, and its operands. A flag stands anywhere; everything that is no
-/// flag the command knows is an operand, so a text to type may start with a
-/// dash.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Args {
-    pub on: Selector,
-    flags: Vec<(&'static str, String)>,
-    pub operands: Vec<String>,
-}
-
-impl Args {
-    /// Parses `args`; `extra` are the value flags the command takes besides
-    /// `--host` and `--user`.
-    pub fn parse(args: &[String], extra: &[&'static str]) -> Result<Args, String> {
-        let mut parsed = Args::default();
-        let mut rest = args.iter();
-        while let Some(arg) = rest.next() {
-            let flag = match arg.as_str() {
-                "--host" => "--host",
-                "--user" => "--user",
-                other => match extra.iter().find(|flag| **flag == other) {
-                    Some(flag) => *flag,
-                    None => {
-                        parsed.operands.push(arg.clone());
-                        continue;
-                    }
-                },
-            };
-            let value = rest
-                .next()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("{flag} needs a value"))?
-                .clone();
-            let slot = match flag {
-                "--host" => &mut parsed.on.host,
-                "--user" => &mut parsed.on.user,
-                _ => {
-                    if parsed.flag(flag).is_some() {
-                        return Err(format!("{flag} is given twice"));
-                    }
-                    parsed.flags.push((flag, value));
-                    continue;
-                }
-            };
-            if slot.replace(value).is_some() {
-                return Err(format!("{flag} is given twice"));
-            }
-        }
-        Ok(parsed)
-    }
-
-    /// The value of a flag of `extra`.
-    pub fn flag(&self, name: &str) -> Option<&str> {
-        self.flags
-            .iter()
-            .find(|(flag, _)| *flag == name)
-            .map(|(_, value)| value.as_str())
-    }
-}
-
-/// Runs one command on a runtime of its own and prints what it answers
-/// (newline included), or its error after `[word]` on stderr.
-pub(crate) fn run<F>(word: &str, command: F) -> ExitCode
+/// Runs one host command on a runtime of its own.
+pub(crate) fn block_on<F>(command: F) -> Result<Answer, Failure>
 where
-    F: Future<Output = Result<String, String>>,
+    F: Future<Output = Result<Answer, Failure>>,
 {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-    {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            eprintln!("[{word}] cannot start the async runtime: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    match runtime.block_on(command) {
-        Ok(text) => {
-            print!("{text}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("[{word}] {e}");
-            ExitCode::FAILURE
-        }
-    }
+        .map_err(|e| Failure::failed(format!("cannot start the async runtime: {e}")))?;
+    runtime.block_on(command)
 }
 
 /// The part of the editor's `zeughaus.toml` this process reads. Not strict:
@@ -178,13 +96,13 @@ fn read_local(state_dir: &Path) -> Option<LocalInfo> {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                eprintln!("[hosts] {}: {e}", path.display());
+                eprintln!("{}: {e}", path.display());
                 continue;
             }
         };
         match parse_local(&text) {
             Ok(local) => return Some(local),
-            Err(e) => eprintln!("[hosts] {}: {e}", path.display()),
+            Err(e) => eprintln!("{}: {e}", path.display()),
         }
     }
     None
@@ -197,11 +115,11 @@ fn pinned(urls: Vec<String>) -> Vec<String> {
         .filter_map(|url| match EndpointAddr::parse(&url) {
             Ok(addr) if addr.peer.is_some() => Some(addr.to_string()),
             Ok(_) => {
-                eprintln!("[hosts] skipping {url}: no pinned fingerprint");
+                eprintln!("skipping {url}: no pinned fingerprint");
                 None
             }
             Err(e) => {
-                eprintln!("[hosts] skipping {url}: {e}");
+                eprintln!("skipping {url}: {e}");
                 None
             }
         })
@@ -260,7 +178,7 @@ async fn listed_by(url: &str, state_dir: &Path) -> Option<Vec<HostView>> {
     let identity = match credentials::client_identity(state_dir) {
         Ok(identity) => identity,
         Err(e) => {
-            eprintln!("[hosts] CI {url}: no client identity: {e}");
+            eprintln!("CI {url}: no client identity: {e}");
             return None;
         }
     };
@@ -270,11 +188,11 @@ async fn listed_by(url: &str, state_dir: &Path) -> Option<Vec<HostView>> {
     match answer {
         Ok(CiReply::Overview { overview }) => Some(overview.hosts),
         Ok(other) => {
-            eprintln!("[hosts] CI {url}: {}", crate::mcp::unexpected(&other));
+            eprintln!("CI {url}: {}", crate::ci::unexpected(&other));
             None
         }
         Err(e) => {
-            eprintln!("[hosts] CI {url}: {e}");
+            eprintln!("CI {url}: {e}");
             None
         }
     }
@@ -313,8 +231,8 @@ impl Hosts {
             Err(e) => {
                 if ask_cis || sources.local.is_none() {
                     eprintln!(
-                        "[hosts] no client identity: {e}: only this machine's daemon \
-                         lets this process in"
+                        "no client identity: {e}: only this machine's daemon lets this process \
+                         in"
                     );
                 }
                 ClientTls::new(Trust::by_address())
@@ -335,14 +253,14 @@ impl Hosts {
     }
 
     /// Every host, with what each CI lists.
-    pub async fn all(state_dir: &Path) -> Result<Hosts, String> {
+    pub async fn all(state_dir: &Path) -> Result<Hosts, Failure> {
         let sources = read_sources(state_dir)?;
-        Hosts::load(state_dir, sources, true).await
+        Ok(Hosts::load(state_dir, sources, true).await?)
     }
 
     /// The routes, and the host and user `on` names. The CIs are asked only
     /// for a host that is not this machine.
-    pub async fn reach(state_dir: &Path, on: &Selector) -> Result<(Hosts, Reached), String> {
+    pub async fn reach(state_dir: &Path, on: &HostArgs) -> Result<(Hosts, Reached), Failure> {
         let sources = read_sources(state_dir)?;
         let local = sources.local.clone();
         let is_local = |name: &str| {
@@ -354,18 +272,19 @@ impl Hosts {
             (None, Some(local)) => local.fingerprint.clone(),
             (None, None) => {
                 return Err(
-                    "no daemon runs on this machine (no local.json): name a host with --host"
-                        .to_owned(),
+                    Failure::not_found("no daemon runs on this machine (no local.json)")
+                        .with_hint("name a host with --host; `zh host list` lists them"),
                 );
             }
             (Some(name), Some(local)) if is_local(name) => local.fingerprint.clone(),
             (Some(name), _) => {
                 let hosts = Hosts::load(state_dir, sources, true).await?;
                 let host = hosts.routes.find(name).ok_or_else(|| {
-                    format!(
+                    Failure::not_found(format!(
                         "no host {name}: not this machine, no remote of zeughaus.toml and \
                          no CI lists it"
-                    )
+                    ))
+                    .with_hint("`zh host list` lists the hosts")
                 })?;
                 let user = on.user.clone();
                 return Ok((hosts, Reached { host, user }));
@@ -394,12 +313,17 @@ impl Hosts {
         reached: &Reached,
         service: Service,
         path: &str,
-    ) -> Result<Duplex, String> {
+    ) -> Result<Duplex, Failure> {
         let address = Hosts::address(reached, service);
         tokio::time::timeout(OPEN_WAIT, self.routes.open(&reached.host, address, path))
             .await
-            .map_err(|_| format!("{path}: no route opened within {} s", OPEN_WAIT.as_secs()))?
-            .map_err(|(reason, message)| format!("{path}: {reason}: {message}"))
+            .map_err(|_| {
+                Failure::no_answer(format!(
+                    "{path}: no route opened within {} s",
+                    OPEN_WAIT.as_secs()
+                ))
+            })?
+            .map_err(|refused| route_failure(path, service, refused))
     }
 
     /// A dial that opens such streams, for a kraxn view.
@@ -408,12 +332,14 @@ impl Hosts {
         reached: &Reached,
         service: Service,
         path: &str,
-    ) -> Result<OpenDial, String> {
+    ) -> Result<OpenDial, Failure> {
         let address = Hosts::address(reached, service);
         tokio::time::timeout(OPEN_WAIT, self.routes.dial(&reached.host, address, path))
             .await
-            .map_err(|_| format!("{path}: no route within {} s", OPEN_WAIT.as_secs()))?
-            .map_err(|(reason, message)| format!("{path}: {reason}: {message}"))
+            .map_err(|_| {
+                Failure::no_answer(format!("{path}: no route within {} s", OPEN_WAIT.as_secs()))
+            })?
+            .map_err(|refused| route_failure(path, service, refused))
     }
 
     /// One request and its reply on an exchange of its own: the request half
@@ -426,21 +352,24 @@ impl Hosts {
         path: &str,
         request: &[u8],
         cap: usize,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, Failure> {
         let Duplex { mut to, mut from } = self.open(reached, service, path).await?;
         let sent = async {
             to.write_all(request).await?;
             to.shutdown().await
         };
-        sent.await.map_err(|e| format!("{path}: {e}"))?;
+        sent.await
+            .map_err(|e| Failure::no_answer(format!("{path}: {e}")))?;
         let mut body = Vec::new();
         (&mut from)
             .take(cap as u64 + 1)
             .read_to_end(&mut body)
             .await
-            .map_err(|e| format!("{path}: {e}"))?;
+            .map_err(|e| Failure::no_answer(format!("{path}: {e}")))?;
         if body.len() > cap {
-            return Err(format!("{path}: the reply is longer than {cap} bytes"));
+            return Err(Failure::failed(format!(
+                "{path}: the reply is longer than {cap} bytes"
+            )));
         }
         Ok(body)
     }
@@ -453,30 +382,44 @@ impl Hosts {
     }
 }
 
-/// One line of `hosts`.
+/// Why a route to `service` was refused: nothing serving a terminal's
+/// address means there is no such terminal; anything else is no answer.
+fn route_failure(path: &str, service: Service, (reason, message): (Refusal, String)) -> Failure {
+    let text = format!("{path}: {reason}: {message}");
+    match (reason, service) {
+        (Refusal::Unreachable, Service::Session(terminal)) => {
+            Failure::not_found(format!("no terminal {terminal} there ({text})"))
+        }
+        _ => Failure::no_answer(text),
+    }
+}
+
+/// One line of `zh host list`.
 pub(crate) fn host_line(alias: &str, fingerprint: &str, route: Option<&Route>) -> String {
     let route = route.map_or_else(|| "-".to_owned(), Route::describe);
     format!("{alias} {fingerprint} {route}\n")
 }
 
-/// `hosts`: every host this machine knows and the route to it now.
-pub fn list(args: &[String], state_dir: &Path) -> ExitCode {
-    if !args.is_empty() {
-        eprintln!("[hosts] hosts takes nothing\n{}", crate::USAGE);
-        return ExitCode::FAILURE;
-    }
-    run("hosts", async {
+/// `zh host list`: every host this machine knows and the route to it now.
+pub fn list(state_dir: &Path) -> Result<Answer, Failure> {
+    block_on(async {
         let hosts = Hosts::all(state_dir).await?;
         let mut text = String::new();
+        let mut listed = Vec::new();
         for (fp, alias) in hosts.routes.hosts() {
             let route = tokio::time::timeout(ROUTE_WAIT, hosts.routes.route(&fp))
                 .await
                 .ok()
                 .flatten();
             text.push_str(&host_line(&alias, &fp, route.as_ref()));
+            listed.push(json!({
+                "alias": alias,
+                "fingerprint": fp,
+                "route": route.as_ref().map(Route::describe),
+            }));
         }
         hosts.shutdown().await;
-        Ok(text)
+        Ok(Answer::new(text, json!(listed)))
     })
 }
 
@@ -484,41 +427,8 @@ pub fn list(args: &[String], state_dir: &Path) -> ExitCode {
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
     fn fp(byte: &str) -> String {
         format!("sha256:{}", byte.repeat(32))
-    }
-
-    #[test]
-    fn host_and_user_stand_anywhere_and_the_rest_are_operands() {
-        let parsed = Args::parse(
-            &args(&[
-                "3", "--host", "work-a", "-la", "--user", "runner", "--rows", "5",
-            ]),
-            &["--rows"],
-        )
-        .unwrap();
-        assert_eq!(
-            parsed.on,
-            Selector {
-                host: Some("work-a".into()),
-                user: Some("runner".into()),
-            }
-        );
-        assert_eq!(parsed.operands, args(&["3", "-la"]));
-        assert_eq!(parsed.flag("--rows"), Some("5"));
-
-        // A flag the command does not take is an operand.
-        let plain = Args::parse(&args(&["--rows", "5"]), &[]).unwrap();
-        assert_eq!(plain.operands, args(&["--rows", "5"]));
-
-        assert!(Args::parse(&args(&["--host"]), &[]).is_err());
-        assert!(Args::parse(&args(&["--host", ""]), &[]).is_err());
-        assert!(Args::parse(&args(&["--user", "a", "--user", "b"]), &[]).is_err());
-        assert!(Args::parse(&args(&["--rows", "1", "--rows", "2"]), &["--rows"]).is_err());
     }
 
     #[test]

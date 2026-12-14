@@ -1,4 +1,4 @@
-// The plan mode of a session `zeughaus-cli plan` started: its system prompt. omp's own plan
+// The plan mode of a session `zh session plan` started: its system prompt. omp's own plan
 // mode is not started there; the plugin enforces the read-only tree and offers `submit_plan`.
 
 /** The system prompt block of a plan session for `repo`, planning ticket `ticket` if given. */
@@ -14,7 +14,7 @@ ${ticketLine}Read-only:
 
 The plan is an execution spec, not a design document: an engineer who knows nothing of this conversation executes it top to bottom without making a single design decision.
 - Title: one \`# \` heading.
-- When the plan also does the work of other tickets of this repository (the ticket's links, the zeughaus MCP tools docs and doc_read), the line \`Includes: #5, #7\` directly under the title (above any Runs on line); those tickets close with this one.
+- When the plan also does the work of other tickets of this repository (the ticket's links, the tools docs and doc_read), the line \`Includes: #5, #7\` directly under the title (above any Runs on line); those tickets close with this one.
 - Work another repository of the CI has to do, or a later ticket of this one, is a section \`## <repo> - <title>\`, optionally ending in a label \`#<label>\`: it becomes a ready ticket in that repository when the plan is approved, and is left out of the plan the master executes. Its \`Depends on:\` / \`Related:\` lines (among its first lines) name \`#self\` (this plan's ticket), \`#<label>\` (another such section), \`#12\` or \`#<repo>-12\`. The section is the whole ticket text there: what is now available, what to change, its checks. submit_plan refuses a section whose references do not resolve.
 - When the work needs particular machines, directly under the title (below any Includes line) the line Runs on: <selector>[; <selector>]: one selector per machine, the first hosts the session and the others are reached over ssh; a selector is comma-separated runner labels such as os=macos or os=windows,arch=amd64; the zeughaus-session block lists the runners and their labels. Omit the line when any runner will do.
 - Context: the literal request, why, and the intended end state, in 2-4 sentences.

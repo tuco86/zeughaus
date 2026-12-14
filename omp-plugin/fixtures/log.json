@@ -1,0 +1,26 @@
+[
+  {
+    "name": "a finished job's lines end in one line break",
+    "log": "1 a\n2 b\n\n",
+    "finished": true,
+    "text": "1 a\n2 b\n"
+  },
+  {
+    "name": "a running job may add more",
+    "log": "1 a",
+    "finished": false,
+    "text": "1 a\n(the job still runs; more output may follow)\n"
+  },
+  {
+    "name": "no lines",
+    "log": "",
+    "finished": true,
+    "text": "\n"
+  },
+  {
+    "name": "carriage returns stay",
+    "log": "1 a\r\n2 b\r\n",
+    "finished": false,
+    "text": "1 a\r\n2 b\r\n(the job still runs; more output may follow)\n"
+  }
+]

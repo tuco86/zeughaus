@@ -15,8 +15,8 @@
 //! * `runner.pem` -- the CI's identity, beside the `endpoint` file with its
 //!   pinned URL. Its fingerprint is what the announced
 //!   `weida://sha256:<fp>@host:port/` URL names.
-//! * `client.pem` -- the identity this user's editor, `zeughaus-cli` and its
-//!   MCP server present to hosts and CIs, created by the first of them that
+//! * `client.pem` -- the identity this user's editor and `zh` present to
+//!   hosts and CIs, created by the first of them that
 //!   needs it. Hosts and CIs pin its fingerprint in their allow tables.
 //!
 //! There is no enrollment protocol: a key reaches an allow table by the hand
@@ -106,7 +106,7 @@ pub fn runner_identity(dir: &Path) -> Result<Identity, String> {
     load_or_create(&dir.join(RUNNER_PEM))
 }
 
-/// The identity this user's editor, `zeughaus-cli` and MCP server present,
+/// The identity this user's editor and `zh` present,
 /// created on first use. Hosts and CIs pin its fingerprint by hand, so a key
 /// made here authenticates exactly where its owner listed it.
 pub fn client_identity(dir: &Path) -> Result<Identity, String> {

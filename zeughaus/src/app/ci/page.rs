@@ -856,8 +856,8 @@ impl App {
     }
 
     /// Signs CI `ci` in to Claude through this machine's browser: runs
-    /// `zeughaus-cli claude login` (the one beside this editor, else the
-    /// one on `PATH`) against that CI, and says how it went as a notice.
+    /// `zh claude login` (the one beside this editor, else the one on
+    /// `PATH`) against that CI, and says how it went as a notice.
     fn claude_sign_in(&mut self, ci: &RunnerKey) -> Task<Message> {
         let Some(client) = self.ci.get(ci) else {
             return Task::none();
@@ -865,27 +865,27 @@ impl App {
         let url = client.endpoint.0.clone();
         let cli = std::env::current_exe()
             .ok()
-            .map(|exe| exe.with_file_name(format!("zeughaus-cli{}", std::env::consts::EXE_SUFFIX)))
+            .map(|exe| exe.with_file_name(format!("zh{}", std::env::consts::EXE_SUFFIX)))
             .filter(|path| path.is_file())
-            .unwrap_or_else(|| "zeughaus-cli".into());
+            .unwrap_or_else(|| "zh".into());
         let state_dir = zeughaus_link::credentials::state_dir();
         let (sender, answer) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
             let output = std::process::Command::new(&cli)
                 .arg("--state-dir")
                 .arg(&state_dir)
-                .args(["claude", "login", "--ci", &url])
+                .args(["--ci", &url, "claude", "login"])
                 .stdin(std::process::Stdio::null())
                 .output();
             let result = match output {
                 Ok(output) if output.status.success() => {
                     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
                 }
+                // `zh` says why on its `error: ` line.
                 Ok(output) => Err(String::from_utf8_lossy(&output.stderr)
                     .lines()
-                    .rfind(|line| !line.trim().is_empty())
-                    .unwrap_or("zeughaus-cli claude login failed")
-                    .trim_start_matches("[claude] ")
+                    .find_map(|line| line.strip_prefix("error: "))
+                    .unwrap_or("zh claude login failed")
                     .to_owned()),
                 Err(e) => Err(format!("cannot run {}: {e}", cli.display())),
             };

@@ -86,7 +86,7 @@
       }
     ],
     "log": "a\nb\r\n",
-    "text": "late: build on tuco-pc image:trixie: running 150 s, 2x its expected 60 s (measured from its last successful runs)\n  tuco-pc: also runs demo#6/build\n  last lines:\n    a\n    b\nthe CI stops it only at its timeout_minutes; to wait on call ci_wait repo=demo number=7 (it answers again at the next multiple) or run `zeughaus-cli ci wait demo 7` in the background; to stop it call ci_cancel repo=demo number=7\n"
+    "text": "late: build on tuco-pc image:trixie: running 150 s, 2x its expected 60 s (measured from its last successful runs)\n  tuco-pc: also runs demo#6/build\n  last lines:\n    a\n    b\nthe CI stops it only at its timeout_minutes; to wait on call ci_wait repo=demo number=7 (it answers again at the next multiple) or run `zh pipeline wait 7 --repo demo` in the background; to stop it call ci_cancel repo=demo number=7\n"
   },
   {
     "name": "the machine runs only this job",
@@ -156,7 +156,7 @@
       }
     ],
     "log": "",
-    "text": "late: build on tuco-pc image:trixie: running 60 s, 1x its expected 60 s (measured from its last successful runs)\n  tuco-pc: runs no other job\n  last lines:\nthe CI stops it only at its timeout_minutes; to wait on call ci_wait repo=demo number=7 (it answers again at the next multiple) or run `zeughaus-cli ci wait demo 7` in the background; to stop it call ci_cancel repo=demo number=7\n"
+    "text": "late: build on tuco-pc image:trixie: running 60 s, 1x its expected 60 s (measured from its last successful runs)\n  tuco-pc: runs no other job\n  last lines:\nthe CI stops it only at its timeout_minutes; to wait on call ci_wait repo=demo number=7 (it answers again at the next multiple) or run `zh pipeline wait 7 --repo demo` in the background; to stop it call ci_cancel repo=demo number=7\n"
   },
   {
     "name": "no machine lists the job",
@@ -219,7 +219,7 @@
       }
     ],
     "log_error": "ci: no output of build",
-    "text": "late: build on tuco-pc image:trixie: running 0 s, 0x its expected 60 s (measured from its last successful runs)\n  machine: not known (the CI lists no machine for it)\n  last lines: not available (ci: no output of build)\nthe CI stops it only at its timeout_minutes; to wait on call ci_wait repo=demo number=7 (it answers again at the next multiple) or run `zeughaus-cli ci wait demo 7` in the background; to stop it call ci_cancel repo=demo number=7\n"
+    "text": "late: build on tuco-pc image:trixie: running 0 s, 0x its expected 60 s (measured from its last successful runs)\n  machine: not known (the CI lists no machine for it)\n  last lines: not available (ci: no output of build)\nthe CI stops it only at its timeout_minutes; to wait on call ci_wait repo=demo number=7 (it answers again at the next multiple) or run `zh pipeline wait 7 --repo demo` in the background; to stop it call ci_cancel repo=demo number=7\n"
   },
   {
     "name": "the machines are not known",
@@ -275,7 +275,7 @@
     "now": 1299,
     "machines_error": "ci: no answer within 30 s",
     "log": "x  \n  y\n\nz",
-    "text": "late: build on tuco-pc image:trixie: running 299 s, 4x its expected 60 s (measured from its last successful runs)\n  machine: not known (ci: no answer within 30 s)\n  last lines:\n    x\n      y\n    \n    z\nthe CI stops it only at its timeout_minutes; to wait on call ci_wait repo=demo number=7 (it answers again at the next multiple) or run `zeughaus-cli ci wait demo 7` in the background; to stop it call ci_cancel repo=demo number=7\n"
+    "text": "late: build on tuco-pc image:trixie: running 299 s, 4x its expected 60 s (measured from its last successful runs)\n  machine: not known (ci: no answer within 30 s)\n  last lines:\n    x\n      y\n    \n    z\nthe CI stops it only at its timeout_minutes; to wait on call ci_wait repo=demo number=7 (it answers again at the next multiple) or run `zh pipeline wait 7 --repo demo` in the background; to stop it call ci_cancel repo=demo number=7\n"
   },
   {
     "name": "no such job",

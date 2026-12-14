@@ -1,0 +1,107 @@
+[
+  {
+    "name": "no pipelines in the repository",
+    "repo": "demo",
+    "channel": "",
+    "pipelines": [],
+    "text": "no pipelines in demo"
+  },
+  {
+    "name": "no pipelines in the channel",
+    "repo": "demo",
+    "channel": "dev",
+    "pipelines": [],
+    "text": "no pipelines in demo/dev"
+  },
+  {
+    "name": "every channel, each line led by its channel",
+    "repo": "demo",
+    "channel": "",
+    "pipelines": [
+      {
+        "repo": "demo",
+        "number": 12,
+        "channel": "nightly",
+        "event": "nightly",
+        "git_ref": "main",
+        "sha": "0123456789abcdef0123456789abcdef01234567",
+        "actor": "nightly",
+        "subject": "ci: keep\n  the  nightly\tshort",
+        "status": "running",
+        "note": "",
+        "created": 1000,
+        "finished": null,
+        "jobs": []
+      },
+      {
+        "repo": "demo",
+        "number": 11,
+        "channel": "dev",
+        "event": "push",
+        "git_ref": "main",
+        "sha": "abc",
+        "actor": "",
+        "subject": "",
+        "status": "succeeded",
+        "note": "",
+        "created": 900,
+        "finished": 960,
+        "jobs": []
+      },
+      {
+        "repo": "demo",
+        "number": 10,
+        "channel": "dev",
+        "event": "manual",
+        "git_ref": "main",
+        "sha": null,
+        "actor": "hannes@tuco-pc",
+        "subject": "working tree",
+        "status": "failed",
+        "note": "one job failed",
+        "created": 800,
+        "finished": 870,
+        "jobs": []
+      }
+    ],
+    "text": "nightly #12 running nightly main 0123456 ci: keep the nightly short (nightly)\ndev #11 succeeded push main abc\ndev #10 failed manual main - working tree (hannes@tuco-pc)\n"
+  },
+  {
+    "name": "one channel's lines",
+    "repo": "demo",
+    "channel": "release",
+    "pipelines": [
+      {
+        "repo": "demo",
+        "number": 9,
+        "channel": "release",
+        "event": "tag",
+        "git_ref": "v0.3.0",
+        "sha": "fedcba9876543210fedcba9876543210fedcba98",
+        "actor": "hannes",
+        "subject": "release 0.3.0",
+        "status": "succeeded",
+        "note": "",
+        "created": 700,
+        "finished": 760,
+        "jobs": []
+      },
+      {
+        "repo": "demo",
+        "number": 8,
+        "channel": "release",
+        "event": "tag",
+        "git_ref": "v0.2.0",
+        "sha": "",
+        "actor": "",
+        "subject": "   ",
+        "status": "cancelled",
+        "note": "",
+        "created": 600,
+        "finished": 610,
+        "jobs": []
+      }
+    ],
+    "text": "#9 succeeded tag v0.3.0 fedcba9 release 0.3.0 (hannes)\n#8 cancelled tag v0.2.0 -\n"
+  }
+]

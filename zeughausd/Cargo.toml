@@ -78,6 +78,9 @@ zeughaus-blobs.workspace = true
 zeughaus-update.workspace = true
 # A blob's content address in an artifact error.
 hex = "0.4"
+# The command line: `serve`, `install`, `update`, `version` and the hidden
+# `worker` and `shim` the daemon starts.
+clap.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The restart signal's handler and the `timeout` subcommand's process groups.

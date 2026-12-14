@@ -99,6 +99,9 @@ iced_tabs = { path = "iced_tabs", version = "0.3.0-dev" }
 zeughaus-theme = { path = "zeughaus-theme", version = "0.3.0-dev" }
 iced_palette = "0.1.1"
 
+# The command lines of zh, zeughausd and zeughaus-ci: help on every command
+# and one shape of usage error.
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 toml = "1.1"
