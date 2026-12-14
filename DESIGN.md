@@ -1957,11 +1957,10 @@ platform whose build broke. Every command runs as a step that prints
 `== <command>: <s> s` (`step` in `build.sh`, `Run` in `windows.ps1`), which
 `ci_timing` reads. The toolchain is pinned in `rust-toolchain.toml` and the
 image's `FROM` tag, so all places build with one compiler. The jobs of a
-platform share their place and so their workspace. weida is a crates.io
-release pinned exactly in the root `Cargo.toml` (`=0.1.0-alpha.21`): cargo
-fetches it into the workspace's cargo home and no job needs a secret for it.
-kraxn is pinned the same way, to one commit (`rev`) of its public GitHub
-mirror, which cargo fetches into the cargo home without a secret.
+platform share their place and so their workspace. weida and kraxn are
+pinned in the root `Cargo.toml` to one commit (`rev`) of their public GitHub
+mirrors (weida until its 0.1.0-alpha.22 is on crates.io), which cargo fetches
+into the workspace's cargo home without a secret.
 
 |platform|build job and check job|where (`[platforms]` of the production `ci.toml`)|
 |---|---|---|

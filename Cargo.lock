@@ -2210,7 +2210,7 @@ dependencies = [
 [[package]]
 name = "iced_kraxn"
 version = "0.1.0"
-source = "git+https://github.com/tuco86/kraxn.git?rev=ba654b648d4898f0461ca2b1f8a59aad89e1069b#ba654b648d4898f0461ca2b1f8a59aad89e1069b"
+source = "git+https://github.com/tuco86/kraxn.git?rev=d0a83dff56c0b28d7ff10b20c24a133b587e660a#d0a83dff56c0b28d7ff10b20c24a133b587e660a"
 dependencies = [
  "alacritty_terminal",
  "bytemuck",
@@ -2711,7 +2711,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 [[package]]
 name = "kraxn"
 version = "0.1.0"
-source = "git+https://github.com/tuco86/kraxn.git?rev=ba654b648d4898f0461ca2b1f8a59aad89e1069b#ba654b648d4898f0461ca2b1f8a59aad89e1069b"
+source = "git+https://github.com/tuco86/kraxn.git?rev=d0a83dff56c0b28d7ff10b20c24a133b587e660a#d0a83dff56c0b28d7ff10b20c24a133b587e660a"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -2731,7 +2731,7 @@ dependencies = [
 [[package]]
 name = "kraxn-fs"
 version = "0.1.0"
-source = "git+https://github.com/tuco86/kraxn.git?rev=ba654b648d4898f0461ca2b1f8a59aad89e1069b#ba654b648d4898f0461ca2b1f8a59aad89e1069b"
+source = "git+https://github.com/tuco86/kraxn.git?rev=d0a83dff56c0b28d7ff10b20c24a133b587e660a#d0a83dff56c0b28d7ff10b20c24a133b587e660a"
 dependencies = [
  "kraxn",
 ]
@@ -2739,7 +2739,7 @@ dependencies = [
 [[package]]
 name = "kraxn-weida"
 version = "0.1.0"
-source = "git+https://github.com/tuco86/kraxn.git?rev=ba654b648d4898f0461ca2b1f8a59aad89e1069b#ba654b648d4898f0461ca2b1f8a59aad89e1069b"
+source = "git+https://github.com/tuco86/kraxn.git?rev=d0a83dff56c0b28d7ff10b20c24a133b587e660a#d0a83dff56c0b28d7ff10b20c24a133b587e660a"
 dependencies = [
  "kraxn",
  "postcard",
@@ -6087,9 +6087,8 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "weida"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "511a3036784618c3e2d93d20fab95e8211ecf8193e8b3967722e138cea274586"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -6111,15 +6110,13 @@ dependencies = [
 
 [[package]]
 name = "weida-core"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa072e0a1941653ba82b97a4e1ed169aecfd3b0eb47c0eefe360ad15ea79f418"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 
 [[package]]
 name = "weida-http"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24aa0fa94fba1cd99b059f911739e950d4db1feb07c138b33c22d2610d45cb47"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "bytes",
  "rustls",
@@ -6133,15 +6130,13 @@ dependencies = [
 
 [[package]]
 name = "weida-http-codec"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0646aa3dfd809a405ed58a454b555da352b9601721600e693d293edcb4aff5da"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 
 [[package]]
 name = "weida-openbao"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f336c11c91b7b2dfade88f78b9aedec81734a3b724bdbf599607f031d68a804"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "rcgen",
  "rustls",
@@ -6158,9 +6153,8 @@ dependencies = [
 
 [[package]]
 name = "weida-protocol"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cd80ba3b84b9508a2b7547f2102245b06db688195f8c42c196c89571613e59f"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "minicbor",
  "weida-core",
@@ -6168,9 +6162,8 @@ dependencies = [
 
 [[package]]
 name = "weida-runtime"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a20697c7abed36bea9292271d30a88bf81e55a5b18d26a923ada97aff460ecdc"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "nix 0.32.0",
  "tokio",
@@ -6180,9 +6173,8 @@ dependencies = [
 
 [[package]]
 name = "weida-winpipe"
-version = "0.1.0-alpha.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3b4bca29a0250cc604b8b4d4cec213d959a7c5845f6f0491e70967a5ee1fa9"
+version = "0.1.0-alpha.22-dev"
+source = "git+https://github.com/tuco86/weida.git?rev=60c146671b08732038d7dac4179f77f2afa1c525#60c146671b08732038d7dac4179f77f2afa1c525"
 dependencies = [
  "tokio",
  "windows-sys 0.61.2",

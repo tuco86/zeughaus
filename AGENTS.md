@@ -51,8 +51,10 @@ sim/                   # podman simulation of the stack: hosts behind NAT, a CI 
 omp-plugin/            # the zeughaus-ci omp plugin (skill + extension), published as the npm package @tuco86/zeughaus-omp; it asks the CI over the npm package weida (npmjs.org); fixtures/ holds the texts it shares with zeughaus-cli
 ```
 
-weida (the QUIC transport) is a crates.io release pinned exactly in the root
-`Cargo.toml` (`=0.1.0-alpha.21`); a newer weida is a change of that pin.
+weida (the QUIC transport) is pinned in the root `Cargo.toml` to one commit
+(`rev`) of its public GitHub mirror `tuco86/weida` until weida publishes
+0.1.0-alpha.22, then exactly to that crates.io release; kraxn-weida pins the
+same weida, so a newer weida is a change of both.
 kraxn (`kraxn`, `kraxn-fs`, `kraxn-weida`, `iced_kraxn`: terminal
 recording, its stores, sessions over weida and the terminal widget) is a git
 dependency on its public GitHub mirror `tuco86/kraxn`, pinned to one commit

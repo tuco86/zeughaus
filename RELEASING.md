@@ -32,8 +32,11 @@ file:
 cargo update --workspace
 ```
 
-`weida` and `weida-openbao` are crates.io releases pinned exactly
-(`=0.1.0-alpha.21`). The kraxn crates (`kraxn`, `kraxn-fs`, `kraxn-weida`,
+`weida` and `weida-openbao` are git dependencies on one commit of
+`tuco86/weida` without a version until weida publishes 0.1.0-alpha.22: a
+zeughaus release first pins them exactly to that crates.io release (and
+kraxn's release does the same), since crates.io takes no git dependency
+without a version. The kraxn crates (`kraxn`, `kraxn-fs`, `kraxn-weida`,
 `iced_kraxn`) are git dependencies on one commit of `tuco86/kraxn` with the
 version `0.1.0`; crates.io strips the `git` and `rev`, so a zeughaus release
 needs that kraxn version on crates.io first, and the published crates

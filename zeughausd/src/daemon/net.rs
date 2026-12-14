@@ -19,7 +19,7 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 
-use weida::{Fingerprint, Identity, Listener, ServerTls, Trust};
+use weida::{Fingerprint, Identity, Listener, LocalClients, ServerTls, Trust};
 use zeughaus_route::client::LocalInfo;
 
 use super::config::Config;
@@ -55,6 +55,13 @@ pub fn bind_local(
     user: &str,
     service: &str,
 ) -> Result<(Box<dyn std::any::Any + Send>, String), String> {
+    // A root daemon or service is reached by every user's processes and
+    // clients; the kernel says who each one is.
+    let clients = if root {
+        LocalClients::AllAccounts
+    } else {
+        LocalClients::Owner
+    };
     #[cfg(unix)]
     {
         let _ = (user, service);
@@ -68,13 +75,8 @@ pub fn bind_local(
             state_dir.join("sock")
         };
         let binding = listener
-            .bind_unix(&path)
+            .bind_unix_with(&path, &clients)
             .map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
-        if root {
-            // Every user's processes and clients reach the daemon here; the
-            // kernel says who each one is.
-            set_mode(&path, 0o666)?;
-        }
         Ok((Box::new(binding), unix_url(&path)))
     }
     #[cfg(windows)]
@@ -85,7 +87,7 @@ pub fn bind_local(
             user_pipe(user, state_dir)
         };
         let binding = listener
-            .bind_pipe(&name)
+            .bind_pipe_with(&name, &clients)
             .map_err(|e| format!("cannot bind the pipe {name}: {e}"))?;
         Ok((Box::new(binding), format!("weida+pipe://{name}/")))
     }

@@ -57,19 +57,22 @@ zeughaus-link = { path = "zeughaus-link", version = "0.3.0-dev" }
 # Routed exchanges: parked backends, the front that forwards to them, and the
 # route a client takes to a host.
 zeughaus-route = { path = "zeughaus-route", version = "0.3.0-dev" }
-# The QUIC transport from crates.io, pinned exactly: breaking changes are
-# allowed inside weida's 0.x, and kraxn-weida pins the same release.
-weida = "=0.1.0-alpha.21"
-# Redeems the CI's wrapped secret hand-off of a job. Same release as `weida`.
-weida-openbao = "=0.1.0-alpha.21"
+# The QUIC transport, pinned to one commit of weida's public GitHub mirror
+# until weida publishes it (0.1.0-alpha.22): the first with local bindings
+# other accounts may open (`LocalClients`), which the Windows service's pipe
+# needs. kraxn-weida pins the same commit from the same URL, so cargo builds
+# one weida. Back to an exact crates.io version with that release.
+weida = { git = "https://github.com/tuco86/weida.git", rev = "60c146671b08732038d7dac4179f77f2afa1c525" }
+# Redeems the CI's wrapped secret hand-off of a job. Same commit as `weida`.
+weida-openbao = { git = "https://github.com/tuco86/weida.git", rev = "60c146671b08732038d7dac4179f77f2afa1c525" }
 # Terminal recording: a PTY's output as compacted endless rows with exact
 # restore, replicas, and sessions served over weida. Pinned to one commit of
 # kraxn's public GitHub mirror, so every build fetches the same sources
 # without credentials; a newer kraxn is a change of `rev`.
-kraxn = { git = "https://github.com/tuco86/kraxn.git", rev = "ba654b648d4898f0461ca2b1f8a59aad89e1069b", version = "0.1.0" }
-kraxn-fs = { git = "https://github.com/tuco86/kraxn.git", rev = "ba654b648d4898f0461ca2b1f8a59aad89e1069b", version = "0.1.0" }
-kraxn-weida = { git = "https://github.com/tuco86/kraxn.git", rev = "ba654b648d4898f0461ca2b1f8a59aad89e1069b", version = "0.1.0" }
-iced_kraxn = { git = "https://github.com/tuco86/kraxn.git", rev = "ba654b648d4898f0461ca2b1f8a59aad89e1069b", version = "0.1.0" }
+kraxn = { git = "https://github.com/tuco86/kraxn.git", rev = "d0a83dff56c0b28d7ff10b20c24a133b587e660a", version = "0.1.0" }
+kraxn-fs = { git = "https://github.com/tuco86/kraxn.git", rev = "d0a83dff56c0b28d7ff10b20c24a133b587e660a", version = "0.1.0" }
+kraxn-weida = { git = "https://github.com/tuco86/kraxn.git", rev = "d0a83dff56c0b28d7ff10b20c24a133b587e660a", version = "0.1.0" }
+iced_kraxn = { git = "https://github.com/tuco86/kraxn.git", rev = "d0a83dff56c0b28d7ff10b20c24a133b587e660a", version = "0.1.0" }
 # Artifact files by content: manifests, the CI's store, the runners' caches.
 zeughaus-blobs = { path = "zeughaus-blobs", version = "0.3.0-dev" }
 # The self-updater both binaries that follow a release channel share: the
