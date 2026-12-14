@@ -137,24 +137,27 @@ daemon to one of its CIs. The latter is the upward relay a worker's
 the host key and writes `Via { major, user }` first.
 
 **Who may** (`daemon/authorize.rs`, one pure function). On the local socket
-the kernel proves the caller's uid: a process of the host controls its own
-user's services, reaches no other user's, and alone reaches the local API
-under `/daemon/` (section 9). A client key on the QUIC listener gets what
-its `allow` entry for that user says. A CI that forwards a client key is
-believed only when it is a configured CI, and the key then gets what its
-`allow` entry says; the CI itself may copy and list the terminals' logs
+or pipe the kernel proves the caller (its uid, on Windows its SID), which
+the daemon maps to a user it serves or refuses: a process of the host
+controls its own user's services, reaches no other user's, and alone
+reaches the local API under `/daemon/` (section 9). A client key on the
+QUIC listener gets what its `allow` entry for that user says. A CI that
+forwards a client key is believed only when it is a configured CI, and the
+key then gets what its `allow` entry says; the CI itself may copy and list
+the terminals' logs
 (`/kraxn/replicate`, `/kraxn/catalog` of a `Service::Session`) of the users
 its `[[ci]]` entry names, with view access, and nothing else. An `Open` that
-names no user goes to the caller's own: the uid's user on the socket, else
-the one user its key's `allow` entries reach. A park is taken only on the
-local socket and only as what its uid may be: a served user's worker, or the
+names no user goes to the caller's own: the local caller's user, else the
+one user its key's `allow` entries reach. A park is taken only on the local
+socket and only as what its user may be: a served user's worker, or the
 shim of a terminal of that user the daemon knows. The QUIC listener admits
 only pinned keys, every `allow` key and every configured CI, and refuses to
 bind a reachable address with nobody pinned.
 
 **Route choice** (`zeughaus_route::client::Routes`, the editor's and
 `zeughaus-cli`'s). A host's own socket when it is this machine (its
-`local.json`: `/var/lib/zeughausd/local.json`, else
+`local.json`: `/var/lib/zeughausd/local.json`, on Windows
+`%ProgramData%\zeughausd\local.json`, else
 `<state-dir>/zeughausd/local.json`), else a direct dial of the `remotes`
 URLs that name its key and of the addresses it announced (the first that
 connects within 1 s wins), else the first CI it is online at. While a host
