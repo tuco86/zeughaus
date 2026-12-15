@@ -163,10 +163,12 @@ foreach ($user in $Users) {
 $state = Join-Path $Root 'state'
 [Environment]::SetEnvironmentVariable('ZEUGHAUS_STATE_DIR', $state, 'User')
 # Its maintenance tasks are the release's, which every update refreshes in
-# the service's share\.
+# the service's share\. Before the first install the target does not exist
+# yet, which New-Item refuses and mklink does not.
 $maintain = Join-Path $state 'maintain.toml'
 Remove-Item -Force $maintain -ErrorAction SilentlyContinue
-New-Item -ItemType SymbolicLink -Path $maintain -Target (Join-Path $service 'share\maintain.toml') | Out-Null
+& cmd /c mklink $maintain (Join-Path $service 'share\maintain.toml') | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "mklink $maintain exited $LASTEXITCODE" }
 
 # zh and the editor for every account's shells.
 $programs = Join-Path $env:ProgramFiles 'zeughaus'
