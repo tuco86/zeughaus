@@ -5628,6 +5628,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -7435,6 +7436,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "toml_edit",
  "weida",
  "weida-openbao",
  "windows-service",

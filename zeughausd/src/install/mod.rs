@@ -46,6 +46,9 @@ use std::process::Command;
 use zeughaus_update::Product;
 use zeughaus_update::host::{self, FileStep, InstallConfig};
 
+#[cfg(unix)]
+mod legacy;
+
 /// The systemd unit of the system and the desktop profile.
 const UNIT: &str = "zeughausd.service";
 
@@ -430,6 +433,12 @@ fn install(request: &Request, state_dir: &Path, from: &Path, env: &Env) -> Resul
         Profile::Desktop | Profile::Macos => Vec::new(),
     };
     let build = host::release_build(from, Product::Daemon)?;
+    // Before the new service starts: the old runner lets go of its port and
+    // its state first.
+    #[cfg(unix)]
+    for line in legacy::retire(&dirs, &users) {
+        eprintln!("{line}");
+    }
 
     if profile == Profile::Windows {
         // The service's own directory, before anything is written into it.

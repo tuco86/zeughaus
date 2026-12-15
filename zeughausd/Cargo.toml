@@ -69,6 +69,8 @@ tokio = { version = "1", features = [
 ] }
 # `enlist.toml`: the CI this runner enlists into and the machines it offers.
 toml.workspace = true
+# An old runner's `enlist.toml`, rewritten for the worker with its comments.
+toml_edit.workspace = true
 # The basic-auth header a mirror fetch presents.
 base64 = "0.23"
 # Artifact sets leave and enter the runner by content: manifests, the blob
