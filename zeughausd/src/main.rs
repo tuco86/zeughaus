@@ -25,6 +25,7 @@ mod jobs;
 mod local;
 mod maintain;
 mod parked;
+#[cfg(unix)]
 mod proc;
 #[cfg(unix)]
 mod projects;

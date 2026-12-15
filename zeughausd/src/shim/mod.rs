@@ -34,6 +34,7 @@ use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, nativ
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use weida::{Fingerprint, PeerIdentity, Runtime, RuntimeConfig, Trust};
+use zeughaus_link::ActivityKind;
 use zeughaus_link::daemon::{
     DAEMON_SHIM_SPEC_PATH, EXIT_ANNOTATION, RunExit, ShimSpec, ShimSpecRequest,
     SizePolicy as Sizing,
@@ -124,14 +125,34 @@ async fn run(terminal: u64, address: &str) -> Result<(), (u8, String)> {
         .call(DAEMON_SHIM_SPEC_PATH, &ShimSpecRequest { terminal })
         .await
         .map_err(|e| (2, e))?;
-    let child = spawn(&spec).map_err(|e| (1, e))?;
-    let shim = Shim::new(&runtime, &spec).map_err(|e| (1, e))?;
+    let minted = secrets::mint(&spec).await;
+    let child = match spawn(&spec, &minted.env) {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(token) = minted.token {
+                token.end().await;
+            }
+            return Err((1, e));
+        }
+    };
+    let mut shim = match Shim::new(&runtime, &spec, &minted.masks) {
+        Ok(shim) => shim,
+        Err(e) => {
+            if let Some(token) = minted.token {
+                token.end().await;
+            }
+            return Err((1, e));
+        }
+    };
+    shim.token = minted.token;
     let parking = runtime.requester(Trust::by_address());
     let park_url = daemon.park_url();
-    parking
-        .connect(&park_url)
-        .await
-        .map_err(|e| (1, format!("cannot park at the daemon: {e}")))?;
+    if let Err(e) = parking.connect(&park_url).await {
+        if let Some(token) = shim.token.take() {
+            token.end().await;
+        }
+        return Err((1, format!("cannot park at the daemon: {e}")));
+    }
     let (close_tx, close_rx) = mpsc::unbounded_channel();
     let _parked = {
         let server = Arc::clone(&shim.server);
@@ -177,8 +198,8 @@ fn pty_size(dims: Dimensions) -> PtySize {
 }
 
 /// Starts the spec's program on a PTY, with the locale, the environment,
-/// the secret documents and the terminal's own variables.
-fn spawn(spec: &ShimSpec) -> Result<Spawned, String> {
+/// the OpenBao variables and the terminal's own variables.
+fn spawn(spec: &ShimSpec, secret_env: &[(String, String)]) -> Result<Spawned, String> {
     let request = &spec.spawn;
     let dims = Dimensions {
         cols: request.cols.max(1),
@@ -206,20 +227,7 @@ fn spawn(spec: &ShimSpec) -> Result<Spawned, String> {
     // environment so a request can still override them.
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
-    let mut env = request.env.clone();
-    let documents = secrets::documents(&request.secrets);
-    if !documents.is_empty() {
-        match secrets::fetch(&documents) {
-            Ok(fetched) => {
-                let set = env.clone();
-                secrets::merge(&mut env, &documents, &fetched, |name| {
-                    set.iter().any(|(key, _)| key == name) || std::env::var_os(name).is_some()
-                });
-            }
-            Err(e) => eprintln!("[shim] zeughaus secrets not merged: {e}"),
-        }
-    }
-    for (key, value) in &env {
+    for (key, value) in request.env.iter().chain(secret_env) {
         command.env(key, value);
     }
     command.env("ZEUGHAUS_TERMINAL", spec.terminal.to_string());
@@ -254,14 +262,22 @@ fn spawn(spec: &ShimSpec) -> Result<Spawned, String> {
     })
 }
 
-fn home_dir() -> Option<String> {
+pub(super) fn home_dir() -> Option<String> {
     std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok()
 }
 
-fn user_name() -> String {
+pub(super) fn user_name() -> String {
     ["USER", "LOGNAME", "USERNAME"]
         .iter()
         .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_default()
+}
+
+/// A terminal kind as the log's annotation and the token's metadata name it.
+fn kind_name(kind: ActivityKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default()
 }
 
@@ -276,10 +292,12 @@ struct Shim {
     archive: Option<Fingerprint>,
     bound: u64,
     label: String,
+    /// The terminal's OpenBao token, revoked once its program ended.
+    token: Option<secrets::TerminalToken>,
 }
 
 impl Shim {
-    fn new(runtime: &Runtime, spec: &ShimSpec) -> Result<Shim, String> {
+    fn new(runtime: &Runtime, spec: &ShimSpec, masks: &[String]) -> Result<Shim, String> {
         let request = &spec.spawn;
         let dims = Dimensions {
             cols: request.cols.max(1),
@@ -292,10 +310,7 @@ impl Shim {
         let mut recorder =
             Recorder::create(MemStore::default(), LogId(spec.log), dims, now, options)
                 .map_err(|e| format!("cannot record: {e}"))?;
-        let kind = serde_json::to_value(request.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
+        let kind = kind_name(request.kind);
         let command = std::iter::once(request.program.as_str())
             .chain(request.args.iter().map(String::as_str))
             .collect::<Vec<_>>()
@@ -333,7 +348,7 @@ impl Shim {
             recorder,
             server,
             session,
-            masker: Masker::new(&request.masks),
+            masker: Masker::new(request.masks.iter().chain(masks)),
             bound: if archive.is_some() {
                 ARCHIVED_HISTORY_ROWS
             } else {
@@ -341,6 +356,7 @@ impl Shim {
             },
             archive,
             label: request.label.clone(),
+            token: None,
         })
     }
 
@@ -511,6 +527,9 @@ impl Shim {
                     self.output(&bytes, &pty);
                 }
                 self.finish(RunExit { code, killed }, &pty);
+                if let Some(token) = self.token.take() {
+                    token.end().await;
+                }
                 finished = true;
                 if close_requested {
                     if self.archive.is_none() {
