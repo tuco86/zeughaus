@@ -262,7 +262,7 @@ start, and the service manager starts it again.
 | `zeughaus-cli` | the command line `zh`: a person's and a script's commands on hosts, terminals, workers, the CI, its tickets, claims and asks, the agent sessions and work shells, release bundles | native |
 | `zeughaus-ci` | the CI service: pipelines, scheduler, webhook intake, runner registry, the router to hosts, the archive of logs; executes nothing | native |
 | `zeughaus-blobs` | artifact sets by content: manifests by BLAKE3 root, the CI's compressed store, the workers' raw caches | native |
-| `zeughaus-update` | the self-updater of `zeughausd` and `zeughaus-ci`, and the helpers of the install profiles | native |
+| `zeughaus-update` | the self-updater of `zeughausd` and `zeughaus-ci`, the editor's staged builds, and the helpers of the install profiles | native |
 | `zeughaus` | the editor | native + wasm32 |
 | `iced_tabs` | the tab tree the workspace shell uses: sections, one level of groups, drop targets and markers | yes |
 | `zeughaus-theme` | the editor's theme: an `iced::Theme` paired with a terminal colour scheme, the catalogs of every widget the editor draws (`iced_kraxn`'s with the `terminal` feature), the bundled pack, the WezTerm scheme parser | yes |
@@ -778,15 +778,15 @@ results keyed by (pin, tier, sequence).
 | hosts to reach | this machine's daemon by its `local.json` (`/var/lib/zeughausd/local.json` or on Windows `%ProgramData%\zeughausd\local.json`, else `<state-dir>/zeughausd/local.json`), direct daemon URLs in `remotes = ["weida://..."]` and CIs in `ci = [..]` of `<state-dir>/zeughaus.toml`, and the hosts the CIs list; the editor re-reads the files when they change. A graph lives on the worker it was created on and in that user's `<state-dir>/graphs/<id>.zgh` |
 | a host's daemon | `zeughausd serve [--state-dir D] [--config F] [--service NAME]`; its state directory is `/var/lib/zeughausd` as root, `%ProgramData%\<NAME>` as the Windows service `NAME`, else `<state-dir>/zeughausd`, and holds `zeughausd.toml` (section 1), `host.pem`, `local.json`, `zeughausd.lock`, a user daemon's `sock`, the Windows service's `zeughausd.log` and `share\maintain.toml`, and per user `users/<user>/workspace.json` |
 | credentials | `<state-dir>` is `ZEUGHAUS_STATE_DIR`, else `$XDG_STATE_HOME/zeughaus`, else `~/.local/state/zeughaus` (`%LOCALAPPDATA%\zeughaus\state` on Windows; a root daemon takes a user's from the user's home, the Windows service from the environment of the user's logon). `client.pem` there is what the user's editor, `zh` and the omp plugin's CI tools present: a host lets it in through `[[allow]]`, a CI through its certificate under the CI's `clients/` |
-| editor preferences | `<state-dir>/editor.toml` (`theme`, `tabs`), written by the editor when they change; `<state-dir>/themes/*.toml` are WezTerm colour schemes offered as themes by file name |
+| editor preferences | `<state-dir>/editor.toml` (`theme`, `tabs`, `projects`, and `channel`, the release channel the editor updates itself from, `dev` when absent), written by the editor when they change; `<state-dir>/themes/*.toml` are WezTerm colour schemes offered as themes by file name |
 | capture backend | the portal is used when `WAYLAND_DISPLAY` is set |
 | paths inside nodes | `db.database` `path` and `record.writer` `dir` are settings, resolved against the worker's working directory |
 | LLM endpoint | the `base_url` setting on each conversation node (default `http://localhost:1234/v1`) |
 | runs | `<state-dir>/runs/<run-id>/` holds `activity.json` (the run's terminal, start, `cwd` and artifact globs), `exit` and `artifacts/` of every job run the worker executed; `zeughausd worker --keep-runs <n>` (default 50) is how many successful runs stay, pruned when a run starts; failed runs and runs without an exit record are never pruned |
 | terminals | in memory: a terminal's log lives in its shim until the shim ends; `<daemon state>/users/<user>/workspace.json` names the terminals a restarted daemon waits for |
-| editor restart | `SIGUSR1` writes `<state-dir>/restore-<pid>.json` (window size and maximized state, active tab, focused pane and collapsed sections and groups by host, cameras, node sizes, selection, an open palette with its input, a rename in progress, terminal scroll-back, nested views open in a section without a host, the scratch document without a host) and `exec`s the editor, which reads and deletes it through `ZEUGHAUS_RESTORE`. The window's position is not restored: a Wayland client can neither read nor set it |
+| editor restart | `SIGUSR1` (Unix) and the "Restart now" of a staged build's notice write `<state-dir>/restore-<pid>.json` (window size and maximized state, active tab, focused pane and collapsed sections and groups by host, cameras, node sizes, selection, an open palette with its input, a rename in progress, terminal scroll-back, nested views open in a section without a host, the scratch document without a host) and start the editor again, the staged build for the notice and the binary it was started from for `SIGUSR1`: by `exec`, on Windows as a new process while the old one ends. The new one reads and deletes the file through `ZEUGHAUS_RESTORE`. The window's position is not restored: a Wayland client can neither read nor set it |
 | deployment | A host is bootstrapped once by `deploy/bootstrap.sh <profile>` (or a `deploy/setup-*.sh` that ends in it) and then updates itself (section 14, **Releases and the updater**). The `system` profile (`zeughausd install system`, as root) puts the binaries in `/usr/local/bin`, the unit `/etc/systemd/system/zeughausd.service` (`reload` is `SIGUSR1`; `KillMode=process`; `RuntimeDirectory=zeughausd`, kept across restarts, holds the socket) and linger for every mapped user, whose worker and shims run in that user's systemd manager. The `desktop` profile puts them in `~/.cargo/bin` and the systemd user unit `zeughausd` (`KillMode=process`: the worker and the shims outlive the daemon's process). Both write `net.doodleshnookie.Zeughaus.desktop` with its icon (under `~/.local/share` or `/usr/local/share`), which is how a Wayland compositor shows the editor's icon |
-| self-update | `update.toml` (`channel`, optional `url`) in the daemon's or the CI's state directory turns its updater on (section 14, **Releases and the updater**); every host has one, on `dev`. It works in `<state-dir>/updates/<build>/` and keeps its trial state in `<state-dir>/updates/state.json`; `install.toml` (`profile`, `bin_dir`) says which files of the release's `share/` it rewrites for a new build. Without `update.toml` nothing is checked or fetched |
+| self-update | `update.toml` (`channel`) in the daemon's or the CI's state directory turns its updater on (section 14, **Releases and the updater**); every host has one, on `dev`. A daemon follows the channel at the first `[[ci]]` of its `zeughausd.toml`, the CI on its own release shelf. It works in `<state-dir>/updates/<build>/` and keeps its trial state in `<state-dir>/updates/state.json`; `install.toml` (`profile`, `bin_dir`) says which files of the release's `share/` it rewrites for a new build. Without `update.toml` nothing is checked or fetched. The editor follows the `channel` of `editor.toml` at the first `ci` of `zeughaus.toml` and stages its builds under `zeughaus/app` of `$XDG_DATA_HOME` (else `~/.local/share`; `%LOCALAPPDATA%\zeughaus\app` on Windows; macOS replaces the app) |
 | maintenance | `<state-dir>/maintain.toml` (`[[task]]`: `name`, `command` argv, `every_minutes`, `timeout_minutes`, default 30) lists tasks the worker runs itself (section 13, **Maintenance**); `<state-dir>/maintain/<name>.json` records each one's last start. Without the file nothing runs |
 
 ## 12. Testing strategy
@@ -1976,9 +1976,10 @@ cannot include files outside its directory. The build number
 rebuild every unit that read it in the shared workspace. The binary carries
 a 20-digit slot of zeros instead (`BUILD_SLOT` in
 `zeughaus-update/src/manifest.rs`), and the build job writes the number into
-the staged copies with `zh release stamp <n> <file>...`
-(`stamp_build` in `build.sh`, which signs them again on macOS and checks
-that each answers `version` with the number). A binary nobody stamped has
+the staged copies, the editor's too, with `zh release stamp <n> <file>...`
+(`stamp_build` in `build.sh`, which signs them again on macOS, the
+`Zeughaus.app` bundle last, and checks that each answers `version` with the
+number). A binary nobody stamped has
 build 0. Per platform one check job, `check-<platform>`, `needs` the build
 job, so it runs in the workspace the build left, at the same place: it runs
 `cargo clippy --workspace --all-targets -- -D warnings`, the tests (`cargo
@@ -2044,6 +2045,27 @@ characters, the Ed25519 seed from `zh release keygen`) and
 `ZEUGHAUS_GITHUB_TOKEN`. `publish.sh` reaches GitHub through a header file,
 never through argv.
 
+**Channel releases** are what the CI keeps of a job with `publish = true` in
+its header: once such a job succeeded in a pipeline that is not a manual run,
+the scheduler holds it active, the artifact service takes its output set from
+the producing runner (as for any consumer), links or copies its blobs into the
+release store and records the set on the release shelf
+(`zeughaus-ci/src/shelf.rs`, `ci/release/{blobs,sets}`, `<repo>.<pipeline>.<channel>.set`,
+the two newest per channel), and only then the job ends, its note ending in
+`published <channel> build <n>`; a set that cannot be stored fails it with
+`publish failed: <why>`, and a job that left no output fails too. A restart
+that loses a publish in flight hears the run's end again at the runner's next
+hello and publishes again. Every job sees its pipeline's channel as
+`CI_CHANNEL`. The CI never looks inside a release; the build is the pipeline
+number. `/releases` serves them to hosts and editors over weida
+(`zeughaus_link::release`: `Latest` names a channel's newest build, `Files`
+sends files of one build as a state download does), and `serve --https
+<addr>` over HTTPS under the CI's own weida identity, whose key a client pins
+(`GET /releases/<repo>/<channel>/latest` and
+`/releases/<repo>/<channel>/<n>/<file>`; 404 with one line naming what is
+missing). On sadala that is `10.8.0.1:7445`, and `ci/release` is a link into
+the Storage Box like the artifact store.
+
 **What a daemon or CI trusts** is its own binary: the public key that signs
 releases is compiled in (`TRUSTED_KEYS` in `zeughaus-update/src/manifest.rs`),
 so a server that answers cannot make a host install anything the CI's key did
@@ -2051,51 +2073,51 @@ not sign. The signature is over the manifest, which binds the build number,
 the channel and the size and SHA-256 of every archive; an old release served
 as a new one, another channel's and a tampered archive are refused. The one
 download that is not signature-checked is `deploy/bootstrap.sh`'s first
-one, which trusts HTTPS to the update host and the archive's `SHA256SUMS`
-line.
+one, which pins the key of the CI's HTTPS listener (`--pin`, the
+fingerprint of its endpoint file) and checks the archive against its
+`SHA256SUMS` line.
 
 **The updater** (the `zeughaus-update` crate, which `zeughausd` and
 `zeughaus-ci` both use; `Product::Daemon` or `Product::Ci`) starts with the
-process when `<state-dir>/update.toml` exists. Its keys are `channel` and
-`url` (default `https://zeughaus.doodleshnookie.net/updates`); an unknown key
-or a malformed file is logged as `[update] <path>: <error>` and means no
-updater. One thread waits 10 s, then looks every 60 s at
-`<url>/<channel>/latest` with `curl` (Windows 10 ships `curl.exe`). A number
-above the binary's own build, and not the refused one, starts an attempt in
-`<state-dir>/updates/<build>/`: manifest and signature, then the archive of
-the host's platform (`linux-amd64`, `linux-arm64`, `darwin-arm64`,
-`windows-amd64`; an Intel Mac has none and logs that it does not update),
-unpacked with `tar -xf` on every platform (GNU tar and bsdtar detect gzip, and
-Windows 10's `tar.exe` reads the `.zip`). Nothing outside `updates/` changes
-before every check has passed, and the last check is a **preflight**: the
-staged binary runs as `<binary> version` and its stdout must be exactly
-`<version> build <n>` of the manifest within 30 s (polled every 100 ms, then
-killed). A binary that cannot load or panics at once fails the attempt as
-`the new <binary> does not start: <status and the first 200 bytes of stderr,
-or timed out after 30 s>` and replaces nothing. The editor is not preflighted.
+process when `<state-dir>/update.toml` exists. Its one key is `channel`; an
+unknown key (an old `url` too) or a malformed file is logged as `[update]
+<path>: <error>` and means no updater. It follows the CI's channel releases
+of the repository `zeughaus` (`RELEASE_REPO`) through a `Source`: a daemon
+asks the first CI of its `zeughausd.toml` over `/releases` with its host key
+(`zeughausd/src/daemon/release_source.rs`, dialled anew when no connection
+is up; a daemon without a `[[ci]]` logs `[update] no [[ci]] in
+zeughausd.toml: not following a channel` and starts no updater), and the CI
+reads its own release shelf (`zeughaus-ci/src/release_source.rs`). One
+thread waits 10 s, then asks every 60 s for the channel's newest build
+(within 20 s). A number above the binary's own build, and not the refused
+one, starts an attempt in `<state-dir>/updates/<build>/`: manifest and
+signature, then the archive of the host's platform (`linux-amd64`,
+`linux-arm64`, `darwin-arm64`, `windows-amd64`; an Intel Mac has none and
+logs that it does not update), each fetch within 600 s, unpacked with `tar
+-xf` on every platform (GNU tar and bsdtar detect gzip, and Windows 10's
+`tar.exe` reads the `.zip`). Nothing outside `updates/` changes before every
+check has passed, and the last check is a **preflight**: the staged binary
+runs as `<binary> version` and its stdout must be exactly `<version> build
+<n>` of the manifest within 30 s (polled every 100 ms, then killed). A
+binary that cannot load or panics at once fails the attempt as `the new
+<binary> does not start: <status and the first 200 bytes of stderr, or timed
+out after 30 s>` and replaces nothing.
 
-Then the binary file is replaced, together with what is installed beside
-the daemon: the editor (`zeughaus` in the daemon's directory on Linux,
-`zeughaus.exe` on Windows, `~/Applications/Zeughaus.app` on macOS, the
-bundle written as `.new`) and `zh`, so every binary of a host runs
-one build; what is not there is left out, and if one of the writes fails
-nothing is replaced (`zeughaus-update/src/companion.rs`). The CI replaces
-`zeughaus-ci` only. The replaced file stays as `<target>.previous`
-(`Zeughaus.app.previous` for the bundle): on Unix the old file is
+Then the binary file is replaced, together with the `zh` installed beside
+the daemon, which its workers start, so both run one build; a `zh` that is
+not there is left out, and if one of the writes fails nothing is replaced
+(`zeughaus-update/src/companion.rs`). The editor beside the daemon is left
+alone: it updates itself (below). The CI replaces `zeughaus-ci` only. The
+replaced file stays as `<target>.previous`: on Unix the old file is
 hard-linked (else copied) to `.previous` before the rename of the new copy
 over the target; on Windows, where a running executable cannot be
 overwritten but can be renamed, the target is renamed to `.previous` and the
 new file to the target, and a failure of the second rename puts the first
-back. Editors are then sent `SIGUSR1`, which reopens them as they were
-(Linux: every process whose `/proc/<pid>/exe` is that file, or `(deleted)`,
-and whose `SigCgt` shows the handler; macOS: the pids `pgrep -f
-<app>/Contents/MacOS/zeughaus` finds; Windows: none, a running editor keeps
-its build until it is reopened and `[update] running editors keep build
-<old> until they are reopened` is logged); a running `zh` keeps
-its build until it ends. The daemon restarts itself through the same path as
-its own `SIGUSR1` (section 9) on Unix; on Windows it saves the workspaces,
-logs `[daemon] restarting` and ends the service with the exit code 1, whose
-failure actions start the new binary 5 s later. Each worker of
+back. A running `zh` keeps its build until it ends. The daemon restarts
+itself through the same path as its own `SIGUSR1` (section 9) on Unix; on
+Windows it saves the workspaces, logs `[daemon] restarting` and ends the
+service with the exit code 1, whose failure actions start the new binary 5 s
+later. Each worker of
 the old build is then asked to restart into the new one when it parks
 (`/worker/restart`). The CI's restart is an `exec` of its
 own path with the same arguments (`[ci] restarting`); its listeners are
@@ -2104,7 +2126,47 @@ ports, and an `exec` that fails is logged and the CI carries on. Every other
 directory under `updates/` is then removed, except the installed and the
 previous build's (their `staging/` is what the refresh reads); files in
 `updates/` are never removed. A failed attempt is logged as `[update] build
-<n>: <error>`, removed, and not retried by that process.
+<n>: <error>` and removed. A build that failed its checks or its install is
+not retried by that process; one whose files did not arrive (a connection
+lost, the CI restarting into the build it just published) is fetched again
+at the next look, its failure logged once.
+
+**The editor's own update** (`zeughaus/src/update.rs`,
+`zeughaus-update/src/managed.rs`). A stamped editor follows the `channel` of
+its `editor.toml` (`dev` when absent) at the first `ci` of `zeughaus.toml`,
+as the user's client key (which the CI admits through its `clients/`). It
+waits 10 s, then asks the CI's `/releases` every 60 s for the channel's
+newest build. A build above its own, above every build that process already
+staged or gave up on and not the refused one is fetched into
+`updates/<build>-<pid>/` of its builds' directory (the temporary directory
+on macOS; another window of the user may fetch the same build at once):
+manifest and signature, verified as the updater does, then the platform's
+archive, checked by size and SHA-256. On Linux and Windows the archive is
+unpacked, the editor in it preflighted (`zeughaus version`), and the binary
+copied to `<app>/<build>/` through `<app>/.<build>.<pid>.new/` (a build
+another window put in place meanwhile is kept, never removed), `<app>` being
+`$XDG_DATA_HOME/zeughaus/app` (else `~/.local/share/zeughaus/app`) or
+`%LOCALAPPDATA%\zeughaus\app`; `<app>/updates/state.json` records
+`installed = <build>`, `previous = <own>`, `starts = 0`, `confirmed =
+false`, and every other build directory but the running one's is removed.
+On macOS the bundle the editor runs from is replaced instead: preflighted,
+the old bundle renamed to `.Zeughaus.app.old` beside it, the new one renamed
+into place (copied to `.Zeughaus.app.new` first when the download is on
+another volume) and the old one removed; an editor outside a bundle, or in
+one whose directory its user cannot write, logs that it cannot replace
+itself. Then a sticky notice says `Build <n> is ready`, whose click
+restarts the editor into the staged build; a failed attempt is logged as
+`[update] build <n>: <error>`, and retried at the next look only when its
+files did not arrive. On Linux and
+Windows every start of a stamped editor first looks at `<app>`: a staged
+build above its own that is there and not refused takes the start over
+(`exec` with the same arguments, on Windows a new process while this one
+ends), each such start of an unconfirmed build counted; the staged build
+confirms itself after 120 s of running from `<app>`, and the start after 3
+counted ones refuses it (`[update] build <n> did not come up 3 times;
+running build <own>`), so the installed editor runs again until a newer
+build is staged. A build 0 (a cargo build, the headless agent editor)
+neither follows a channel nor hands a start over.
 
 **Trial and rollback.** `<state-dir>/updates/state.json` (written by tmp and
 rename) holds `installed`, `previous`, `starts`, `confirmed`, `refreshed` and
@@ -2117,8 +2179,8 @@ thread started with the updater confirms the installed build after 120 s of
 running (`[update] build <n> confirmed`), also where `update.toml` is absent.
 The 4th start of an unconfirmed build is the rollback: each target's
 `.previous` is put back (Unix by rename; Windows by renaming the target to
-`.failed`, the previous to the target and removing `.failed`; bundles the
-same with directories), the state becomes `refused = <n>`, `installed =
+`.failed`, the previous to the target and removing `.failed`), the state
+becomes `refused = <n>`, `installed =
 <m>`, `previous = 0`, `confirmed = true`, `starts = 0`, `[update] build <n>
 did not come up 3 times; back to build <m>` is logged and the old binary is
 `exec`ed with the same arguments (Windows: the process ends, and the
@@ -2131,7 +2193,7 @@ A refused build is not installed again; a newer one is tried normally.
 
 `zeughausd [--state-dir D] update status|rollback` and `zeughaus-ci
 [--state-dir D] update status|rollback` read and undo the state. `status`
-prints `following <channel> at <url>` (or `not following a channel (no
+prints `following <channel>` (or `not following a channel (no
 update.toml)`), `running build <own> (<version>)`, `installed <n>, previous
 <m>, confirmed|unconfirmed, <k> starts` and `refused <n|->`. `rollback`
 restores the `.previous` files and records it as the automatic rollback does,

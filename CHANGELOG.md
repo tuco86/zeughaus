@@ -480,6 +480,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI: `Onboard` files an onboarding request already approved together with
   its tickets, ready and linked, in one step. A ticket that `runs through`
   (`auto_approve`) has its plan approved as it arrives.
+- The editor updates itself. A stamped editor follows the `channel` of
+  `editor.toml` (`dev` by default) at the first CI of `zeughaus.toml`: a
+  newer build is fetched in the background over the CI's `/releases`,
+  checked like a daemon's update and staged under
+  `~/.local/share/zeughaus/app/<build>/` (`%LOCALAPPDATA%\zeughaus\app` on
+  Windows; on macOS the app replaces itself). The notice "Build N is ready"
+  restarts into it, and the next start switches too. A staged build is on
+  trial: once it failed to stay up for 120 s three times, starts go back to
+  the installed editor until a newer build is staged. `zeughaus version`
+  prints `<version> build <n>`; the build jobs stamp the editor as well.
+- CI: channel releases. A job with `publish = true` hands its output set
+  to the CI once it succeeded, and the CI keeps it as the release of the
+  pipeline's channel (the two newest per channel; the build is the
+  pipeline number) before the job ends with `published <channel> build
+  <n>`. Jobs see `CI_CHANNEL`. Hosts and editors fetch releases over
+  `/releases`; `serve --https <addr>` serves them over HTTPS under the
+  CI's own key, which `deploy/bootstrap.sh` pins (`--pin`).
+- `zeughausd install` retires a `zeughaus-runner` an older install left:
+  it stops and removes the runner's service, binaries and (system
+  profile) the desktop profile's editor and menu entry, moves the runner's
+  state directory into the worker's (merging by rename, naming what both
+  held), and drops what only the runner kept, `name` and `addresses` of
+  `enlist.toml` among it.
 
 ### Changed
 
@@ -527,8 +550,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - weida is the crates.io release `=0.1.0-alpha.21`.
 
-- The updater replaces `zh` beside the daemon together with the
-  editor.
+- The updater replaces `zh` beside the daemon together with it; the editor
+  beside it is left alone and updates itself.
+
+- The updaters follow the CI's channel releases instead of
+  `https://zeughaus.doodleshnookie.net/updates`: a daemon those of the first
+  `[[ci]]` of its `zeughausd.toml`, over `/releases` with its host key (a
+  daemon without one follows nothing), the CI those on its own release
+  shelf. `update.toml` holds only `channel` (a `url` is refused), and
+  `update status` says `following <channel>`.
 
 - CI: the nightly round skips a repository whose default branch is at the
   commit its newest nightly already passed (`[ci] <repo> nightly: <sha>

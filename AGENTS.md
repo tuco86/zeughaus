@@ -564,8 +564,10 @@ CI is its own process, `zeughaus-ci`, that runners enlist into and hosts
 park at; it executes nothing itself. On sadala (aarch64 Ubuntu) it runs as the Unix user
 `zeughaus-ci` (home and state `/var/lib/zeughaus-ci`) in the user unit
 `zeughaus-ci` (`deploy/ci/zeughaus-ci.service`: `serve --listen 10.8.0.1:7444
---hook 127.0.0.1:8686`; Caddy there forwards
-`https://ci.doodleshnookie.net/hook/<repo>` to the hook). Logs:
+--hook 127.0.0.1:8686 --https 10.8.0.1:7445`; Caddy there forwards
+`https://ci.doodleshnookie.net/hook/<repo>` to the hook, and the HTTPS
+listener serves the channel releases a job with `publish = true` leaves,
+under the CI's own key). Logs:
 `sudo journalctl _UID=$(id -u zeughaus-ci)` on sadala. Repositories, the
 runners it accepts and the forge tokens are in
 `/var/lib/zeughaus-ci/state/ci.toml` (`deploy/ci/ci.toml.example`);
@@ -702,18 +704,20 @@ The runner offers containers only where
 
 Updates: no script builds from a checkout or copies binaries. A host is
 bootstrapped once and then follows a release channel itself.
-`deploy/bootstrap.sh <profile> [--channel C] [--url U]` (`system`,
-`desktop`, `macos` or `ci`; channel `dev` and url
-`https://zeughaus.doodleshnookie.net/updates` by default) downloads the
+`deploy/bootstrap.sh <profile> [--channel C] [--url U] [--pin P]` (`system`,
+`desktop`, `macos` or `ci`; channel `dev`, url
+`https://10.8.0.1:7445/releases/zeughaus`, the CI's HTTPS listener, and pin
+the CI's key fingerprint by default) downloads the
 channel's newest build, checks the archive against its `SHA256SUMS` line,
 unpacks it and runs its `install`. It is the only download that is not
-signature-checked (it trusts HTTPS to the update host); every later update
+signature-checked (it trusts the pinned key of the CI); every later update
 is. `deploy/setup-system.sh` (a Linux workstation),
 `deploy/setup-sadala.sh [--ci-toml <file>]` (from a workstation, last) and
 `deploy/setup-windows.sh [--setup] <ssh-host>` do a host's root-only or
 remote one-time part (packages, users, trust, units) and then run the
-bootstrap on it; `deploy/windows/bootstrap.ps1 [-Channel dev] [-Url ...]
-[-Service zeughausd]` is the Windows bootstrap. Who a daemon serves is its
+bootstrap on it; `deploy/windows/bootstrap.ps1 -Archive <zip> [-Channel dev]
+[-Service zeughausd]` is the Windows bootstrap, which installs the archive
+`setup-windows.sh` downloaded and copied over. Who a daemon serves is its
 `zeughausd.toml`, written by hand before the install. Rollout order:
 tuco-pc, atik, wohnzimmer, and sadala last, so the CI keeps publishing
 throughout.
@@ -749,13 +753,16 @@ print `<version> build <n>`.
 
 A daemon or CI follows a release channel by itself when
 `<state-dir>/update.toml` exists, and every host does: `channel = "dev"`
-(`dev`, `nightly` or `release`) and optionally `url`. The CI hosts too, so
-the safety net is the checks below, not a host left out. Once a minute it
-reads `<url>/<channel>/latest`, a CI build number. A build newer than its own
-(the CI pipeline number the build job stamped into the binary with
-`zh release stamp`; 0 for a build made anywhere else, so a
-`cargo install` is replaced by the first published one) is downloaded
-with `curl` into `<state-dir>/updates/<build>/`, its
+(`dev`, `nightly` or `release`). The CI hosts too, so
+the safety net is the checks below, not a host left out. It follows the
+CI's channel releases of the repository `zeughaus`: a daemon those of the
+first `[[ci]]` of its `zeughausd.toml`, over `/releases` with its host key
+(a daemon without one follows nothing), the CI its own release shelf. Once
+a minute it asks for the channel's newest build, a CI build number. A build
+newer than its own (the CI pipeline number the build job stamped into the
+binary with `zh release stamp`; 0 for a build made anywhere else, so a
+`cargo install` is replaced by the first published one) is fetched into
+`<state-dir>/updates/<build>/`, its
 `manifest.json` checked against `manifest.sig` with the keys compiled in
 (`TRUSTED_KEYS`, `zeughaus-update/src/manifest.rs`), then the archive for the
 host's platform against the size and SHA-256 the manifest gives, and
@@ -763,20 +770,26 @@ unpacked with `tar` (Windows 10's `tar.exe` reads the `.zip`). The new
 binary must then answer `<binary> version` with exactly `<version> build
 <n>` within 30 s, else the attempt fails (`the new <binary> does not start:
 ...`) and nothing is replaced. Only then it replaces itself by a rename,
-keeping the replaced file as `<binary>.previous` (`Zeughaus.app.previous` on
-macOS), and what is installed beside it (daemon only): the editor
-(`zeughaus` in the daemon's directory on Linux and Windows,
-`~/Applications/Zeughaus.app` on macOS) and `zh`, where they are.
-The CI replaces `zeughaus-ci` only and restarts by
-`exec` of its own path with the same arguments. Every running editor of that
-copy gets `SIGUSR1` (Linux: a process whose `exe` is that file or
-`(deleted)` and that catches it; macOS: `pgrep -f` on the app's binary;
-Windows: none, editors keep their build until reopened), and the daemon
+keeping the replaced file as `<binary>.previous`, and the daemon also `zh`
+beside it. The CI replaces `zeughaus-ci` only and restarts by
+`exec` of its own path with the same arguments. The daemon
 restarts the way its own `SIGUSR1` does and then has each worker of the old
 build restart into the new one. On Windows the service ends for the
 restart, and its failure actions start the new binary 5 s later. A failed
-attempt is logged as `[update] build <n>: <error>` and not tried again by
-that process.
+attempt is logged as `[update] build <n>: <error>`; a build that failed its
+checks or its install is not tried again by that process, one whose files
+did not arrive is fetched again at the next look.
+
+The editor updates itself, apart from the daemon: a stamped editor follows
+the `channel` of its `editor.toml` (`dev` by default) at the first `ci` of
+`zeughaus.toml`, fetches a newer build in the background over `/releases`,
+checks it like a daemon's update and stages it under
+`~/.local/share/zeughaus/app/<build>/` (`%LOCALAPPDATA%\zeughaus\app` on
+Windows; on macOS the app bundle replaces itself). The notice "Build N is
+ready" restarts into it, and every later start hands over to the staged
+build (on trial like a daemon's: three starts that do not stay up 120 s go
+back to the installed editor). `zeughaus version` prints `<version> build
+<n>`; a `cargo run` editor (build 0) never updates.
 
 A new build is on trial. `<state-dir>/updates/state.json` records
 `installed`, `previous`, `starts`, `confirmed`, `refreshed` and `refused`.
@@ -788,7 +801,7 @@ to build <m>` and `exec`s the old binary (Windows: the process ends, and the
 service's failure actions start it again). `zeughausd [--state-dir D]
 update status|rollback` and `zeughaus-ci [--state-dir D] update
 status|rollback` read and undo that:
-`status` prints `following <channel> at <url>` (or `not following a channel
+`status` prints `following <channel>` (or `not following a channel
 (no update.toml)`), `running build <own> (<version>)`, `installed <n>,
 previous <m>, confirmed|unconfirmed, <k> starts` and `refused <n|->`;
 `rollback` restores `.previous`, records it the same way and does not
