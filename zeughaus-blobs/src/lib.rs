@@ -17,6 +17,8 @@ use std::time::{Duration, SystemTime};
 
 use zeughaus_link::enlist::{SetEntry, SetManifest, parse_run_id};
 
+pub mod fetch;
+
 /// A blob's id: the BLAKE3 hash of its bytes.
 pub type Root = [u8; 32];
 
@@ -157,6 +159,16 @@ impl Store {
             Ok(meta) => self.compressed || meta.len() == size,
             Err(_) => false,
         }
+    }
+
+    /// The bytes of the blob `root`, decompressed from a compressed store.
+    pub fn read_blob(&self, root: &Root) -> std::io::Result<Box<dyn Read + Send>> {
+        let file = File::open(self.path(root))?;
+        Ok(if self.compressed {
+            Box::new(zstd::stream::read::Decoder::new(file)?)
+        } else {
+            Box::new(file)
+        })
     }
 
     /// Starts receiving the blob `root` of `size` bytes as zstd bytes.
@@ -375,6 +387,55 @@ pub fn materialize(manifest: &SetManifest, store: &Store, dest: &Path) -> Result
                     std::fs::copy(&source, &target).map_err(|e| {
                         format!("copy {} to {}: {e}", source.display(), target.display())
                     })?;
+                }
+                set_mode(&target, *executable)?;
+                total += size;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Lays the set out under `dest` from a store of either kind, each file read
+/// through [`Store::read_blob`]: what serves a set out of the CI's
+/// compressed store. Answers the sum of the file sizes.
+pub fn unpack(manifest: &SetManifest, store: &Store, dest: &Path) -> Result<u64, String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let at = |path: &str| {
+        path.split('/')
+            .fold(dest.to_owned(), |p, part| p.join(part))
+    };
+    let mut total = 0;
+    for entry in &manifest.entries {
+        match entry {
+            SetEntry::Dir { path } => {
+                let target = at(path);
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("{}: {e}", target.display()))?;
+            }
+            SetEntry::File {
+                path,
+                size,
+                root,
+                executable,
+            } => {
+                let target = at(path);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                let mut out =
+                    File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+                if *size > 0 {
+                    let mut blob = store.read_blob(root).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::NotFound {
+                            format!("blob {} of {path} is missing", hex::encode(root))
+                        } else {
+                            format!("blob {} of {path}: {e}", hex::encode(root))
+                        }
+                    })?;
+                    std::io::copy(&mut blob, &mut out)
+                        .map_err(|e| format!("{}: {e}", target.display()))?;
                 }
                 set_mode(&target, *executable)?;
                 total += size;
@@ -824,6 +885,52 @@ mod tests {
             assert_eq!(
                 std::fs::read(store.path(&root_of(b"data"))).unwrap(),
                 b"data"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_set_unpacks_from_a_compressed_store_with_its_modes() {
+            let dir = scratch("unpack");
+            let store = Store::open(&dir.join("store"), true).unwrap();
+            let manifest = SetManifest {
+                entries: vec![
+                    dir_entry("d"),
+                    file_entry("d/data", b"data", false),
+                    file_entry("zero", b"", false),
+                    file_entry("tool", b"#!/bin/sh\n", true),
+                ],
+            };
+            for bytes in [&b"data"[..], b"#!/bin/sh\n"] {
+                store_blob(&store, bytes);
+            }
+            let dest = dir.join("out");
+            assert_eq!(unpack(&manifest, &store, &dest).unwrap(), 14);
+            assert_eq!(std::fs::read(dest.join("d/data")).unwrap(), b"data");
+            assert_eq!(std::fs::read(dest.join("zero")).unwrap(), b"");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = |p: &str| {
+                    std::fs::metadata(dest.join(p))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777
+                };
+                assert_eq!(mode("tool"), 0o755);
+                assert_eq!(mode("d/data"), 0o644);
+            }
+
+            // A blob the store lost names the file it was for.
+            std::fs::remove_file(store.path(&root_of(b"data"))).unwrap();
+            let err = unpack(&manifest, &store, &dir.join("again")).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "blob {} of d/data is missing",
+                    hex::encode(root_of(b"data"))
+                )
             );
             std::fs::remove_dir_all(&dir).unwrap();
         }

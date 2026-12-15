@@ -16,3 +16,7 @@ blake3 = "1.8"
 # Blobs travel and rest on the CI zstd-compressed.
 zstd = "0.13"
 hex = "0.4"
+# `fetch`: a set downloaded from the CI over weida, received on tokio.
+weida.workspace = true
+tokio = { version = "1", features = ["io-util", "rt", "time"] }
+serde.workspace = true
