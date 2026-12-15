@@ -86,8 +86,8 @@ git push github main vX.Y.Z
 ```
 
 The push of `vX.Y.Z` to Forgejo starts the CI's `release` channel: the four
-platform archives are built, signed and published to
-`https://zeughaus.doodleshnookie.net/updates/release/`, and attached with
+platform archives are built, signed and kept by the CI as the `release`
+channel's release (`https://10.8.0.1:7445/releases/zeughaus/release/`), and attached with
 `manifest.json`, `manifest.sig` and `SHA256SUMS` to the GitHub release
 `vX.Y.Z`, whose body is the `## [X.Y.Z]` section of `CHANGELOG.md` (step 3).
 The job fails when the tag is not `v` plus the workspace version, so the tag

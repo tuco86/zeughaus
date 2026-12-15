@@ -840,11 +840,11 @@ by hand, a rerun and a tag build warm. `.zeughaus-ci/build.sh` (and
 `windows.ps1` on Windows) is their shared helper. `publish.sh` runs on
 sadala after all eight,
 bundles and signs them (the `zh` of the `linux-arm64` archive is
-the tool) and publishes into `/var/www/zeughaus-updates/<channel>/<build>/`
-with `latest` naming the newest; the two newest builds of a channel stay.
-Caddy serves that directory as
-`https://zeughaus.doodleshnookie.net/updates/<channel>/{latest,<build>/}`
-(`handle_path /updates/*` in the site block, `latest` uncached). The channel
+the tool) and leaves the bundle as its output, which the CI keeps as the
+channel's release (`publish = true`; the two newest builds of a channel
+stay) and serves over `/releases` and its HTTPS listener
+(`https://10.8.0.1:7445/releases/zeughaus/<channel>/{latest,<build>/<file>}`,
+the CI's key pinned). The channel
 follows the event: a push to `main` is `dev`, the nightly `nightly`, a tag
 `release`; the last two also become a GitHub release (`nightly-<date>` as a
 prerelease, the seven newest kept; a tag `v<version>` with the CHANGELOG

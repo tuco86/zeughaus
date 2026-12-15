@@ -7,7 +7,6 @@
 # publish = true
 # [env]
 # GITHUB_REPO = "tuco86/zeughaus"
-# UPDATES_DIR = "/var/www/zeughaus-updates"
 # ///
 # Collects the four platform archives into one signed release bundle and
 # publishes it as the job's output, which the CI keeps as the release of
@@ -54,35 +53,6 @@ unset ZEUGHAUS_UPDATE_KEY
 "$work/tool/zh" release verify "$work/bundle"
 # The release the CI keeps.
 cp "$work/bundle"/* "$CI_OUTPUT/"
-# Caddy runs as another user.
-chmod -R a+rX "$work/bundle"
-
-# The former update channel, until every host follows the CI's releases:
-# one directory per build and `latest` naming the newest.
-# A rerun of an older pipeline never moves `latest` backwards.
-dest="$UPDATES_DIR/$channel"
-mkdir -p "$dest"
-if [ -f "$dest/latest" ] && [ "$(cat "$dest/latest")" -ge "$CI_PIPELINE" ]; then
-    echo "newer build already published"
-else
-    rm -rf "$dest/$CI_PIPELINE.tmp" "$dest/$CI_PIPELINE"
-    cp -R "$work/bundle" "$dest/$CI_PIPELINE.tmp"
-    mv "$dest/$CI_PIPELINE.tmp" "$dest/$CI_PIPELINE"
-    printf '%s\n' "$CI_PIPELINE" >"$dest/latest.tmp"
-    chmod a+r "$dest/latest.tmp"
-    mv -f "$dest/latest.tmp" "$dest/latest"
-    echo "published build $CI_PIPELINE to $dest"
-    # Keep the two newest builds.
-    for d in "$dest"/*/; do
-        n=$(basename "$d")
-        case "$n" in
-        '' | *[!0-9]*) continue ;;
-        esac
-        echo "$n"
-    done | sort -rn | tail -n +3 | while read -r n; do
-        rm -rf "${dest:?}/$n"
-    done
-fi
 
 [ "$CI_EVENT" = push ] && exit 0
 

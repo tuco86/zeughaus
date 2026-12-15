@@ -20,7 +20,7 @@
 #   1. with --ci-toml: users, the CI's linger and state directory, trust for
 #      this workstation's editor certificate, ci.toml, and the CI's OpenBao
 #      credential;
-#   2. the CI's bin directory, /var/www/zeughaus-updates, each user's
+#   2. the CI's bin directory, each user's
 #      Storage Box sub-account at <home>/storage (storagebox-mount-setup,
 #      sadala's own helper in /usr/local/sbin) and the links of the CI's
 #      artifact store, its release shelf and the worker's blob cache into
@@ -126,7 +126,6 @@ say "2/5 directories, storage, old binaries"
 remote 'sudo -n sh -s' <<EOF
 set -eu
 install -d -o zeughaus-ci -g zeughaus-ci -m755 $ci_home/bin
-install -d -o zeughaus -g zeughaus -m755 /var/www/zeughaus-updates
 # Only a regular file is an old install; a symlink is a finished migration.
 # The symlink is renamed over the old path: the rename is atomic.
 old=$old_lib/bin/zeughaus-ci

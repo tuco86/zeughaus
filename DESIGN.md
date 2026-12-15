@@ -2029,13 +2029,11 @@ archives, `manifest.json` (format 1: channel, build, version, commit, and
 per platform file, size and SHA-256), `manifest.sig` (the raw Ed25519
 signature of those exact bytes) and `SHA256SUMS`. Its channel follows the
 event (push `dev`, nightly `nightly`, tag `release`; a tag must equal
-`v<version>`). It is copied to `/var/www/zeughaus-updates/<channel>/<build>/`
-(through a temporary name and a rename), `latest` is rewritten with the
-build number, and all but the two newest builds of the channel go. A rerun of
-an older pipeline leaves `latest` where it is. Caddy on sadala serves the
-directory at `https://zeughaus.doodleshnookie.net/updates/` (`handle_path
-/updates/*` with `file_server`, `latest` sent with `Cache-Control:
-no-cache`). For nightly and tag events the bundle is also attached to a GitHub
+`v<version>`). It is the job's output (`publish = true`), which the CI keeps
+as build `<pipeline>` of the channel's release on its release shelf (the two
+newest builds of a channel stay; a rerun of an older pipeline never becomes
+the newest) and serves over `/releases` and its HTTPS listener. For nightly
+and tag events the bundle is also attached to a GitHub
 release of `tuco86/zeughaus`: `nightly-<date>` as a prerelease (the seven
 newest stay) for the nightly, `v<version>` with the version's CHANGELOG section
 as its body for a tag, a prerelease when the version has a `-`. The two
