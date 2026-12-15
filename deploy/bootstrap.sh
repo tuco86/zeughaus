@@ -2,7 +2,7 @@
 # Installs zeughaus on this host from a release channel, once; every later
 # update comes from the installed daemon (or CI) itself.
 #
-#   sh deploy/bootstrap.sh <system|desktop|macos|ci> [--channel C] [--url U]
+#   sh deploy/bootstrap.sh <system|desktop|macos|ci> [--channel C] [--url U] [--pin P]
 #   sh -s -- ci < deploy/bootstrap.sh
 #
 # It reads no file of the checkout, so it also runs from stdin, as the user
@@ -17,23 +17,27 @@
 #      place, starts the service and writes update.toml.
 #
 # This is the only download that is not checked against a signature: it
-# trusts HTTPS to our own host. Every later update is checked against the
-# key compiled into the binary installed here.
+# trusts the pinned key of the CI's HTTPS listener instead of a web PKI.
+# Every later update is checked against the key compiled into the binary
+# installed here.
 #
-# --channel defaults to dev, --url to https://zeughaus.doodleshnookie.net/updates.
+# --channel defaults to dev, --url to https://10.8.0.1:7445/releases/zeughaus
+# (the releases of the repository zeughaus on the CI), --pin to the CI's
+# key fingerprint, sha256:<hex> as in its endpoint file.
 # The profile `ci` uses ~/state as the state directory, as its unit does;
 # the others use the daemon's default (/var/lib/zeughausd as root, else
 # ~/.local/state/zeughaus/zeughausd), where `zeughausd serve` reads
 # zeughausd.toml.
 set -eu
 
-url=https://zeughaus.doodleshnookie.net/updates
+url=https://10.8.0.1:7445/releases/zeughaus
+pin=sha256:d1a2d23d03d289b44b89e2bea86eb307db5463a7e3983264800ee4fdf22d3fed
 channel=dev
 profile=
 
 say() { printf '[bootstrap] %s\n' "$*"; }
 usage() {
-    printf 'usage: sh bootstrap.sh <system|desktop|macos|ci> [--channel C] [--url U]\n' >&2
+    printf 'usage: sh bootstrap.sh <system|desktop|macos|ci> [--channel C] [--url U] [--pin P]\n' >&2
     exit 2
 }
 
@@ -48,6 +52,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --channel) channel=$2 ;;
     --url) url=$2 ;;
+    --pin) pin=$2 ;;
     *) usage ;;
     esac
     shift 2
@@ -72,14 +77,20 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# The listener's certificate is self-signed: curl checks its public key
+# against the pin (the base64 SHA-256 of its DER) and stops before any data
+# on a mismatch, whatever -k says.
+pin64=$(perl -e 'print pack("H*", $ARGV[0])' "${pin#sha256:}" | base64)
+get() { curl -fsS -k --pinnedpubkey "sha256//$pin64" "$@"; }
+
 say "channel $channel at $url"
-build=$(curl -fsS "$url/$channel/latest")
+build=$(get "$url/$channel/latest")
 build=$(printf '%s' "$build" | tr -d '[:space:]')
 [ -n "$build" ] || {
     say "$url/$channel/latest is empty" >&2
     exit 1
 }
-curl -fsS -o "$tmp/SHA256SUMS" "$url/$channel/$build/SHA256SUMS"
+get -o "$tmp/SHA256SUMS" "$url/$channel/$build/SHA256SUMS"
 line=$(grep -- "-$platform\.tar\.gz\$" "$tmp/SHA256SUMS" || true)
 [ -n "$line" ] || {
     say "build $build has no archive for $platform" >&2
@@ -88,7 +99,7 @@ line=$(grep -- "-$platform\.tar\.gz\$" "$tmp/SHA256SUMS" || true)
 file=$(printf '%s\n' "$line" | awk 'NR == 1 { print $2 }')
 file=${file#\*}
 say "build $build: $file"
-curl -fsS -o "$tmp/$file" "$url/$channel/$build/$file"
+get -o "$tmp/$file" "$url/$channel/$build/$file"
 printf '%s\n' "$line" | head -n 1 >"$tmp/line"
 if command -v sha256sum >/dev/null 2>&1; then
     (cd "$tmp" && sha256sum -c line)
