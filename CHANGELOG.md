@@ -910,6 +910,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the previous one is still open. A running executable cannot be removed
   there, so that build is moved aside under a name of its own and removed
   by a later update once nothing runs from it.
+- omp's inline images are no longer cut off at the top once they scroll
+  into the history. A terminal now names itself `TERM_PROGRAM=kraxn` and
+  sets `PI_FORCE_IMAGE_PROTOCOL=kitty` and `PI_FORCE_HYPERLINKS=1`: omp
+  does not know kraxn and drew SIXEL, which it re-sends cropped when an
+  image's upper rows move into the scrollback, and sent no links. Kitty
+  graphics place every image row on its own, so a row in the history keeps
+  its part of the picture. Terminals opened before the update keep their
+  environment.
 
 ## [0.2.1] - 2026-10-16
 

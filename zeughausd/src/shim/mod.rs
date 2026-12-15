@@ -224,9 +224,19 @@ fn spawn(spec: &ShimSpec, secret_env: &[(String, String)]) -> Result<Spawned, St
     }
     locale.apply_to(&mut command);
     // What every terminal announces about itself, before the request's own
-    // environment so a request can still override them.
+    // environment so a request can still override them. TERM_PROGRAM and its
+    // version name kraxn, as its XTVERSION answer does.
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    command.env("TERM_PROGRAM", "kraxn");
+    command.env("TERM_PROGRAM_VERSION", kraxn::VERSION);
+    // omp knows kraxn by no name and falls back to SIXEL, whose images it
+    // re-sends cropped when their top rows move into the scrollback, so their
+    // upper part is lost. Kitty graphics carry each row as its own placement,
+    // and this is omp's only switch to them.
+    command.env("PI_FORCE_IMAGE_PROTOCOL", "kitty");
+    // omp sends OSC 8 links only to terminals it knows.
+    command.env("PI_FORCE_HYPERLINKS", "1");
     for (key, value) in request.env.iter().chain(secret_env) {
         command.env(key, value);
     }

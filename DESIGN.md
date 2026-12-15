@@ -603,6 +603,10 @@ request, which holds an environment and the values the log masks, in memory
 until then), fixes the child's locale, merges the secret documents the
 request names (section 14, **Secrets**), and starts the program on a PTY
 (`portable-pty`) with `TERM=xterm-256color`, `COLORTERM=truecolor`,
+`TERM_PROGRAM=kraxn` and `TERM_PROGRAM_VERSION` (kraxn's version, as its
+XTVERSION answer), `PI_FORCE_IMAGE_PROTOCOL=kitty` and `PI_FORCE_HYPERLINKS=1`
+(omp knows kraxn by no name: without them it draws SIXEL, which it re-sends
+cropped once an image's top rows reach the scrollback, and sends no links),
 `ZEUGHAUS_TERMINAL=<n>`, `ZEUGHAUS_HOST=<alias>` and, once the user's worker
 enlisted, `ZEUGHAUS_RUNNER`. The PTY keeps a size of 0 pixels: the viewers'
 cells differ. The output goes through the masker (section 14) into a kraxn
