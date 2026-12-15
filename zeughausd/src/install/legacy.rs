@@ -33,6 +33,9 @@ const RUNNER_FILES: [&str; 4] = ["endpoint", "runner.pem", "update.toml", "insta
 /// directory.
 const VM_SCRIPT: &str = "vm/win11/vm.sh";
 
+/// The old desktop profile's icon, below the user's `~/.local/share`.
+const USER_ICON: &str = "icons/hicolor/scalable/apps/net.doodleshnookie.Zeughaus.svg";
+
 /// A user whose old runner is retired.
 struct Account {
     name: String,
@@ -229,15 +232,33 @@ fn remove(dirs: &Dirs, account: &Account, old: &Old, say: &mut impl FnMut(String
             files.push(bin.with_file_name("zeughaus.previous"));
             let data = account.home.join(".local/share");
             files.push(data.join("applications/net.doodleshnookie.Zeughaus.desktop"));
-            files.push(data.join("icons/hicolor/scalable/apps/net.doodleshnookie.Zeughaus.svg"));
+            files.push(data.join(USER_ICON));
         }
     }
     let mut removed = Vec::new();
+    let mut removed_icon = false;
     for file in files {
         match std::fs::remove_file(&file) {
-            Ok(()) => removed.push(file.display().to_string()),
+            Ok(()) => {
+                removed_icon |= file.ends_with(USER_ICON);
+                removed.push(file.display().to_string());
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => say(format!("cannot remove {}: {e}", file.display())),
+        }
+    }
+    if removed_icon {
+        // The user's icon cache still names the removed icon and stays valid,
+        // since only a subdirectory changed: GTK and GNOME Shell then show no
+        // icon instead of looking on in /usr/local/share. Root rebuilds it, so
+        // it goes back to the user.
+        let data = account.home.join(".local/share");
+        super::refresh_icon_cache(&data);
+        let cache = data.join("icons/hicolor/icon-theme.cache");
+        if cache.is_file()
+            && let Err(e) = std::os::unix::fs::chown(&cache, Some(account.uid), Some(account.gid))
+        {
+            say(format!("cannot hand {} back: {e}", cache.display()));
         }
     }
     if dirs.profile != Profile::Macos {
