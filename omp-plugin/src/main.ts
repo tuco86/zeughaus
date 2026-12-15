@@ -23,8 +23,10 @@
 //   watch claims the pipeline it watches; a heartbeat keeps them, and the session's end
 //   releases them. A failure the watch reports names who is responsible for it when that is
 //   another session.
-// - resolves `${secret:hannes/omp/<doc...>/<FIELD>}` placeholders in bash commands when they run
-//   (secrets.ts), and offers the `secrets` tool, which lists secret documents and field names.
+// - resolves `${secret:NAME}` (the terminal's documents, through `zh secret get`) and
+//   `${secret:hannes/omp/<doc...>/<FIELD>}` placeholders in bash commands when they run, refuses
+//   commands that would print a secret value into the transcript (secrets.ts), and offers the
+//   `secrets` tool, which lists secret documents and field names.
 // - draws `#12` and `#weida-12` in replies as links of `zeughaus-ticket:`; in a zeughaus terminal
 //   picking one shows the ticket in the editor that drives it (tickets.ts).
 // - adds `Ticket: <repo>#<n>` and `Omp-Session: <id>` trailers to the `git commit`s of a session
@@ -62,7 +64,7 @@ import { localFile, localRoots } from "./local.ts";
 import type { CommandCtx, Ctx, Pi, ToolResult } from "./omp.ts";
 import { planModePrompt } from "./plan-mode.ts";
 import type { JobView, PipelineView, RepoView } from "./protocol.ts";
-import { rewrite } from "./secrets.ts";
+import { exposes, rewrite } from "./secrets.ts";
 import { claimHolder, masterPlan, planSession, sessionId, ticketSession } from "./session-env.ts";
 import { branchPushes, withTrailers } from "./shell.ts";
 import { includesNamed } from "./text.ts";
@@ -844,11 +846,14 @@ export default function zeughausCi(pi: Pi): void {
     return undefined;
   });
 
-  // For every agent: commits name their ticket and session, and secret placeholders are read
-  // when the command runs. The one handler that rewrites a bash command.
+  // For every agent: commands that would print a secret are refused, commits name their ticket
+  // and session, and secret placeholders are read when the command runs. The one handler that
+  // rewrites a bash command.
   pi.on("tool_call", async (event) => {
     const command = event.input.command;
     if (event.toolName !== "bash" || typeof command !== "string") return undefined;
+    const exposed = exposes(command);
+    if (exposed) return { block: true, reason: exposed };
     const trailers = commitTrailers();
     const trailed = process.platform === "win32" ? undefined : withTrailers(command, trailers);
     const rewritten = rewrite(trailed ?? command);
@@ -865,7 +870,7 @@ export default function zeughausCi(pi: Pi): void {
     }
     if (rewritten) {
       notes.push(
-        "The zeughaus plugin resolved the ${secret:...} placeholders of that bash command: the command shown is its rewritten form, which reads each value with get-secret when it runs. It is the command as you asked for it.",
+        "The zeughaus plugin resolved the ${secret:...} placeholders of that bash command: the command shown is its rewritten form, which reads each value when it runs (zh secret get, or get-secret for hannes/omp). It is the command as you asked for it.",
       );
     }
     return {
@@ -878,7 +883,7 @@ export default function zeughausCi(pi: Pi): void {
     name: "secrets",
     label: "Secrets",
     description:
-      "Lists secret documents below secret/<path> (default hannes/omp) with their field names, never values. In a bash command, ${secret:hannes/omp/<doc...>/<FIELD>} is replaced by the value when the command runs (not inside single quotes); only hannes/omp resolves in omp sessions. zeughaus shells already have their project's zeughaus secrets in the environment.",
+      "Lists secret documents below secret/<path> (default hannes/omp) with their field names, never values. In a bash command, ${secret:hannes/omp/<doc...>/<FIELD>} is replaced by the value when the command runs (not inside single quotes); only hannes/omp resolves in omp sessions. This terminal's zeughaus secrets: zh secret list shows their names, and ${secret:NAME} in a bash command is replaced by the value when the command runs.",
     parameters: pi.zod.object({
       path: pi.zod
         .string()

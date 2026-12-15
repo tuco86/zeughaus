@@ -1,7 +1,7 @@
 {
   "name": "@tuco86/zeughaus-omp",
-  "version": "0.19.0",
-  "description": "zeughaus-ci in omp: the CI's tools for agents, the checkout's CI at session start, push watching, plans stored on their tickets, the CI and hosts skills, over the CI's weida API",
+  "version": "0.20.0",
+  "description": "zeughaus-ci in omp: the CI's tools for agents, the checkout's CI at session start, push watching, plans stored on their tickets, the CI and hosts skills, over the CI's weida API, the secrets skill",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "files": [
