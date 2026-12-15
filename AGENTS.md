@@ -520,9 +520,10 @@ session. The user reviews it in the ticket's popout.
 A worker also runs the tasks of `<state-dir>/maintain.toml` (`[[task]]` with
 `name`, `command` as an argv, `every_minutes` and `timeout_minutes`,
 default 30) by itself, one at a time and only while it is idle: each is a
-run in a detached terminal ("Terminal / Attach" shows it until it is
-closed), and while it runs the worker counts as held, so a toolchain update
-never swaps files under a build. The file is read every minute, a symlink is
+run in a detached terminal that holds its log until the task's next run
+starts ("Terminal / Attach" shows it until then), and while it runs the
+worker counts as held, so a toolchain update never swaps files under a
+build. The file is read every minute, a symlink is
 fine, and without it nothing runs. A task that does not end with code 0
 raises a notice in every connected editor.
 `zh maintenance list` prints each task with its last

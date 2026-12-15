@@ -918,6 +918,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   graphics place every image row on its own, so a row in the history keeps
   its part of the picture. Terminals opened before the update keep their
   environment.
+- A maintenance task's terminal no longer stays open for good after the
+  task ended: every run of a task closes the terminal of the task's run
+  before, so each task keeps the log of its last run only. Before, every
+  run left a finished terminal with its log in memory, about ten more per
+  hour on a host with a few tasks.
 
 ## [0.2.1] - 2026-10-16
 

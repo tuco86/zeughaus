@@ -76,6 +76,10 @@ pub struct State {
     /// started.
     #[serde(default)]
     pub run: Option<String>,
+    /// The terminal holding the run's log. The task's next run closes it, so
+    /// a task keeps the log of its last run and no more.
+    #[serde(default)]
+    pub terminal: Option<u64>,
 }
 
 /// How a finished task ended.

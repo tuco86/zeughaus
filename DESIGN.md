@@ -995,7 +995,10 @@ once as `[maintain] <path>: <error>` and no task runs. A task is due when
 `started`. It runs only when the worker is not held and has no live run: as
 a run of the job host (`<exe> timeout <secs> -- <command..>`, label
 `maintain <name>`, working directory the home directory, a detached
-terminal), one task at a time. While it runs the host counts as held: a CI
+terminal), one task at a time. The terminal keeps the run's log after its
+end; `maintain/<name>.json` records it (`terminal`), and the task's next
+run closes it once that run has started, so each task holds the log of its
+last run and no more. While it runs the host counts as held: a CI
 `prepare` waits and a graph job is refused, so a toolchain update never
 swaps files under a build. A task that does not end with code 0 is logged as
 `[maintain] <name>: exited N | timed out | killed | ended without an exit

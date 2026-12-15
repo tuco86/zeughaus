@@ -206,6 +206,18 @@ impl JobHost {
         self.start(spec, masks, Some(archive))
     }
 
+    /// Starts a run like [`ProcessHost::spawn`] and also answers its
+    /// terminal, which outlives the run with its log until it is closed.
+    pub fn spawn_kept(&self, spec: JobSpec) -> Result<(Box<dyn RunHandle>, u64), String> {
+        self.start(spec, Vec::new(), None)
+    }
+
+    /// Closes `terminal`, and its log with it; a child still running in it
+    /// is ended.
+    pub fn close_terminal(&self, terminal: u64) -> Result<(), String> {
+        self.terminals.close(terminal)
+    }
+
     fn start(
         &self,
         spec: JobSpec,

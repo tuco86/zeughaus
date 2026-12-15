@@ -6,10 +6,11 @@
 //! One thread reads the file once a minute (a symlink into a dotfiles
 //! checkout is fine, and an edit needs no restart), and runs a due task as a
 //! run of the job host: a terminal of the daemon without a tab, whose output
-//! lives as long as the terminal. Tasks run one at a time, and only when
-//! this worker is idle: while one runs the host counts as held, so CI
-//! prepares wait and graph jobs are refused, and a toolchain update never
-//! swaps files under a build.
+//! lives as long as the terminal. The task's next run closes it, once that
+//! one has started: each task keeps the log of its last run and no more.
+//! Tasks run one at a time, and only when this worker is idle: while one
+//! runs the host counts as held, so CI prepares wait and graph jobs are
+//! refused, and a toolchain update never swaps files under a build.
 //!
 //! `<state-dir>/maintain/<name>.json` records the last start of each task;
 //! it is what makes a task due again, and what `zh maintenance list`
@@ -107,11 +108,20 @@ fn tick(
         if host.held() || host.live_runs() != 0 {
             return;
         }
-        run_task(host, state_dir, exe, task, alerts);
+        run_task(host, state_dir, exe, task, state, alerts);
     }
 }
 
-fn run_task(host: &JobHost, state_dir: &Path, exe: &Path, task: &Task, alerts: &Sender<Alert>) {
+/// Runs `task` and waits for it. `last` is the record of its last run, whose
+/// terminal goes once this run has started.
+fn run_task(
+    host: &JobHost,
+    state_dir: &Path,
+    exe: &Path,
+    task: &Task,
+    last: Option<State>,
+    alerts: &Sender<Alert>,
+) {
     let path = state_path(state_dir, &task.name);
     let mut state = State {
         started: now(),
@@ -119,10 +129,19 @@ fn run_task(host: &JobHost, state_dir: &Path, exe: &Path, task: &Task, alerts: &
         code: None,
         killed: false,
         run: None,
+        terminal: None,
     };
     host.set_maintaining(true);
     let outcome = match start_run(host, state_dir, exe, task, &mut state, &path) {
         Ok(handle) => {
+            // After the start, so a task that cannot start keeps the log of
+            // the run before. Should that run still go (a worker that died
+            // before its terminal was adopted), it is superseded.
+            if let Some(terminal) = last.and_then(|last| last.terminal)
+                && let Err(e) = host.close_terminal(terminal)
+            {
+                eprintln!("[maintain] {}: last run's terminal: {e}", task.name);
+            }
             let exit = handle.wait();
             state.code = exit.code;
             state.killed = exit.killed;
@@ -172,7 +191,7 @@ fn start_run(
         "--".to_owned(),
     ];
     args.extend(task.command.iter().cloned());
-    host.spawn(JobSpec {
+    let (handle, terminal) = host.spawn_kept(JobSpec {
         label: format!("maintain {}", task.name),
         program: exe.to_string_lossy().into_owned(),
         args,
@@ -188,7 +207,14 @@ fn start_run(
         started: state.started,
         artifacts: Vec::new(),
         kind: RunKind::Maintenance,
-    })
+    })?;
+    // Recorded at once, so the next run closes the terminal even when this
+    // worker does not see the end. The run goes on whatever the write says.
+    state.terminal = Some(terminal);
+    if let Err(e) = files::write_json(path, &*state) {
+        eprintln!("[maintain] {}: {e}", task.name);
+    }
+    Ok(handle)
 }
 
 fn home() -> Option<PathBuf> {
@@ -219,6 +245,7 @@ mod tests {
             code: Some(0),
             killed: false,
             run: Some("/runs/7".to_owned()),
+            terminal: Some(12),
         }
     }
 
@@ -232,5 +259,88 @@ mod tests {
         // Exactly at, and past, the period.
         assert!(due(Some(&state(1_000_000)), every, 1_000_000 + 600));
         assert!(due(Some(&state(1_000_000)), every, 1_000_000 + 5_000));
+    }
+
+    /// Tests that touch the filesystem: the integration tier.
+    mod io {
+        use super::*;
+
+        use std::sync::Mutex;
+
+        use zeughaus_link::daemon::{RunExit, SpawnRequest};
+
+        use crate::jobs::{DEFAULT_KEEP_RUNS, Terminals};
+        use crate::runs::RunDirs;
+
+        /// Terminals whose child ends at once with code 0; what was closed
+        /// is remembered.
+        #[derive(Default)]
+        struct Recorded {
+            spawned: Mutex<u64>,
+            closed: Mutex<Vec<u64>>,
+        }
+
+        impl Terminals for Recorded {
+            fn spawn(&self, _: SpawnRequest) -> Result<u64, String> {
+                let mut spawned = self.spawned.lock().unwrap();
+                *spawned += 1;
+                Ok(*spawned)
+            }
+
+            fn wait(&self, _: u64) -> Result<RunExit, String> {
+                Ok(RunExit {
+                    code: Some(0),
+                    killed: false,
+                })
+            }
+
+            fn close(&self, terminal: u64) -> Result<(), String> {
+                self.closed.lock().unwrap().push(terminal);
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn a_tasks_next_run_closes_the_terminal_of_its_last() {
+            let state_dir = std::env::temp_dir()
+                .join(format!("zeughaus-maintain-close-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&state_dir);
+            let terminals = Arc::new(Recorded::default());
+            let host = JobHost::new(
+                Arc::clone(&terminals) as Arc<dyn Terminals>,
+                Arc::new(RunDirs::new(&state_dir, DEFAULT_KEEP_RUNS)),
+            );
+            let task = Task {
+                name: "rust".to_owned(),
+                command: vec!["true".to_owned()],
+                every_minutes: 60,
+                timeout_minutes: 30,
+            };
+            let (alerts, _received) = std::sync::mpsc::channel();
+            let run = |last| {
+                run_task(
+                    &host,
+                    &state_dir,
+                    Path::new("zeughausd"),
+                    &task,
+                    last,
+                    &alerts,
+                )
+            };
+
+            run(None);
+            let first = load_state(&state_dir, "rust").expect("the first run is recorded");
+            assert_eq!(first.terminal, Some(1));
+            assert!(
+                terminals.closed.lock().unwrap().is_empty(),
+                "a finished run keeps its log"
+            );
+
+            run(Some(first));
+            assert_eq!(*terminals.closed.lock().unwrap(), [1]);
+            let second = load_state(&state_dir, "rust").expect("the second run is recorded");
+            assert_eq!(second.terminal, Some(2));
+            let _ = std::fs::remove_dir_all(&state_dir);
+        }
     }
 }

@@ -84,6 +84,7 @@ mod tests {
                 code: Some(0),
                 killed: false,
                 run: Some("/runs/7".to_owned()),
+                terminal: Some(12),
             }
         }
 
