@@ -5,7 +5,7 @@
 
 . "$(dirname "$0")/lib.sh"
 
-ALL="topology shell nat users job live-transcript session editor"
+ALL="topology shell nat users job release live-transcript session editor"
 
 run() {
     local script=$SIM_DIR/scenarios/$1.sh

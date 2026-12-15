@@ -4,12 +4,12 @@
 # zeughausd as a system service, git for the jobs and sessions, iproute2 and
 # iptables for the routes and the NAT of the gateways), what the headless
 # editor loads (its libraries, Mesa's software Vulkan driver, fonts) and
-# what the scenarios read results with (jq, openssl, tesseract).
+# what the scenarios read results with (curl, jq, openssl, tesseract).
 FROM docker.io/library/debian:13
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates dbus dbus-user-session git iproute2 iptables jq \
+        ca-certificates curl dbus dbus-user-session git iproute2 iptables jq \
         libpam-systemd netcat-openbsd openssl procps systemd \
         systemd-container systemd-sysv \
         fonts-dejavu-core libdbus-1-3 libegl1 libfontconfig1 libvulkan1 \

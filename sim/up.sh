@@ -152,12 +152,13 @@ pem_fingerprint() {
         sha256sum | sed "s/^\([0-9a-f]*\).*/sha256:\1/"' fingerprint "$2"
 }
 
-# Starts the CI on its state directory, its log in /var/log/zh/ci.log.
+# Starts the CI on its state directory, its log in /var/log/zh/ci.log; its
+# HTTPS listener serves the releases on port 7451.
 start_ci() {
     as_root "$CI" sh -c "pkill -x zeughaus-ci; while pgrep -x zeughaus-ci >/dev/null; do sleep 0.1; done
         rm -f $CI_STATE/endpoint; mv -f /var/log/zh/ci.log /var/log/zh/ci.log.old 2>/dev/null; true"
     spawn_as "$CI" root sh -c \
-        "exec $ZH/zeughaus-ci --state-dir $CI_STATE serve --listen $CI_IP:$CI_PORT >/var/log/zh/ci.log 2>&1"
+        "exec $ZH/zeughaus-ci --state-dir $CI_STATE serve --listen $CI_IP:$CI_PORT --https $CI_IP:7451 >/var/log/zh/ci.log 2>&1"
     wait_until 30 as_root "$CI" test -s "$CI_STATE/endpoint" ||
         fail "the CI wrote no endpoint within 30 s: $(as_root "$CI" tail -5 /var/log/zh/ci.log)"
 }
