@@ -4,29 +4,23 @@
 # machine = "sadala"
 # secrets = ["ZEUGHAUS_UPDATE_KEY", "ZEUGHAUS_GITHUB_TOKEN"]
 # timeout_minutes = 60
+# publish = true
 # [env]
 # GITHUB_REPO = "tuco86/zeughaus"
 # UPDATES_DIR = "/var/www/zeughaus-updates"
 # ///
 # Collects the four platform archives into one signed release bundle and
-# publishes it: to the update channel the installed daemons and CIs poll
-# (Caddy serves $UPDATES_DIR under /updates/), and for nightly and tag events also as a
-# GitHub release. Runs no cargo: the bundling tool is the zh of
+# publishes it as the job's output, which the CI keeps as the release of
+# the pipeline's channel: what the installed daemons, CIs and editors follow
+# and deploy/bootstrap.sh installs from. For nightly and tag events it also
+# becomes a GitHub release. Runs no cargo: the bundling tool is the zh of
 # the linux-arm64 archive, which is why this job needs sadala (aarch64).
 set -euo pipefail
 
 . "$CI_WORKSPACE/.zeughaus-ci/build.sh"
 version=$(version)
 
-case "$CI_EVENT" in
-push) channel=dev ;;
-nightly) channel=nightly ;;
-tag) channel=release ;;
-*)
-    echo "unknown CI_EVENT '$CI_EVENT'"
-    exit 1
-    ;;
-esac
+channel=$CI_CHANNEL
 if [ "$CI_EVENT" = tag ] && [ "$CI_REF" != "v$version" ]; then
     echo "tag $CI_REF does not match workspace version $version"
     exit 1
@@ -58,10 +52,13 @@ tar -C "$work/tool" -xzf "$work/files/zeughaus-$version-linux-arm64.tar.gz" \
     --sha "$CI_SHA" --version "$version" --out "$work/bundle" "$work"/files/*
 unset ZEUGHAUS_UPDATE_KEY
 "$work/tool/zh" release verify "$work/bundle"
+# The release the CI keeps.
+cp "$work/bundle"/* "$CI_OUTPUT/"
 # Caddy runs as another user.
 chmod -R a+rX "$work/bundle"
 
-# The update channel: one directory per build and `latest` naming the newest.
+# The former update channel, until every host follows the CI's releases:
+# one directory per build and `latest` naming the newest.
 # A rerun of an older pipeline never moves `latest` backwards.
 dest="$UPDATES_DIR/$channel"
 mkdir -p "$dest"
