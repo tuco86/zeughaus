@@ -1928,14 +1928,29 @@ kept. `zeughaus-ci secrets-check`, the repository setup lines and every
 start of `serve` list each own secret and, read through a job token as a
 job reads them, each granted one as present or missing.
 
-A user's shells and agent sessions get the zeughaus secrets of their kind
-(`zeughausd/src/shim/secrets.rs`: the shim reads them through `get-secret
---json` with its user's own OpenBao credentials): a project's work shell
-`zeughaus/<origin>/shell`, then `zeughaus/shell`; an agent session
-`zeughaus/<origin>/omp`, `zeughaus/omp`, then the two `shell` documents; a
-pane's shell `zeughaus/shell`. What the spawn request or the shim's own
-environment sets wins, and a value over several lines is left out. A user
-without credentials gets terminals without them, and the shim logs why.
+A user's shells and agent sessions read the zeughaus secrets of their kind
+through an OpenBao token of their own (`zeughausd/src/shim/secrets.rs`, the
+names in `zeughaus_link::secrets`): the shim logs in as its user with the
+AppRole files `get-secret` uses and mints one token through the token role
+`zeughaus-terminal`, with the policy `zeughaus-read-shell` for a project's
+work shell (`zeughaus/<origin>/shell`, then `zeughaus/shell`) and a pane's
+shell (`zeughaus/shell`), `zeughaus-read-omp` for an agent session
+(`zeughaus/<origin>/omp`, then `zeughaus/omp`): an orphan, not renewable,
+168 h at most, bound to the WireGuard network. The policies are per kind
+for every origin, so a token can read another project's document of its
+kind when asked for it by name; they keep accidents out, and agents run as
+the user anyway. The shim writes the token into a 0600 file
+(`$XDG_RUNTIME_DIR/zeughaus-tokens/`, else a directory of the user's in the
+temporary one) and starts the child with `ZEUGHAUS_BAO_TOKEN_FILE`,
+`ZEUGHAUS_SECRET_DOCUMENTS` and `BAO_ADDR`, never a value; it masks the
+documents' values in the log as it masks a job's, and revokes the token and
+removes its file once the child ended. `zh secret list|get|exec|set|delete`
+(`zeughaus-cli/src/secret.rs`) reads with that token, the first document
+holding a name winning, and writes as the user (check-and-set on the
+document's version). A user without credentials, or an OpenBao that mints
+nothing within 10 s, gets the terminal without a token and
+`ZEUGHAUS_SECRET_ERROR` saying why. The omp plugin refuses a bash command
+that would print a value into an agent's transcript (`omp-plugin/src/secrets.ts`).
 
 **Releases and the updater.** zeughaus's own `.zeughaus-ci/` produces the
 releases its hosts follow. Per platform one build job,

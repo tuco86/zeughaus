@@ -25,7 +25,7 @@ build of the editor compiles and edits locally (it reaches no host yet).
 ```
 zeughaus/              # binary: the iced editor; edits the graph and views results, never executes
 zeughausd/             # binary: `serve` is a host's daemon (host key, routing, the users' workspaces and activity; starts workers and shims as their users), `worker` a user's process (executes the graphs, runs jobs, maintenance, the CI jobs it is assigned and agent sessions), `shim` one terminal (PTY and kraxn recorder); `install` writes a host's profile, `update status|rollback` and `version` report and undo updates; `timeout` and `image-lock` wrap a CI job's programs
-zeughaus-cli/          # binary `zh`: the command line for a person or a script, noun then verb: `host`, `term`, `node`, `worker` find hosts and drive their terminals and workers; `ci`, `repo`, `pipeline`, `job`, `state`, `ticket`, `claim`, `ask` ask the CI; `session` describes and opens agent sessions and holds the plan/master sessions and work shells a worker opens; `maintenance`, `checkout`, `claude`, `version`, and `release` makes and checks signed bundles
+zeughaus-cli/          # binary `zh`: the command line for a person or a script, noun then verb: `host`, `term`, `node`, `worker` find hosts and drive their terminals and workers; `ci`, `repo`, `pipeline`, `job`, `state`, `ticket`, `claim`, `ask` ask the CI; `session` describes and opens agent sessions and holds the plan/master sessions and work shells a worker opens; `secret` reads and writes a terminal's secrets in OpenBao; `maintenance`, `checkout`, `claude`, `version`, and `release` makes and checks signed bundles
 zeughaus-ci/           # binary: the CI service; schedules pipelines onto enlisted runners, webhook intake, manual-run uploads, routes editors to the hosts parked at it, archives the logs of jobs and agent sessions; follows a release channel itself (`install ci`, `update`, `version`)
 zeughaus-blobs/        # artifact sets by content: manifests of files by BLAKE3 root, the CI's compressed blob store and the workers' raw caches, materialization, sweeping
 zeughaus-update/       # the self-updater zeughausd and zeughaus-ci share: signed manifest, fetch, preflight, install with `.previous`, trial and rollback, and the helpers of the `install` profiles (`host`)
@@ -48,7 +48,7 @@ zeughaus-theme/        # the editor's theme: iced theme paired with a terminal c
 vm/win11/              # scripts: headless Windows 11 guest under QEMU/KVM, the `win11` machine of tuco-pc's `zeughaus` runner (boot, toolchain, per-boot prepare.ps1); toolchain.ps1 also provisions a Windows runner host
 deploy/                # bootstrap.sh (downloads, checks and runs a build's `install <profile>`), setup-system.sh, setup-sadala.sh, setup-windows.sh (the one-time part of a host); zeughausd.service (the root daemon's unit), desktop/ (the user unit), the desktop entry template, macos-app.sh and the bundle's Info.plist; runner/ (ssh config, enlist.toml.example) and ci/ (CI unit, ci.toml.example, openbao.sh), macos/ (launchd agent), windows/ (host setup, bootstrap.ps1, maintain.toml)
 sim/                   # podman simulation of the stack: hosts behind NAT, a CI and a headless editor (`up.sh`, `run.sh <scenario>|all`, `down.sh`)
-omp-plugin/            # the zeughaus omp plugin (the skills zeughaus-ci and zeughaus-hosts + extension), published as the npm package @tuco86/zeughaus-omp; it registers the agents' CI tools and asks the CI over the npm package weida (npmjs.org); fixtures/ holds the texts it shares with `zh`
+omp-plugin/            # the zeughaus omp plugin (the skills zeughaus-ci, zeughaus-hosts and zeughaus-secrets + extension), published as the npm package @tuco86/zeughaus-omp; it registers the agents' CI tools and asks the CI over the npm package weida (npmjs.org); fixtures/ holds the texts it shares with `zh`
 ```
 
 weida (the QUIC transport) is pinned in the root `Cargo.toml` to one commit
@@ -311,7 +311,7 @@ materialization of a state version; every other tool asks the CI itself.
 `zh` (package `zeughaus-cli`) is the command line for a person or a
 script, noun then verb: `host`, `term`, `node`, `worker`, `maintenance`,
 `checkout`, `ci`, `repo`, `pipeline`, `job`, `state`, `ticket`, `session`,
-`claim`, `ask`, `claude`, `release` and `version`; `zh --help` and `zh
+`claim`, `ask`, `claude`, `secret`, `release` and `version`; `zh --help` and `zh
 <noun> --help` describe every command with its output, exit codes and an
 example. The agent tools are its commands too, with the same texts: `zh ci
 status`, `zh repo show [<path>]`, `zh pipeline
@@ -574,10 +574,13 @@ with the AppRole `zeughaus` that `deploy/ci/openbao.sh`, run on sadala,
 seals to the CI user; a job's in `secret/zeughaus/<origin>/shell`, then
 `secret/zeughaus/shell`, which the job's runner reads through a wrapped,
 single-use job token the CI hands it, and the job's terminal masks in its
-log). A user's pane shells start with the global `shell` document in their
-environment, its work shells and agent sessions with their project's and
-the global `shell` (and, for sessions, `omp`) documents, read with that
-user's own credentials. Its binary is
+log). A user's terminals hold no secret value in their environment: each
+gets an OpenBao token of its own, a 0600 file `$ZEUGHAUS_BAO_TOKEN_FILE`
+that reads only its documents (a pane's shell the global `shell` document,
+a work shell its project's and the global `shell`, an agent session its
+project's and the global `omp`), lives 7 days at most and is revoked when
+the terminal's program ends; `zh secret list|get|exec|set|delete` uses it
+(skill `zeughaus-secrets`). Its binary is
 `/var/lib/zeughaus-ci/bin/zeughaus-ci`, owned by that user, and it updates
 itself (see Updates). The wrapper
 `/usr/local/bin/zeughaus-ci` on sadala runs the binary as that user
