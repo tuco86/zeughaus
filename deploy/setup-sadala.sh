@@ -143,8 +143,12 @@ command -v storagebox-mount-setup >/dev/null || {
     echo "storagebox-mount-setup is missing on sadala" >&2
     exit 1
 }
-storagebox-mount-setup zeughaus-ci zeughaus-ci $ci_home/storage
-storagebox-mount-setup zeughaus zeughaus $run_home/storage
+# The helper refuses a sub-account it set up before ("mkdir: Already
+# exists"), so a mount that is up is left alone.
+sudo -u zeughaus-ci mountpoint -q $ci_home/storage ||
+    storagebox-mount-setup zeughaus-ci zeughaus-ci $ci_home/storage
+sudo -u zeughaus mountpoint -q $run_home/storage ||
+    storagebox-mount-setup zeughaus zeughaus $run_home/storage
 link_store() {
     user=\$1 home=\$2 state=\$3
     shift 3
