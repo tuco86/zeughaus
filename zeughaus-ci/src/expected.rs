@@ -119,6 +119,7 @@ mod tests {
                     interpreter: "sh".to_owned(),
                     state: Vec::new(),
                     state_save: zeughaus_link::enlist::StateSave::Success,
+                    publish: false,
                 },
                 status,
                 note: String::new(),

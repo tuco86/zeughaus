@@ -130,8 +130,8 @@ pub(super) fn run(args: HostArgs) -> ! {
     inflight.drain(DRAIN_TIMEOUT);
     // A restart keeps the socket path: the next image binds it again, and a
     // client polling `size` sees it come back.
-    if let Some(restore) = host.restart.take() {
-        let e = crate::restart::exec(&restore);
+    if let Some((exe, restore)) = host.restart.take() {
+        let e = crate::restart::exec(&exe, &restore);
         eprintln!("[remote] restart failed: {e}");
     }
     let _ = std::fs::remove_file(&args.control);
@@ -163,9 +163,10 @@ struct Host {
     /// `quit` is answered once the app has actually ended.
     quit_replies: Vec<mpsc::Sender<String>>,
     exit: Option<i32>,
-    /// Set by `Message::RestartExec`: the restore file the next image reads.
-    /// The `exec` happens after the loop, once every reply is written.
-    restart: Option<std::path::PathBuf>,
+    /// Set by `Message::RestartExec`: the binary to start and the restore
+    /// file it reads. The start happens after the loop, once every reply
+    /// is written.
+    restart: Option<(PathBuf, PathBuf)>,
     /// Whether the left button is down, for the pointer a recording draws.
     pressed: bool,
     recording: Option<Recording>,
@@ -361,8 +362,8 @@ impl Host {
     /// Runs the app's `update`, starts the task it returns, resubscribes,
     /// and asks for a frame the way a window redraws after an update.
     fn update(&mut self, message: Message) {
-        if let Message::RestartExec(restore) = message {
-            self.restart = Some(restore);
+        if let Message::RestartExec { exe, restore } = message {
+            self.restart = Some((exe, restore));
             self.exit = Some(1);
             return;
         }

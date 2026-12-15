@@ -28,7 +28,7 @@ use zeughaus_link::enlist::{
 
 use crate::archive::{Order, Orders};
 use crate::channels::{self, Channels};
-use crate::config::{CiConfig, RepoConfig, RunnerOs, Shared};
+use crate::config::{CiConfig, RepoConfig, RunnerOs, Shared, valid_name};
 use crate::docs::{self, Filed};
 use crate::event::{self, CiEvent, EventKind, Upstream, UpstreamDone, UpstreamJob};
 use crate::forge::{self, State, Status};
@@ -531,6 +531,24 @@ pub enum Msg {
     Archived {
         run: String,
     },
+    /// The CI holds the output set of run `run` as the release of its
+    /// channel (the build), or could not store it.
+    Published {
+        run: String,
+        result: Result<u64, String>,
+    },
+}
+
+/// What the artifact service is asked to keep as a channel's release: the
+/// output set of `run`, which `producer` holds, as build `number` of
+/// `channel` of `repo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publish {
+    pub repo: String,
+    pub channel: String,
+    pub number: u64,
+    pub run: String,
+    pub producer: String,
 }
 
 /// A run whose program ended while the archive did not hold the end of its
@@ -583,6 +601,15 @@ struct Scheduler {
     held: HashMap<String, Held>,
     /// Active runs whose archive holds the end of their log already.
     archived: HashSet<String>,
+    /// Where a job with `publish = true` that succeeded hands its output set
+    /// over, to be kept as its channel's release.
+    publish: tokio::sync::mpsc::UnboundedSender<Publish>,
+    /// Runs whose release is being stored: the end they reported, which
+    /// finishes them once the CI holds the set. Not persisted: a restarted
+    /// CI hears the end again at the runner's next hello.
+    publishing: HashMap<String, RunEnd>,
+    /// The outcome of each stored release, for the run's finish to read.
+    published: HashMap<String, Result<u64, String>>,
 }
 
 /// A default branch that turned red, or stays red: for the editors'
@@ -613,6 +640,7 @@ pub struct Started {
 }
 
 /// Starts the CI scheduler thread.
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     state_dir: &Path,
     config: Arc<Shared>,
@@ -621,6 +649,7 @@ pub fn start(
     docs_lock: Arc<Mutex<()>>,
     docs_tx: Sender<String>,
     archive: Orders,
+    publish: tokio::sync::mpsc::UnboundedSender<Publish>,
 ) -> Started {
     let current = config.get();
     eprintln!(
@@ -637,7 +666,7 @@ pub fn start(
         .spawn(move || {
             let mut scheduler = Scheduler::new(
                 state_dir, config, secrets, runners, docs_lock, docs_tx, rx, alerts, changes,
-                archive,
+                archive, publish,
             );
             scheduler.recover();
             loop {
@@ -669,6 +698,7 @@ impl Scheduler {
         alerts: Sender<Alert>,
         changes: Sender<CiChange>,
         archive: Orders,
+        publish: tokio::sync::mpsc::UnboundedSender<Publish>,
     ) -> Scheduler {
         Scheduler {
             statuses: forge::poster(state_dir.clone(), Arc::clone(&secrets)),
@@ -687,6 +717,9 @@ impl Scheduler {
             changes,
             handoffs: HashMap::new(),
             archive,
+            publish,
+            publishing: HashMap::new(),
+            published: HashMap::new(),
             held: HashMap::new(),
             archived: HashSet::new(),
         }
@@ -1879,6 +1912,7 @@ impl Scheduler {
             ("CI_PIPELINE".into(), pipeline.number.to_string()),
             ("CI_JOB".into(), job.name.clone()),
             ("CI_ACTOR".into(), pipeline.event.actor.clone()),
+            ("CI_CHANNEL".into(), pipeline.channel.clone()),
         ];
         if let Some(up) = &pipeline.event.upstream {
             env.push(("CI_UPSTREAM_REPO".into(), up.repo.clone()));
@@ -1894,7 +1928,8 @@ impl Scheduler {
         env.extend(job.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         let mut state = Vec::with_capacity(job.state.len());
         for name in &job.state {
-            let version = crate::state::latest(&self.state_dir, &pipeline.repo, name)
+            let version = crate::shelf::Shelf::state(&self.state_dir)
+                .latest(&pipeline.repo, name)
                 .map_err(|e| format!("cannot read state {name}: {e}"))?;
             state.push(StateMount {
                 name: name.clone(),
@@ -1980,6 +2015,22 @@ impl Scheduler {
             Msg::RunnerGone { name } => eprintln!("[ci] runner {name} disconnected"),
             Msg::FromRunner { name, message } => self.on_runner_message(&name, message),
             Msg::Archived { run } => self.on_archived(run),
+            Msg::Published { run, result } => self.on_published(run, result),
+        }
+    }
+
+    /// The CI holds the release of `run`, or could not store it: the run
+    /// finishes with what it reported.
+    fn on_published(&mut self, run: String, result: Result<u64, String>) {
+        let Some(end) = self.publishing.remove(&run) else {
+            return;
+        };
+        let active = self
+            .locate(&run)
+            .filter(|&(pi, ji)| self.running[pi].jobs[ji].status.is_active());
+        if let Some((pi, ji)) = active {
+            self.published.insert(run, result);
+            self.finish_job(pi, ji, end);
         }
     }
 
@@ -2304,17 +2355,70 @@ impl Scheduler {
             record.def.name.clone(),
         );
         let run = run_id(&repo, number, &job);
+        let state_failed = end
+            .state
+            .iter()
+            .any(|r| matches!(r.outcome, StateOutcome::Failed { .. }));
+        let mut succeeded = end.code == Some(0) && !state_failed;
+        // A job that publishes stays active until the CI holds its output
+        // as the channel's release: only then may its runner drop the set.
+        let mut published = None;
+        let mut publish_failed = None;
+        match self.published.remove(&run) {
+            Some(Ok(build)) => {
+                published = Some(format!("published {} build {build}", pipeline.channel));
+            }
+            Some(Err(e)) => {
+                succeeded = false;
+                publish_failed = Some(format!("publish failed: {e}"));
+            }
+            None if succeeded && record.def.publish => {
+                if let Some(reported) = self.publishing.get_mut(&run) {
+                    // Reported again while the release is stored.
+                    *reported = end;
+                    return;
+                }
+                if pipeline.event.kind == EventKind::Manual {
+                    published = Some("not published (manual run)".to_owned());
+                } else if !end.artifacts {
+                    succeeded = false;
+                    publish_failed = Some("publish failed: the job left no output".to_owned());
+                } else if !valid_name(&pipeline.channel) {
+                    succeeded = false;
+                    publish_failed = Some(format!(
+                        "publish failed: {} is no release channel name",
+                        pipeline.channel
+                    ));
+                } else {
+                    let order = Publish {
+                        repo: repo.clone(),
+                        channel: pipeline.channel.clone(),
+                        number,
+                        run: run.clone(),
+                        producer: record.runner.clone().unwrap_or_default(),
+                    };
+                    match self.publish.send(order) {
+                        Ok(()) => {
+                            self.publishing.insert(run, end);
+                            return;
+                        }
+                        Err(_) => {
+                            succeeded = false;
+                            publish_failed =
+                                Some("publish failed: the CI stores no releases".to_owned());
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        let record = &self.running[pi].jobs[ji];
         let elapsed = now.saturating_sub(record.started.unwrap_or(now));
         let timeout_minutes = record.def.timeout_minutes;
         let record_runner = record.runner.clone();
         self.revoke_handoff(&run);
         self.job_ended(pi, ji);
         let dir = transcript_dir(&self.state_dir, &repo, number, &job);
-        let state_failed = end
-            .state
-            .iter()
-            .any(|r| matches!(r.outcome, StateOutcome::Failed { .. }));
-        let succeeded = end.code == Some(0) && !state_failed;
         let state_note = state_note(&end);
 
         let exit = format!(
@@ -2326,13 +2430,16 @@ impl Scheduler {
             eprintln!("[ci] {repo} #{number} {job}: {e}");
         }
         let (state, mut note, excerpt) = if succeeded {
-            (
-                State::Success,
-                format!("passed in {}m{}s", elapsed / 60, elapsed % 60),
-                None,
-            )
+            let mut note = format!("passed in {}m{}s", elapsed / 60, elapsed % 60);
+            if let Some(published) = published {
+                note.push_str("; ");
+                note.push_str(&published);
+            }
+            (State::Success, note, None)
         } else if self.running[pi].cancelled {
             (State::Error, CANCELLED.to_owned(), None)
+        } else if let Some(why) = publish_failed {
+            (State::Failure, why, None)
         } else if end.code == Some(0) {
             // The job passed and a store could not be saved: the fragments
             // say why.
@@ -3275,6 +3382,7 @@ mod tests {
             interpreter: "sh".to_owned(),
             state: Vec::new(),
             state_save: zeughaus_link::enlist::StateSave::Success,
+            publish: false,
         }
     }
 
@@ -3905,6 +4013,7 @@ mod tests {
                 rx,
                 alerts,
                 changes,
+                tokio::sync::mpsc::unbounded_channel().0,
                 tokio::sync::mpsc::unbounded_channel().0,
             )
         }
@@ -5005,8 +5114,9 @@ mod tests {
                     path: "d".to_owned(),
                 }],
             };
-            crate::state::record(&state, "view", "corpus", 3, &manifest).unwrap();
-            crate::state::record(&state, "view", "corpus", 4, &manifest).unwrap();
+            let shelf = crate::shelf::Shelf::state(&state);
+            shelf.record("view", "corpus", 3, &manifest).unwrap();
+            shelf.record("view", "corpus", 4, &manifest).unwrap();
             let job = || keeping(record("a", &[], "x", Pending), StateSave::Always);
 
             s.running.push(numbered(5, vec![job()]));
@@ -5094,6 +5204,88 @@ mod tests {
                 "{}",
                 saved.note
             );
+            let _ = std::fs::remove_dir_all(&state);
+        }
+
+        #[test]
+        fn a_publishing_job_finishes_once_the_ci_holds_its_release() {
+            let state = scratch("publish");
+            let mut s = scheduler(&state);
+            let (publish, mut orders) = tokio::sync::mpsc::unbounded_channel();
+            s.publish = publish;
+            let _x = connect(&s.runners, "x", 0);
+            let publishing = || {
+                let mut job = record("a", &[], "x", JobStatus::Running);
+                job.def.publish = true;
+                job
+            };
+            let finish = |s: &mut Scheduler, run: &str| {
+                s.runners.assign(run, "x");
+                s.handle(Msg::FromRunner {
+                    name: "x".to_owned(),
+                    message: FromRunner::Finished {
+                        run: run.to_owned(),
+                        end: RunEnd {
+                            code: Some(0),
+                            killed: false,
+                            timed_out: false,
+                            artifacts: true,
+                            state: Vec::new(),
+                            session_request: None,
+                        },
+                    },
+                });
+            };
+            let job = |s: &Scheduler, i: usize| {
+                let job = &s.running[i].jobs[0];
+                (job.status, job.note.clone())
+            };
+
+            // Held until the CI holds the set, then succeeded with the build.
+            s.running.push(numbered(12, vec![publishing()]));
+            finish(&mut s, "view.12.a");
+            assert_eq!(s.running[0].jobs[0].status, JobStatus::Running);
+            assert_eq!(
+                orders.try_recv(),
+                Ok(Publish {
+                    repo: "view".to_owned(),
+                    channel: "dev".to_owned(),
+                    number: 12,
+                    run: "view.12.a".to_owned(),
+                    producer: "x".to_owned(),
+                })
+            );
+            s.handle(Msg::Published {
+                run: "view.12.a".to_owned(),
+                result: Ok(12),
+            });
+            let (status, note) = job(&s, 0);
+            assert_eq!(status, JobStatus::Succeeded);
+            assert!(note.ends_with("; published dev build 12"), "{note}");
+
+            // A release the CI could not store fails the job.
+            s.running.push(numbered(13, vec![publishing()]));
+            finish(&mut s, "view.13.a");
+            assert!(orders.try_recv().is_ok());
+            s.handle(Msg::Published {
+                run: "view.13.a".to_owned(),
+                result: Err("x".to_owned()),
+            });
+            assert_eq!(
+                job(&s, 1),
+                (JobStatus::Failed, "publish failed: x".to_owned())
+            );
+
+            // A manual run publishes nothing.
+            let mut manual = numbered(14, vec![publishing()]);
+            manual.event.kind = EventKind::Manual;
+            manual.event.upload = Some("u1".to_owned());
+            s.running.push(manual);
+            finish(&mut s, "view.14.a");
+            let (status, note) = job(&s, 2);
+            assert_eq!(status, JobStatus::Succeeded);
+            assert!(note.ends_with("; not published (manual run)"), "{note}");
+            assert!(orders.try_recv().is_err());
             let _ = std::fs::remove_dir_all(&state);
         }
 

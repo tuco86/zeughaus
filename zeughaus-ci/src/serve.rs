@@ -386,7 +386,7 @@ impl CiServer {
                 if !self.config.get().repos.contains_key(&repo) {
                     return error(&format!("no repository {repo}"));
                 }
-                accepted(crate::state::delete(&self.state_dir, &repo, &name, version))
+                accepted(crate::shelf::Shelf::state(&self.state_dir).delete(&repo, &name, version))
             }
             CiRequest::Claim { subject, holder } => {
                 match self.sessions.claim(subject, holder, crate::now_secs()) {
@@ -1727,6 +1727,7 @@ mod tests {
                 interpreter: "sh".to_owned(),
                 state: Vec::new(),
                 state_save: zeughaus_link::enlist::StateSave::Success,
+                publish: false,
             },
             status,
             note: String::new(),

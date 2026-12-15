@@ -16,6 +16,7 @@ pub mod log;
 #[cfg(windows)]
 pub mod logon;
 pub mod net;
+pub mod release_source;
 pub mod router;
 #[cfg(windows)]
 pub mod service;
@@ -308,17 +309,26 @@ fn run(serve: &Serve, controls: Controls) -> Result<Signal, String> {
     let _upstream = upstream::start(&daemon);
     supervise_workers(&daemon);
     let updated = Arc::new(tokio::sync::Notify::new());
-    {
-        let updated = Arc::clone(&updated);
-        let dir = state_dir.to_owned();
-        zeughaus_update::start(
-            state_dir,
-            exe.clone(),
-            zeughaus_update::Product::Daemon,
-            Box::new(|| true),
-            Box::new(move || updated.notify_one()),
-            Box::new(move |from: &Path| crate::install::refresh(&dir, from)),
-        );
+    match shared.config.ci.first() {
+        Some(ci) => {
+            let source = release_source::CiSource::new(
+                rt.handle().clone(),
+                shared.runtime.requester(shared.relays.tls()),
+                &ci.url,
+            );
+            let updated = Arc::clone(&updated);
+            let dir = state_dir.to_owned();
+            zeughaus_update::start(
+                state_dir,
+                exe.clone(),
+                zeughaus_update::Product::Daemon,
+                Box::new(source),
+                Box::new(|| true),
+                Box::new(move || updated.notify_one()),
+                Box::new(move |from: &Path| crate::install::refresh(&dir, from)),
+            );
+        }
+        None => eprintln!("[update] no [[ci]] in zeughausd.toml: not following a channel"),
     }
     eprintln!(
         "[daemon] {} serves {} at {socket}",

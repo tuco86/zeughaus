@@ -32,8 +32,8 @@ mod prefs;
 // The headless editor and its control client, behind the `remote` feature.
 #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
 mod remote;
-// Replacing this process with a fresh build of itself on SIGUSR1.
-#[cfg(unix)]
+// Replacing this process with a fresh start of itself, or of a newer build.
+#[cfg(not(target_arch = "wasm32"))]
 mod restart;
 // The weida client under the feed: the runtime, the trust, the first dial,
 // the routes to the hosts.
@@ -45,6 +45,9 @@ mod transport;
 mod term;
 // The chrome's surface colours and style closures, ported from griasdi.
 mod style;
+// Following a release channel: newer builds fetched, staged and offered.
+#[cfg(not(target_arch = "wasm32"))]
+mod update;
 mod workspace;
 
 use app::App;
@@ -55,9 +58,28 @@ use app::App;
 pub(crate) const WINDOW_SIZE: iced::Size = iced::Size::new(1280.0, 800.0);
 
 fn main() -> iced::Result {
-    // Before anything else: a rebuild may replace the file at any moment,
+    // `zeughaus version` is what an update's preflight and the build job's
+    // stamp check ask; it answers before anything else happens.
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "version")
+    {
+        println!(
+            "{} build {}",
+            env!("CARGO_PKG_VERSION"),
+            zeughaus_update::manifest::own_build()
+        );
+        std::process::exit(0);
+    }
+
+    // A newer build this editor staged takes the start over.
+    #[cfg(not(target_arch = "wasm32"))]
+    update::boot();
+
+    // As early as it can be: a rebuild may replace the file at any moment,
     // and only the path seen now names the binary a restart should run.
-    #[cfg(unix)]
+    #[cfg(not(target_arch = "wasm32"))]
     restart::remember_exe();
 
     // Surface Rust panics in the browser console on wasm.

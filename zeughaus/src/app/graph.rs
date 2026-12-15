@@ -1001,7 +1001,7 @@ impl App {
     }
 
     /// The graphs no runner holds: what the restore file of a restart carries.
-    #[cfg(unix)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn local_document(&self) -> GraphDocument {
         let members: Vec<NodeId> = self
             .node_order

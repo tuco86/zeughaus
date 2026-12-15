@@ -30,6 +30,7 @@
 //! | [`ARTIFACTS_PATH`] | CI | [`enlist::ArtifactRequest`]: a run's artifact set, streamed as chunks |
 //! | [`MANUAL_PATH`] | CI | [`manual`]: a working-tree snapshot and its bundles |
 //! | [`STATE_PATH`] | CI | [`ci::StateDownload`]: one version of a job state store |
+//! | [`RELEASES_PATH`] | CI | [`release`]: a channel's newest build and files of a build |
 //!
 //! [`credentials`] is the part every end must agree on before any of that:
 //! the files that hold the identities, and the `endpoint` file through which
@@ -58,6 +59,7 @@ pub mod maintain;
 pub mod manual;
 pub mod names;
 pub mod projects;
+pub mod release;
 pub mod route;
 pub mod runs;
 pub mod secrets;
@@ -155,3 +157,8 @@ pub const MANUAL_PATH: &str = "/manual";
 /// [`ci::StateDownload`] frame in, the version's manifest and blobs out.
 /// Served by the CI to editors' client keys, not to runners.
 pub const STATE_PATH: &str = "/state";
+
+/// The exchange the channel releases of the CI's repositories are fetched
+/// on: a [`release::ReleaseRequest`] frame in, the newest build or the files
+/// of one build out. Served by the CI to hosts and editors.
+pub const RELEASES_PATH: &str = "/releases";

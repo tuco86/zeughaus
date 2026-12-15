@@ -84,8 +84,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # `io-util` reads a frame off a stream, `time` paces the reconnects,
 # `macros` is `select!` between a stream and what to send on it, `sync` the
 # channel a terminal view's frames go up, `signal` is the SIGUSR1 that
-# restarts the editor.
-tokio = { version = "1", features = ["io-util", "time", "macros", "sync", "signal"] }
+# restarts the editor, `rt` the blocking pool an update is checked and
+# staged on.
+tokio = { version = "1", features = ["io-util", "time", "macros", "sync", "signal", "rt"] }
 # Sixteen random bytes, once per process, for the `ClientInstanceId` a
 # workspace attach names this editor by. Already in the tree under weida; a
 # full `rand` would be a generator this process has no other use for.
@@ -111,6 +112,11 @@ png = "0.18"
 # A terminal hyperlink the user explicitly activated, opened by the
 # platform's handler (`xdg-open`, `open`, `start`).
 open = "5.4"
+# The editor's own update: the signed manifest it checks and the copy it
+# stages (`zeughaus-update`), and the release files it fetches from the CI
+# like a state download (`zeughaus-blobs`).
+zeughaus-update.workspace = true
+zeughaus-blobs.workspace = true
 
 # macOS has no window icon at all: the one icon an app shows is the Dock's,
 # and a binary outside an `.app` bundle carries none. `NSApplication`'s

@@ -43,6 +43,10 @@ pub struct JobDef {
     /// When the end of a run saves `state`.
     #[serde(default)]
     pub state_save: StateSave,
+    /// The job's output set becomes the release of the pipeline's channel,
+    /// which the CI keeps and serves (`crate::shelf::Shelf::release`).
+    #[serde(default)]
+    pub publish: bool,
     /// Header keys that parse and do nothing, for `zeughaus-ci check` to
     /// name. Never stored.
     #[serde(skip)]
@@ -79,6 +83,8 @@ struct JobHeader {
     #[serde(default)]
     state: Vec<String>,
     state_save: Option<String>,
+    #[serde(default)]
+    publish: bool,
 }
 
 const START: &str = "# /// ci";
@@ -229,6 +235,7 @@ pub fn parse_job(file_name: &str, text: &str) -> Result<Option<JobDef>, String> 
         interpreter,
         state: header.state,
         state_save,
+        publish: header.publish,
         ignored_keys,
     }))
 }
@@ -250,6 +257,13 @@ mod tests {
         assert_eq!(job.env["FOO"], "1");
         assert_eq!(job.timeout_minutes, 240);
         assert_eq!(job.interpreter, "bash");
+    }
+
+    #[test]
+    fn publish_makes_the_output_the_channels_release() {
+        assert!(!parse_job("check.sh", SAMPLE).unwrap().unwrap().publish);
+        let text = "# /// ci\n# on = [\"push main\"]\n# publish = true\n# ///\n";
+        assert!(parse_job("release.sh", text).unwrap().unwrap().publish);
     }
 
     #[test]

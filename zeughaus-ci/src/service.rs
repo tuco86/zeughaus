@@ -22,8 +22,8 @@ use weida::{
     Binding, EndpointAddr, Fingerprint, Listener, Publisher, Runtime, RuntimeConfig, ServerTls,
 };
 use zeughaus_link::{
-    ARTIFACTS_PATH, CI_PATH, ENLIST_PATH, EVENTS_PATH, MANUAL_PATH, RuntimeEvent, SNAPSHOT_PATH,
-    STATE_PATH, TOPIC_CI, credentials,
+    ARTIFACTS_PATH, CI_PATH, ENLIST_PATH, EVENTS_PATH, MANUAL_PATH, RELEASES_PATH, RuntimeEvent,
+    SNAPSHOT_PATH, STATE_PATH, TOPIC_CI, credentials,
 };
 
 use crate::archive::Archive;
@@ -56,6 +56,10 @@ pub(crate) struct Args {
     /// Where the forges' webhooks are taken, over HTTP.
     #[arg(long, value_name = "HOST:PORT")]
     pub hook: Option<SocketAddr>,
+    /// Where the channel releases are served over HTTPS, under the CI's own
+    /// key, which a client pins as it pins the weida listener.
+    #[arg(long, value_name = "HOST:PORT")]
+    pub https: Option<SocketAddr>,
 }
 
 pub fn run(args: Args, state_dir: &Path) -> ExitCode {
@@ -218,12 +222,25 @@ fn serve(args: Args, state_dir: &Path) -> Result<std::convert::Infallible, Strin
     eprintln!("[ci] endpoint {}", bound.url);
     credentials::write_endpoint(state_dir, &bound.url)
         .map_err(|e| format!("cannot write the endpoint file: {e}"))?;
-    // Every pipeline is on disk, so an update is a plain restart.
+    if let Some(addr) = args.https {
+        crate::https::start(
+            &rt,
+            addr,
+            state_dir,
+            Arc::clone(&config),
+            credentials::runner_identity(state_dir)?,
+        )?;
+    }
+    // Every pipeline is on disk, so an update is a plain restart. The CI
+    // follows its own release shelf.
     match exe {
         Ok(exe) => zeughaus_update::start(
             state_dir,
             exe.clone(),
             zeughaus_update::Product::Ci,
+            Box::new(crate::release_source::ShelfSource {
+                state_dir: state_dir.to_path_buf(),
+            }),
             Box::new(|| true),
             Box::new(move || restart(&exe)),
             Box::new({
@@ -247,6 +264,7 @@ fn serve(args: Args, state_dir: &Path) -> Result<std::convert::Infallible, Strin
     let docs_lock = Arc::new(std::sync::Mutex::new(()));
     let hosts = Hosts::new();
     let (orders, archive_orders) = tokio::sync::mpsc::unbounded_channel();
+    let (publish_tx, mut publish_rx) = tokio::sync::mpsc::unbounded_channel();
     let Started {
         alerts,
         changes,
@@ -259,7 +277,10 @@ fn serve(args: Args, state_dir: &Path) -> Result<std::convert::Infallible, Strin
         Arc::clone(&docs_lock),
         docs_tx.clone(),
         orders.clone(),
+        publish_tx,
     );
+    // Where the artifact service reports the releases it stored.
+    let published_tx = tx.clone();
     let archive = Arc::new(Archive::new(
         state_dir.to_path_buf(),
         Arc::clone(&config),
@@ -351,6 +372,20 @@ fn serve(args: Args, state_dir: &Path) -> Result<std::convert::Infallible, Strin
             let service = Arc::new(service);
             service.sweep(Duration::ZERO);
             rt.spawn(Arc::clone(&service).accept(replier));
+            {
+                let service = Arc::clone(&service);
+                rt.spawn(async move {
+                    while let Some(order) = publish_rx.recv().await {
+                        let service = Arc::clone(&service);
+                        let published = published_tx.clone();
+                        tokio::spawn(async move {
+                            let run = order.run.clone();
+                            let result = service.publish(order).await;
+                            let _ = published.send(scheduler::Msg::Published { run, result });
+                        });
+                    }
+                });
+            }
             rt.spawn(async move {
                 let mut hourly = tokio::time::interval(Duration::from_secs(3600));
                 hourly.tick().await;
@@ -415,6 +450,16 @@ fn serve(args: Args, state_dir: &Path) -> Result<std::convert::Infallible, Strin
             ));
         }
         Err(e) => eprintln!("[ci] no state service: {e}"),
+    }
+    match listener.replier(RELEASES_PATH) {
+        Ok(replier) => {
+            rt.spawn(crate::releases::serve(
+                replier,
+                state_dir.to_path_buf(),
+                Arc::clone(&config),
+            ));
+        }
+        Err(e) => eprintln!("[ci] no release service: {e}"),
     }
     let publisher = match listener.publisher(EVENTS_PATH) {
         Ok(publisher) => Some(publisher),

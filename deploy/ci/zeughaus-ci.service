@@ -3,11 +3,12 @@ Description=Zeughaus CI (schedules pipelines onto enlisted runners, webhook inta
 
 [Service]
 Type=simple
-# The weida endpoint runners and editors dial (WireGuard only), and the
-# webhook intake Caddy forwards https://ci.doodleshnookie.net/hook/<repo> to.
-# `zeughaus-ci install ci` fills in the binary directory (~/bin, owned by
-# this user, so the CI can update itself).
-ExecStart=@BINDIR@/zeughaus-ci --state-dir %h/state serve --listen 10.8.0.1:7444 --hook 127.0.0.1:8686
+# The weida endpoint runners and editors dial (WireGuard only), the
+# webhook intake Caddy forwards https://ci.doodleshnookie.net/hook/<repo> to,
+# and the channel releases over HTTPS under the CI's own key (WireGuard
+# only; deploy/bootstrap.sh pins it). `zeughaus-ci install ci` fills in the
+# binary directory (~/bin, owned by this user, so the CI can update itself).
+ExecStart=@BINDIR@/zeughaus-ci --state-dir %h/state serve --listen 10.8.0.1:7444 --hook 127.0.0.1:8686 --https 10.8.0.1:7445
 # `systemctl --user reload zeughaus-ci` re-reads [repos] of ci.toml and the
 # onboarded repositories under ci/onboarded/; any other change takes a restart.
 ExecReload=/bin/kill -HUP $MAINPID

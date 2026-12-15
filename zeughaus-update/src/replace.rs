@@ -46,17 +46,8 @@ impl Replacement {
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
         if self.bundle {
-            // `ditto` keeps what an app bundle is made of: links, modes and
-            // the code signature.
             let _ = std::fs::remove_dir_all(&self.staged);
-            let output = Command::new("ditto")
-                .arg(&self.from)
-                .arg(&self.staged)
-                .output()
-                .map_err(|e| format!("cannot run ditto: {e}"))?;
-            if !output.status.success() {
-                return Err(format!("ditto: {}", crate::stderr_of(&output)));
-            }
+            ditto(&self.from, &self.staged)?;
         } else {
             std::fs::copy(&self.from, &self.staged)
                 .map_err(|e| format!("cannot write {}: {e}", self.staged.display()))?;
@@ -163,13 +154,13 @@ pub fn replace_aside(
 
 /// Puts `<target>.previous` back in place of `target`. `Ok(false)` when there
 /// is no previous one.
-pub fn restore(target: &Path, dir: bool) -> Result<bool, String> {
+pub fn restore(target: &Path) -> Result<bool, String> {
     let previous = previous_of(target);
     if !previous.exists() {
         return Ok(false);
     }
-    if dir || cfg!(windows) {
-        restore_aside(target, &previous, dir)?;
+    if cfg!(windows) {
+        restore_aside(target, &previous)?;
     } else {
         std::fs::rename(&previous, target)
             .map_err(|e| format!("cannot put {} back: {e}", previous.display()))?;
@@ -177,12 +168,12 @@ pub fn restore(target: &Path, dir: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The way back for a running Windows executable and for a directory: the
-/// failed `target` goes to `<target>.failed` and is removed if it can be (a
-/// running executable cannot; the next restore removes it).
-pub fn restore_aside(target: &Path, previous: &Path, dir: bool) -> Result<(), String> {
+/// The way back for a running Windows executable: the failed `target` goes
+/// to `<target>.failed` and is removed if it can be (a running executable
+/// cannot; the next restore removes it).
+pub fn restore_aside(target: &Path, previous: &Path) -> Result<(), String> {
     let failed = sibling(target, ".failed");
-    let _ = remove(&failed, dir);
+    let _ = remove(&failed, false);
     if target.exists() {
         std::fs::rename(target, &failed)
             .map_err(|e| format!("cannot move {} aside: {e}", target.display()))?;
@@ -191,7 +182,7 @@ pub fn restore_aside(target: &Path, previous: &Path, dir: bool) -> Result<(), St
         let _ = std::fs::rename(&failed, target);
         return Err(format!("cannot put {} back: {e}", previous.display()));
     }
-    let _ = remove(&failed, dir);
+    let _ = remove(&failed, false);
     Ok(())
 }
 
@@ -205,6 +196,21 @@ fn remove(path: &Path, dir: bool) -> std::io::Result<()> {
     match removed {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
+    }
+}
+
+/// Copies the app bundle `from` to `to` with `ditto`, which keeps what a
+/// bundle is made of: links, modes and the code signature.
+pub(crate) fn ditto(from: &Path, to: &Path) -> Result<(), String> {
+    let output = Command::new("ditto")
+        .arg(from)
+        .arg(to)
+        .output()
+        .map_err(|e| format!("cannot run ditto: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("ditto: {}", crate::stderr_of(&output)))
     }
 }
 

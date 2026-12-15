@@ -6,7 +6,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "The zeughaus self-updater: signed release manifests and the install of a published build"
+description = "The zeughaus self-updater: signed release manifests, the install of a published build and the editor's staged builds"
 
 [dependencies]
 # A release's manifest is signed with Ed25519 (`ring`) and lists every
@@ -20,6 +20,6 @@ serde_json = "1"
 toml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# `SIGUSR1` to the editors an update replaced, and the mask that says whether
-# one catches it.
+# `SIGUSR1` to the editors an install replaced, the mask that says whether
+# one catches it, and `access`: whether the editor's app may replace itself.
 libc = "0.2"

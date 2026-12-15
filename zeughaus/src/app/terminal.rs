@@ -497,7 +497,6 @@ impl App {
 
     /// Terminals this window has scrolled back, with how many rows above the
     /// live screen their view is: what a restart hands on.
-    #[cfg(unix)]
     pub(super) fn terminal_scrolls(&self) -> Vec<(RunnerKey, zeughaus_workspace::TerminalId, i64)> {
         self.terms
             .iter()

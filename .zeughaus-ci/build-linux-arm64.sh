@@ -19,5 +19,5 @@ stage_linux_share
 for bin in zeughaus zeughausd zh zeughaus-ci; do
     cp "$CARGO_TARGET_DIR/release/$bin" "$stage/"
 done
-step stamp_build "$CARGO_TARGET_DIR/release/zh" "$stage/zeughausd" "$stage/zh" "$stage/zeughaus-ci"
+step stamp_build "$CARGO_TARGET_DIR/release/zh" "$stage/zeughaus" "$stage/zeughausd" "$stage/zh" "$stage/zeughaus-ci"
 step pack_tar

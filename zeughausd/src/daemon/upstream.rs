@@ -42,7 +42,7 @@ impl Relays {
         }
     }
 
-    fn tls(&self) -> ClientTls {
+    pub(crate) fn tls(&self) -> ClientTls {
         ClientTls::new(Trust::by_address()).with_identity(self.identity.clone())
     }
 }

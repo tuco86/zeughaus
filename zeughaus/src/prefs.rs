@@ -4,7 +4,8 @@
 //! the whole choice there and nothing outlives the tab.
 //!
 //! Two things live under the state directory: `editor.toml`, one flat table
-//! small enough to edit by hand (theme, tab placement, open projects), and
+//! small enough to edit by hand (theme, tab placement, open projects, the
+//! release channel followed), and
 //! `themes/`, whose `*.toml` files are
 //! WezTerm colour schemes -- the format every iTerm2-Color-Schemes entry is
 //! published in, so a scheme is dropped in rather than converted.
@@ -40,6 +41,8 @@ pub struct Prefs {
     /// The origins (`host/owner/name`) of the projects the user opened in
     /// the bar.
     pub projects: Vec<String>,
+    /// The release channel this editor updates itself from (`update`).
+    pub channel: String,
 }
 
 impl Default for Prefs {
@@ -48,6 +51,7 @@ impl Default for Prefs {
             theme: Theme::default().name().to_owned(),
             tabs: Tabs::Top,
             projects: Vec::new(),
+            channel: "dev".to_owned(),
         }
     }
 }
@@ -107,14 +111,15 @@ pub fn load() -> Prefs {
     }
 }
 
-/// Records the theme, the tab placement and the projects shown in the bar.
-/// Best effort: a preference that cannot be written earns one line on
-/// stderr and nothing else.
-pub fn save(theme: &str, placement: Placement, projects: Vec<String>) {
+/// Records the theme, the tab placement, the projects shown in the bar and
+/// the channel followed. Best effort: a preference that cannot be written
+/// earns one line on stderr and nothing else.
+pub fn save(theme: &str, placement: Placement, projects: Vec<String>, channel: &str) {
     let prefs = Prefs {
         theme: theme.to_owned(),
         tabs: placement.into(),
         projects,
+        channel: channel.to_owned(),
     };
     let path = file();
     let text = match toml::to_string(&prefs) {
@@ -323,6 +328,7 @@ mod tests {
             theme: "Nord".to_owned(),
             tabs: Tabs::Left,
             projects: Vec::new(),
+            channel: "dev".to_owned(),
         })
         .expect("prefs render");
         assert!(written.contains("theme = \"Nord\""), "{written}");
@@ -335,6 +341,8 @@ mod tests {
         let partial: Prefs = toml::from_str("theme = \"Dracula\"").expect("partial parse");
         assert_eq!(partial.theme, "Dracula");
         assert!(matches!(Placement::from(partial.tabs), Placement::Top));
+        // A file from before the channel follows `dev`.
+        assert_eq!(partial.channel, "dev");
     }
 
     #[test]

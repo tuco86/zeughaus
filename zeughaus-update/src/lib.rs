@@ -1,29 +1,30 @@
 //! The self-updater: a process that follows a release channel and installs
 //! what the CI publishes there. `zeughausd serve` and `zeughaus-ci` both use
-//! it, each for its own binary ([`Product`]).
+//! it, each for its own binary ([`Product`]); the editor stages its own
+//! builds ([`managed`]).
 //!
 //! `<state-dir>/update.toml` turns it on; without the file nothing is
-//! downloaded:
+//! fetched:
 //!
 //! ```toml
 //! channel = "dev"
-//! url = "https://zeughaus.doodleshnookie.net/updates"   # the default
 //! ```
 //!
-//! One thread reads `<url>/<channel>/latest`, a CI build number, once a
-//! minute. A build newer than this binary's own ([`manifest::own_build`]) is
-//! fetched into `<state-dir>/updates/<build>/`: its manifest first, checked
-//! against the keys compiled in ([`manifest::TRUSTED_KEYS`]) before any other
-//! byte of the release is believed, then this host's archive, checked against
-//! the size and SHA-256 the manifest gives. The new binary must then answer
-//! `version` with the build it was published as, which catches one that
-//! cannot load or panics at once. Only then the binary is replaced by a
-//! rename of a file written next to it, the replaced one kept as
-//! `<binary>.previous`. A daemon also replaces what is installed beside it
-//! ([`companion`]): the editor (`zeughaus` in the daemon's directory, or
-//! `~/Applications/Zeughaus.app` on macOS) and `zh`, so they all
-//! run one build, and asks running editors to restart by `SIGUSR1`. The
-//! process then restarts the way the caller's `request_restart` makes it.
+//! The releases are the CI's channel releases of [`RELEASE_REPO`], which the
+//! caller reaches through a [`Source`]: a daemon over its CI's `/releases`,
+//! the CI on its own release shelf. One thread asks the source for the
+//! newest build of the channel once a minute. A build newer than this
+//! binary's own ([`manifest::own_build`]) is fetched into
+//! `<state-dir>/updates/<build>/`: its manifest first, checked against the
+//! keys compiled in ([`manifest::TRUSTED_KEYS`]) before any other byte of the
+//! release is believed, then this host's archive, checked against the size
+//! and SHA-256 the manifest gives. The new binary must then answer `version`
+//! with the build it was published as, which catches one that cannot load or
+//! panics at once. Only then the binary is replaced by a rename of a file
+//! written next to it, the replaced one kept as `<binary>.previous`. A daemon
+//! also replaces the `zh` installed beside it ([`companion`]), which its
+//! workers start, so both run one build. The process then restarts the way
+//! the caller's `request_restart` makes it.
 //!
 //! A build that was installed is on trial (`updates/state.json`): [`boot`]
 //! counts its starts, it is confirmed once it has run [`CONFIRM_AFTER`], and
@@ -32,8 +33,10 @@
 //! does the same by hand.
 
 mod companion;
+#[cfg(unix)]
 pub mod editor;
 pub mod host;
+pub mod managed;
 pub mod manifest;
 mod replace;
 mod state;
@@ -51,8 +54,23 @@ use crate::state::{BootAction, STARTS};
 /// `<state-dir>/update.toml`.
 pub const CONFIG_FILE: &str = "update.toml";
 
-/// Where the zeughaus CI publishes its channels.
-const DEFAULT_URL: &str = "https://zeughaus.doodleshnookie.net/updates";
+/// The repository whose channel releases every zeughaus updater follows.
+pub const RELEASE_REPO: &str = "zeughaus";
+
+/// What one look at a channel over the network may take: a few bytes.
+pub const LATEST_LIMIT: Duration = Duration::from_secs(20);
+
+/// What one fetch of release files over the network may take; an archive
+/// is a whole build.
+pub const DOWNLOAD_LIMIT: Duration = Duration::from_secs(600);
+
+/// Where an updater finds the releases of [`RELEASE_REPO`].
+pub trait Source: Send {
+    /// The newest build on `channel`, `None` while none is published.
+    fn latest(&self, channel: &str) -> Result<Option<u64>, String>;
+    /// Writes the files `paths` of `build` into `dir` under their names.
+    fn fetch(&self, channel: &str, build: u64, paths: &[String], dir: &Path) -> Result<(), String>;
+}
 
 /// The wait before the first look, so that a process that has just started,
 /// or restarted into an update, is serving before it begins a download.
@@ -68,17 +86,10 @@ pub const CONFIRM_AFTER: Duration = Duration::from_secs(120);
 /// What the new binary's `version` may take.
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(30);
 
-/// What the `latest` file, a few bytes, may take.
-const LATEST_SECONDS: &str = "20";
-
-/// What a manifest or an archive may take; the archive is a whole build.
-const DOWNLOAD_SECONDS: &str = "600";
-
 /// The binary an updater replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Product {
-    /// `zeughausd`, and the editor and command-line client installed beside
-    /// it.
+    /// `zeughausd`, and the command-line client installed beside it.
     Daemon,
     /// `zeughaus-ci` alone.
     Ci,
@@ -99,7 +110,8 @@ impl Product {
     }
 }
 
-/// `[a-z0-9][a-z0-9-]*`: a channel names a directory under the release URL.
+/// `[a-z0-9][a-z0-9-]*`: a channel names a release line of a repository at
+/// the CI.
 fn valid_channel(s: &str) -> bool {
     let mut chars = s.chars();
     chars
@@ -108,37 +120,22 @@ fn valid_channel(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn default_url() -> String {
-    DEFAULT_URL.to_owned()
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateConfig {
-    /// The release channel followed: a directory under `url`.
+    /// The release channel followed.
     channel: String,
-    /// Where the channels are published.
-    #[serde(default = "default_url")]
-    url: String,
 }
 
 impl UpdateConfig {
     fn parse(text: &str) -> Result<UpdateConfig, String> {
-        let mut config: UpdateConfig = toml::from_str(text).map_err(|e| e.to_string())?;
+        let config: UpdateConfig = toml::from_str(text).map_err(|e| e.to_string())?;
         if !valid_channel(&config.channel) {
             return Err(format!(
                 "channel `{}` must match [a-z0-9][a-z0-9-]*",
                 config.channel
             ));
         }
-        if !(config.url.starts_with("https://") || config.url.starts_with("http://")) {
-            return Err(format!(
-                "url `{}` must start with https:// or http://",
-                config.url
-            ));
-        }
-        // Every URL below is `<url>/<channel>/..`.
-        config.url.truncate(config.url.trim_end_matches('/').len());
         Ok(config)
     }
 }
@@ -157,10 +154,6 @@ fn load(state_dir: &Path) -> Result<Option<UpdateConfig>, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
-}
-
 /// The hook that writes a profile's install files from the unpacked release
 /// it is given (`install.toml` names the profile).
 pub type Refresh = Box<dyn FnOnce(&Path) + Send>;
@@ -168,7 +161,7 @@ pub type Refresh = Box<dyn FnOnce(&Path) + Send>;
 /// Starts the updater's thread. Once per build it writes the host's install
 /// files from that build's release (`refresh`); it confirms a build on trial
 /// once it has run [`CONFIRM_AFTER`], with or without `update.toml`, and
-/// follows the channel that file names.
+/// follows the channel that file names at `source`.
 ///
 /// `exe` is this binary's path as resolved at start, the file an update
 /// replaces. `may_restart` says whether an update may begin now (it ends in
@@ -178,6 +171,7 @@ pub fn start(
     state_dir: &Path,
     exe: PathBuf,
     product: Product,
+    source: Box<dyn Source>,
     may_restart: Box<dyn Fn() -> bool + Send>,
     request_restart: Box<dyn Fn() + Send>,
     refresh: Refresh,
@@ -197,18 +191,15 @@ pub fn start(
             );
             return None;
         };
-        eprintln!(
-            "[update] following {} at {}, running build {own}",
-            config.channel, config.url
-        );
+        eprintln!("[update] following {}, running build {own}", config.channel);
         Some(Updater {
             config,
+            source,
             platform,
             work: state_dir.join("updates"),
             state_dir: state_dir.to_path_buf(),
             exe,
             product,
-            home: home(),
             keys: manifest::TRUSTED_KEYS.to_vec(),
             own,
             may_restart,
@@ -297,13 +288,7 @@ fn confirm(state_dir: &Path, own: u64) {
 /// back and starts that one in place of this process (unix), or ends this
 /// process for its supervisor to start it (Windows).
 pub fn boot(state_dir: &Path, exe: &Path, product: Product) {
-    match boot_restore(
-        state_dir,
-        exe,
-        product,
-        home().as_deref(),
-        manifest::own_build(),
-    ) {
+    match boot_restore(state_dir, exe, product, manifest::own_build()) {
         Ok(false) => {}
         Ok(true) => reexec(exe),
         Err(e) => eprintln!("[update] {e}"),
@@ -312,13 +297,7 @@ pub fn boot(state_dir: &Path, exe: &Path, product: Product) {
 
 /// [`boot`] without the exec: `Ok(true)` when the previous build was put
 /// back and must be started.
-fn boot_restore(
-    state_dir: &Path,
-    exe: &Path,
-    product: Product,
-    home: Option<&Path>,
-    own: u64,
-) -> Result<bool, String> {
+fn boot_restore(state_dir: &Path, exe: &Path, product: Product, own: u64) -> Result<bool, String> {
     let found = state::load(state_dir)?;
     match state::boot_action(found.as_ref(), own) {
         BootAction::Nothing => Ok(false),
@@ -337,12 +316,11 @@ fn boot_restore(
                 );
                 return Ok(false);
             }
-            let back = roll_back(state_dir, exe, product, home, own)?;
+            let back = roll_back(state_dir, exe, product, own)?;
             eprintln!(
                 "[update] build {} did not come up {STARTS} times; back to build {}",
                 back.from, back.to
             );
-            back.companions.restart(back.from);
             Ok(true)
         }
     }
@@ -354,8 +332,6 @@ struct RolledBack {
     from: u64,
     /// The build that is in place again.
     to: u64,
-    /// What went back with the daemon, its editor to be restarted.
-    companions: Companions,
 }
 
 /// Puts every `<target>.previous` back and records it: the build that was
@@ -364,15 +340,13 @@ fn roll_back(
     state_dir: &Path,
     exe: &Path,
     product: Product,
-    home: Option<&Path>,
     own: u64,
 ) -> Result<RolledBack, String> {
     if !previous_of(exe).exists() {
         return Err("no previous build to go back to".into());
     }
-    replace::restore(exe, false)?;
-    let companions = Companions::find(product, exe, home);
-    companions.restore();
+    replace::restore(exe)?;
+    Companions::find(product, exe).restore();
     state::modify(state_dir, |state| {
         let from = if state.installed != 0 {
             state.installed
@@ -385,14 +359,7 @@ fn roll_back(
         state.previous = 0;
         state.confirmed = true;
         state.starts = 0;
-        (
-            true,
-            RolledBack {
-                from,
-                to,
-                companions,
-            },
-        )
+        (true, RolledBack { from, to })
     })
 }
 
@@ -420,14 +387,7 @@ pub fn command(
     match args {
         [command] if command == "status" => Ok(status(state_dir, manifest::own_build())),
         [command] if command == "rollback" => {
-            let back = roll_back(
-                state_dir,
-                exe,
-                product,
-                home().as_deref(),
-                manifest::own_build(),
-            )?;
-            back.companions.restart(back.from);
+            let back = roll_back(state_dir, exe, product, manifest::own_build())?;
             let profile = host::load(state_dir).ok().flatten().map(|c| c.profile);
             Ok(format!(
                 "rolled back to build {}; restart the service to run it: {}",
@@ -441,7 +401,7 @@ pub fn command(
 
 fn status(state_dir: &Path, own: u64) -> String {
     let following = match load(state_dir) {
-        Ok(Some(config)) => format!("following {} at {}", config.channel, config.url),
+        Ok(Some(config)) => format!("following {}", config.channel),
         Ok(None) => format!("not following a channel (no {CONFIG_FILE})"),
         Err(e) => e,
     };
@@ -480,6 +440,8 @@ fn status(state_dir: &Path, own: u64) -> String {
 
 struct Updater {
     config: UpdateConfig,
+    /// Where the channel's releases come from.
+    source: Box<dyn Source>,
     /// What the release calls this host.
     platform: &'static str,
     /// `<state-dir>/updates`: one directory per build being installed.
@@ -488,8 +450,6 @@ struct Updater {
     /// This process's own binary, the file an update replaces.
     exe: PathBuf,
     product: Product,
-    /// Where `Zeughaus.app` is looked for on macOS.
-    home: Option<PathBuf>,
     /// The keys a manifest may be signed by.
     keys: Vec<[u8; 32]>,
     /// The build this binary was made by; 0 when the CI did not make it.
@@ -498,34 +458,70 @@ struct Updater {
     request_restart: Box<dyn Fn() + Send>,
 }
 
+/// Why an attempt at a build ended without it installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failed {
+    /// The source did not hand the files over (the CI restarting, a
+    /// connection lost): the next look tries again.
+    Fetch(String),
+    /// The build or its install failed, as it would a minute later.
+    Build(String),
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Failed {
+        Failed::Build(message)
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failed::Fetch(message) | Failed::Build(message) => f.write_str(message),
+        }
+    }
+}
+
+/// What the looks at the channel remember from one to the next.
+#[derive(Debug, Default)]
+struct Looks {
+    /// The build the last finished attempt was for, installed or failed: a
+    /// restart that fails leaves this image running at its old build
+    /// number, and a build that failed would fail the same way a minute
+    /// later.
+    attempted: Option<u64>,
+    /// The build whose files the source did not hand over, said once.
+    unfetched: Option<u64>,
+    /// Said once per outage, not once a minute.
+    unreachable: bool,
+}
+
 impl Updater {
     fn run(self) {
-        // The build the last attempt was for, installed or not: a restart
-        // that fails leaves this image running at its old build number, and
-        // a build that failed would fail the same way a minute later.
-        let mut attempted = None;
-        // Said once per outage, not once a minute.
-        let mut unreachable = false;
+        let mut looks = Looks::default();
         loop {
-            self.look(&mut attempted, &mut unreachable);
+            self.look(&mut looks);
             std::thread::sleep(INTERVAL);
         }
     }
 
     /// One look at the channel, and the attempt at a build it calls for.
-    fn look(&self, attempted: &mut Option<u64>, unreachable: &mut bool) {
+    fn look(&self, looks: &mut Looks) {
         let latest = match self.latest() {
             Ok(latest) => latest,
             Err(e) => {
-                if !*unreachable {
+                if !looks.unreachable {
                     eprintln!("[update] {e}");
                 }
-                *unreachable = true;
+                looks.unreachable = true;
                 return;
             }
         };
-        *unreachable = false;
-        if latest <= self.own || *attempted == Some(latest) {
+        looks.unreachable = false;
+        let Some(latest) = latest.filter(|&latest| latest > self.own) else {
+            return;
+        };
+        if looks.attempted == Some(latest) {
             return;
         }
         // A build rolled back here stays out until a newer one is published.
@@ -536,99 +532,78 @@ impl Updater {
         if refused == Some(latest) || !(self.may_restart)() {
             return;
         }
-        *attempted = Some(latest);
-        self.update(latest);
-    }
-
-    /// The newest build of the channel.
-    fn latest(&self) -> Result<u64, String> {
-        let url = format!("{}/{}/latest", self.config.url, self.config.channel);
-        let text = fetch(&url)?;
-        parse_build(&text).ok_or_else(|| {
-            let shown: String = text.trim().chars().take(40).collect();
-            format!("{url}: expected a build number, got {shown:?}")
-        })
-    }
-
-    /// One attempt at `build`, to its end: installed and the restarts asked
-    /// for, or logged and removed.
-    fn update(&self, build: u64) {
-        match self.install(build) {
-            Ok(installed) => {
-                let own = self.own;
-                let recorded = state::modify(&self.state_dir, |state| {
-                    state.installed = build;
-                    state.previous = own;
-                    state.starts = 0;
-                    state.confirmed = false;
-                    (true, ())
-                });
-                if let Err(e) = recorded {
-                    eprintln!("[update] {e}");
-                }
-                self.prune(&[build, own]);
-                eprintln!(
-                    "[update] installed build {build} ({}); restarting",
-                    installed.version
-                );
-                installed.companions.restart(own);
-                (self.request_restart)();
+        match self.update(latest) {
+            Ok(()) => looks.attempted = Some(latest),
+            Err(Failed::Build(e)) => {
+                eprintln!("[update] build {latest}: {e}");
+                looks.attempted = Some(latest);
             }
-            Err(e) => {
-                eprintln!("[update] build {build}: {e}");
-                let _ = std::fs::remove_dir_all(self.work.join(build.to_string()));
+            Err(Failed::Fetch(e)) => {
+                if looks.unfetched != Some(latest) {
+                    eprintln!("[update] build {latest}: {e}; the next look tries again");
+                }
+                looks.unfetched = Some(latest);
             }
         }
     }
 
-    /// Downloads, checks and installs `build`. Nothing outside `updates/`
-    /// changes until every check has passed.
-    fn install(&self, build: u64) -> Result<Installed, String> {
+    /// The newest build of the channel, `None` while none is published.
+    fn latest(&self) -> Result<Option<u64>, String> {
+        self.source.latest(&self.config.channel)
+    }
+
+    /// One attempt at `build`, to its end: installed and the restarts asked
+    /// for, or removed again.
+    fn update(&self, build: u64) -> Result<(), Failed> {
+        let version = match self.install(build) {
+            Ok(version) => version,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(self.work.join(build.to_string()));
+                return Err(e);
+            }
+        };
+        let own = self.own;
+        let recorded = state::modify(&self.state_dir, |state| {
+            state.installed = build;
+            state.previous = own;
+            state.starts = 0;
+            state.confirmed = false;
+            (true, ())
+        });
+        if let Err(e) = recorded {
+            eprintln!("[update] {e}");
+        }
+        self.prune(&[build, own]);
+        eprintln!("[update] installed build {build} ({version}); restarting");
+        (self.request_restart)();
+        Ok(())
+    }
+
+    /// Fetches, checks and installs `build`, and answers its version.
+    /// Nothing outside `updates/` changes until every check has passed.
+    fn install(&self, build: u64) -> Result<String, Failed> {
         let dir = self.work.join(build.to_string());
         // What an attempt cut short by a restart left.
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let base = format!("{}/{}/{build}", self.config.url, self.config.channel);
-
-        let json_path = dir.join(manifest::MANIFEST_FILE);
-        let signature_path = dir.join(manifest::SIGNATURE_FILE);
-        download(&format!("{base}/{}", manifest::MANIFEST_FILE), &json_path)?;
-        download(
-            &format!("{base}/{}", manifest::SIGNATURE_FILE),
-            &signature_path,
-        )?;
-        let json = read(&json_path)?;
-        let signature = read(&signature_path)?;
-        manifest::verify_with(&self.keys, &json, &signature)?;
-        let manifest = manifest::parse(&json)?;
-        // The signature binds the build number: an old release served as a
-        // new one is refused here.
-        if manifest.build != build {
-            return Err(format!("the manifest is for build {}", manifest.build));
-        }
-        if manifest.channel != self.config.channel {
-            return Err(format!(
-                "the manifest is for channel {}, not {}",
-                manifest.channel, self.config.channel
-            ));
-        }
-        let artifact = manifest
-            .artifacts
-            .iter()
-            .find(|artifact| artifact.platform == self.platform)
-            .ok_or_else(|| format!("the release has no archive for {}", self.platform))?;
+        let channel = &self.config.channel;
+        let signed = [
+            manifest::MANIFEST_FILE.to_owned(),
+            manifest::SIGNATURE_FILE.to_owned(),
+        ];
+        self.source
+            .fetch(channel, build, &signed, &dir)
+            .map_err(Failed::Fetch)?;
+        let manifest = manifest::verified(&dir, &self.keys, build, channel)?;
+        let artifact = manifest.artifact(self.platform)?;
+        self.source
+            .fetch(channel, build, std::slice::from_ref(&artifact.file), &dir)
+            .map_err(Failed::Fetch)?;
         let archive = dir.join(&artifact.file);
-        download(&format!("{base}/{}", artifact.file), &archive)?;
         artifact.check(&archive)?;
 
-        let staging = dir.join("staging");
-        extract(&archive, &staging)?;
-        let stem = manifest::stem(&manifest.version, self.platform);
-        let top = staging.join(&stem);
-        if !top.is_dir() {
-            return Err(format!("the archive has no {stem}/ directory"));
-        }
+        let top = unpack(&archive, &dir, &manifest.version, self.platform)?;
         let binary = top.join(self.product.file_name());
         preflight(
             &binary,
@@ -637,14 +612,10 @@ impl Updater {
             &dir,
         )?;
 
-        let companions = Companions::find(self.product, &self.exe, self.home.as_deref());
         let mut replacements = vec![Replacement::new(binary, self.exe.clone(), false)];
-        replacements.extend(companions.replacements(&top));
+        replacements.extend(Companions::find(self.product, &self.exe).replacement(&top));
         replace_all(&replacements)?;
-        Ok(Installed {
-            version: manifest.version,
-            companions,
-        })
+        Ok(manifest.version)
     }
 
     /// Removes every directory under `updates/` but those of `keep`: the
@@ -662,18 +633,6 @@ impl Updater {
             }
         }
     }
-}
-
-/// What an update put on disk.
-struct Installed {
-    version: String,
-    /// What was replaced along with the daemon, its editor to be restarted.
-    companions: Companions,
-}
-
-/// The build number a `latest` file holds.
-fn parse_build(text: &str) -> Option<u64> {
-    text.trim().parse().ok()
 }
 
 /// Runs `<binary> version` and wants `expected` back within
@@ -728,31 +687,17 @@ fn preflight(binary: &Path, name: &str, expected: &str, scratch: &Path) -> Resul
     }))
 }
 
-/// The body of `url`, which is small.
-fn fetch(url: &str) -> Result<String, String> {
-    let output = Command::new("curl")
-        .args(["-fsS", "--max-time", LATEST_SECONDS, url])
-        .output()
-        .map_err(|e| format!("cannot run curl: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("{url}: {}", stderr_of(&output)));
+/// Unpacks `archive` into `<dir>/staging` and answers the release's top
+/// directory, `zeughaus-<version>-<platform>/`.
+fn unpack(archive: &Path, dir: &Path, version: &str, platform: &str) -> Result<PathBuf, String> {
+    let staging = dir.join("staging");
+    extract(archive, &staging)?;
+    let stem = manifest::stem(version, platform);
+    let top = staging.join(&stem);
+    if !top.is_dir() {
+        return Err(format!("the archive has no {stem}/ directory"));
     }
-    String::from_utf8(output.stdout).map_err(|_| format!("{url}: the answer is not text"))
-}
-
-/// `url` into the file `to`.
-fn download(url: &str, to: &Path) -> Result<(), String> {
-    let output = Command::new("curl")
-        .args(["-fsSL", "--max-time", DOWNLOAD_SECONDS, "-o"])
-        .arg(to)
-        .arg(url)
-        .output()
-        .map_err(|e| format!("cannot run curl: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!("{url}: {}", stderr_of(&output)))
-    }
+    Ok(top)
 }
 
 /// Unpacks `archive` into `into`. `tar` finds out what the archive is: GNU
@@ -792,35 +737,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_channel_file_holds_a_build_number() {
-        assert_eq!(parse_build("1234\n"), Some(1234));
-        assert_eq!(parse_build("  7 "), Some(7));
-        for bad in ["", "dev", "-1", "1.5", "<html>", "12 13"] {
-            assert_eq!(parse_build(bad), None, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn the_config_defaults_its_url() {
-        let config = UpdateConfig::parse("channel = \"dev\"").unwrap();
-        assert_eq!(config.channel, "dev");
-        assert_eq!(config.url, DEFAULT_URL);
-
-        let config =
-            UpdateConfig::parse("channel = \"nightly\"\nurl = \"http://localhost:8080/updates/\"")
-                .unwrap();
-        assert_eq!(config.url, "http://localhost:8080/updates");
-    }
-
-    #[test]
     fn the_config_refuses_what_it_does_not_know() {
         for bad in [
             "",
             "url = \"https://example.org\"",
             "channel = \"Dev\"",
             "channel = \"a/b\"",
-            "channel = \"dev\"\nurl = \"ftp://example.org\"",
-            "channel = \"dev\"\nurl = \"-o/etc/passwd\"",
+            "channel = \"dev\"\nurl = \"https://example.org\"",
             "channel = \"dev\"\nmirror = \"x\"",
             "channel = 3",
         ] {
@@ -837,8 +760,6 @@ mod tests {
 
         use super::*;
 
-        #[cfg(not(target_os = "macos"))]
-        use crate::editor::Editor;
         use crate::manifest::{Artifact, Manifest};
         use crate::replace::{replace_aside, restore_aside};
         use crate::state::State;
@@ -853,8 +774,44 @@ mod tests {
 
         const VERSION: &str = "1.2.3";
 
-        /// A site, a daemon with its editor and client, and a state
-        /// directory in one temporary directory that removes itself.
+        /// Releases laid out as the CI's shelf holds them:
+        /// `<root>/<channel>/<build>/<file>`, the newest build the highest.
+        struct DirSource {
+            root: PathBuf,
+        }
+
+        impl Source for DirSource {
+            fn latest(&self, channel: &str) -> Result<Option<u64>, String> {
+                let builds = match std::fs::read_dir(self.root.join(channel)) {
+                    Ok(builds) => builds,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e.to_string()),
+                };
+                Ok(builds
+                    .flatten()
+                    .filter_map(|build| build.file_name().to_str()?.parse().ok())
+                    .max())
+            }
+
+            fn fetch(
+                &self,
+                channel: &str,
+                build: u64,
+                paths: &[String],
+                dir: &Path,
+            ) -> Result<(), String> {
+                let from = self.root.join(channel).join(build.to_string());
+                for path in paths {
+                    std::fs::copy(from.join(path), dir.join(path))
+                        .map_err(|e| format!("no {path} in build {build}: {e}"))?;
+                }
+                Ok(())
+            }
+        }
+
+        /// The releases of a channel, a daemon with the editor and client
+        /// beside it, and a state directory in one temporary directory that
+        /// removes itself.
         struct Fixture {
             root: PathBuf,
         }
@@ -933,18 +890,15 @@ mod tests {
                 }
             }
 
-            /// Lays `manifest`, signed by `signer`, and `archive` out under the
-            /// channel the way the publish job does: `<channel>/<build>/` and
-            /// the `latest` file.
+            /// Lays `manifest`, signed by `signer`, and `archive` out as build
+            /// `build` of the channel, the way the CI keeps a release.
             fn publish(&self, build: u64, manifest: &Manifest, signer: &[u8; 32], archive: &Path) {
-                let channel = self.path("site").join(CHANNEL);
-                let dir = channel.join(build.to_string());
+                let dir = self.path("site").join(CHANNEL).join(build.to_string());
                 std::fs::create_dir_all(&dir).unwrap();
                 let json = manifest.to_json();
                 std::fs::write(dir.join("manifest.json"), &json).unwrap();
                 std::fs::write(dir.join("manifest.sig"), manifest::sign(signer, &json)).unwrap();
                 std::fs::copy(archive, dir.join(archive.file_name().unwrap())).unwrap();
-                std::fs::write(channel.join("latest"), format!("{build}\n")).unwrap();
             }
 
             /// Build `build` of the channel, correct and signed by the trusted
@@ -959,14 +913,15 @@ mod tests {
                 Updater {
                     config: UpdateConfig {
                         channel: CHANNEL.into(),
-                        url: format!("file://{}", self.path("site").display()),
                     },
+                    source: Box::new(DirSource {
+                        root: self.path("site"),
+                    }),
                     platform: PLATFORM,
                     work: self.path("state/updates"),
                     state_dir: self.state_dir(),
                     exe: self.path("bin/zeughausd"),
                     product: Product::Daemon,
-                    home: None,
                     keys: vec![manifest::public_key(&SEED)],
                     own: 3,
                     may_restart: Box::new(|| true),
@@ -1000,10 +955,10 @@ mod tests {
             let fx = Fixture::new("runner");
             fx.publish_build(7);
             let updater = fx.updater();
-            assert_eq!(updater.latest(), Ok(7));
+            assert_eq!(updater.latest(), Ok(Some(7)));
 
-            let installed = updater.install(7).unwrap();
-            assert_eq!(installed.version, VERSION);
+            let version = updater.install(7).unwrap();
+            assert_eq!(version, VERSION);
             assert!(fx.runner_is_new());
             let mode = std::fs::metadata(fx.path("bin/zeughausd"))
                 .unwrap()
@@ -1024,7 +979,7 @@ mod tests {
         fn a_published_build_keeps_the_previous_one() {
             let fx = Fixture::new("previous");
             fx.publish_build(7);
-            fx.updater().update(7);
+            fx.updater().update(7).unwrap();
             assert!(fx.runner_is_new());
             assert_eq!(fx.text("bin/zeughausd.previous"), "old runner");
             let state = fx.state();
@@ -1032,44 +987,35 @@ mod tests {
             assert_eq!((state.starts, state.confirmed), (0, false));
         }
 
-        #[cfg(not(target_os = "macos"))]
         #[test]
-        fn the_editor_and_client_beside_the_daemon_are_replaced_with_it() {
-            let fx = Fixture::new("editor");
+        fn the_client_beside_the_daemon_is_replaced_with_it_and_the_editor_is_not() {
+            let fx = Fixture::new("client");
             fx.publish_build(7);
-            let installed = fx.updater().install(7).unwrap();
-            assert_eq!(fx.text("bin/zeughaus"), "new editor");
-            assert_eq!(fx.text("bin/zeughaus.previous"), "old editor");
+            fx.updater().install(7).unwrap();
             assert_eq!(fx.text("bin/zh"), "new cli");
             assert_eq!(fx.text("bin/zh.previous"), "old cli");
             assert!(fx.runner_is_new());
-            assert_eq!(
-                installed.companions.editor,
-                Some(Editor::Binary(fx.path("bin/zeughaus")))
-            );
-            assert!(!fx.path("bin/zeughaus.new").exists());
             assert!(!fx.path("bin/zh.new").exists());
+            // The editor updates itself.
+            assert_eq!(fx.text("bin/zeughaus"), "old editor");
+            assert!(!fx.path("bin/zeughaus.previous").exists());
 
-            // Without them beside it only the daemon is installed.
-            let fx = Fixture::new("no-editor");
-            std::fs::remove_file(fx.path("bin/zeughaus")).unwrap();
+            // Without the client beside it only the daemon is installed.
+            let fx = Fixture::new("no-client");
             std::fs::remove_file(fx.path("bin/zh")).unwrap();
             fx.publish_build(7);
-            let installed = fx.updater().install(7).unwrap();
-            assert_eq!(installed.companions, Companions::default());
+            fx.updater().install(7).unwrap();
             assert!(fx.runner_is_new());
-            assert!(!fx.path("bin/zeughaus").exists());
             assert!(!fx.path("bin/zh").exists());
         }
 
-        #[cfg(not(target_os = "macos"))]
         #[test]
         fn three_unconfirmed_starts_roll_back() {
             let fx = Fixture::new("rollback");
             fx.publish_build(7);
-            fx.updater().update(7);
+            fx.updater().update(7).unwrap();
             let exe = fx.path("bin/zeughausd");
-            let boot = || boot_restore(&fx.state_dir(), &exe, Product::Daemon, None, 7);
+            let boot = || boot_restore(&fx.state_dir(), &exe, Product::Daemon, 7);
             for starts in 1..=STARTS {
                 assert_eq!(boot(), Ok(false));
                 assert_eq!(fx.state().starts, starts);
@@ -1085,13 +1031,12 @@ mod tests {
 
             // Build 3 is not on trial: its starts are not counted.
             assert_eq!(
-                boot_restore(&fx.state_dir(), &exe, Product::Daemon, None, 3),
+                boot_restore(&fx.state_dir(), &exe, Product::Daemon, 3),
                 Ok(false)
             );
             assert_eq!(fx.state().starts, 0);
         }
 
-        #[cfg(not(target_os = "macos"))]
         fn assert_untouched_after_rollback(fx: &Fixture) {
             assert_eq!(fx.text("bin/zeughausd"), "old runner");
             assert_eq!(fx.text("bin/zeughaus"), "old editor");
@@ -1101,12 +1046,11 @@ mod tests {
             assert!(!fx.path("bin/zh.previous").exists());
         }
 
-        #[cfg(not(target_os = "macos"))]
         #[test]
         fn a_rollback_by_hand_names_the_restart_and_cannot_repeat() {
             let fx = Fixture::new("rollback-command");
             fx.publish_build(7);
-            fx.updater().update(7);
+            fx.updater().update(7).unwrap();
             let exe = fx.path("bin/zeughausd");
             let rollback = || command(&["rollback".into()], &fx.state_dir(), &exe, Product::Daemon);
             let answer = rollback().unwrap();
@@ -1129,14 +1073,14 @@ mod tests {
             };
             state::save(&fx.state_dir(), &refused).unwrap();
             let updater = fx.updater();
-            let (mut attempted, mut unreachable) = (None, false);
-            updater.look(&mut attempted, &mut unreachable);
+            let mut looks = Looks::default();
+            updater.look(&mut looks);
             fx.assert_untouched();
             assert!(!fx.path("state/updates/7").exists());
 
             // A newer build is tried as any other.
             fx.publish_build(8);
-            updater.look(&mut attempted, &mut unreachable);
+            updater.look(&mut looks);
             assert!(fx.runner_is_new());
             assert_eq!(fx.state().installed, 8);
         }
@@ -1147,10 +1091,45 @@ mod tests {
             fx.publish_build(7);
             let mut updater = fx.updater();
             updater.may_restart = Box::new(|| false);
-            let (mut attempted, mut unreachable) = (None, false);
-            updater.look(&mut attempted, &mut unreachable);
+            let mut looks = Looks::default();
+            updater.look(&mut looks);
             fx.assert_untouched();
-            assert_eq!(attempted, None);
+            assert_eq!(looks.attempted, None);
+        }
+
+        #[test]
+        fn a_build_whose_files_did_not_arrive_is_fetched_again_at_the_next_look() {
+            let fx = Fixture::new("unfetched");
+            let archive = fx.publish_build(7);
+            let published = fx
+                .path("site")
+                .join(CHANNEL)
+                .join("7")
+                .join(archive.file_name().unwrap());
+            let held = fx.path("held-archive");
+            std::fs::rename(&published, &held).unwrap();
+            let updater = fx.updater();
+            let mut looks = Looks::default();
+            updater.look(&mut looks);
+            fx.assert_untouched();
+            assert_eq!((looks.attempted, looks.unfetched), (None, Some(7)));
+
+            // The CI serves the archive again, as after its own restart.
+            std::fs::rename(&held, &published).unwrap();
+            updater.look(&mut looks);
+            assert!(fx.runner_is_new());
+            assert_eq!(looks.attempted, Some(7));
+        }
+
+        #[test]
+        fn a_build_that_fails_its_checks_is_not_tried_again() {
+            let fx = Fixture::new("given-up");
+            let archive = fx.archive(7);
+            fx.publish(7, &fx.manifest(7, &archive), &OTHER, &archive);
+            let mut looks = Looks::default();
+            fx.updater().look(&mut looks);
+            assert_eq!(looks.attempted, Some(7));
+            fx.assert_untouched();
         }
 
         #[test]
@@ -1158,7 +1137,7 @@ mod tests {
             let fx = Fixture::new("preflight");
             let archive = fx.archive(6);
             fx.publish(7, &fx.manifest(7, &archive), &SEED, &archive);
-            let err = fx.updater().install(7).err().unwrap();
+            let err = fx.updater().install(7).err().unwrap().to_string();
             assert!(err.contains("the new zeughausd does not start"), "{err}");
             assert!(err.contains("build 6"), "{err}");
             fx.assert_untouched();
@@ -1183,7 +1162,7 @@ mod tests {
             assert_eq!(fx.text("bin/zeughausd"), "new runner");
             assert_eq!(fx.text("bin/zeughausd.previous"), "old runner");
 
-            restore_aside(&target, &previous, false).unwrap();
+            restore_aside(&target, &previous).unwrap();
             assert_eq!(fx.text("bin/zeughausd"), "old runner");
             assert!(!previous.exists());
             assert!(!fx.path("bin/zeughausd.failed").exists());
@@ -1194,7 +1173,7 @@ mod tests {
             let fx = Fixture::new("foreign");
             let archive = fx.archive(7);
             fx.publish(7, &fx.manifest(7, &archive), &OTHER, &archive);
-            let err = fx.updater().install(7).err().unwrap();
+            let err = fx.updater().install(7).err().unwrap().to_string();
             assert!(err.contains("no trusted key"), "{err}");
             fx.assert_untouched();
         }
@@ -1211,14 +1190,14 @@ mod tests {
             let last = bytes.len() - 1;
             bytes[last] ^= 1;
             std::fs::write(&published, &bytes).unwrap();
-            let err = fx.updater().install(7).err().unwrap();
+            let err = fx.updater().install(7).err().unwrap().to_string();
             assert!(err.contains("sha256"), "{err}");
             fx.assert_untouched();
 
             // Another size.
             bytes.push(0);
             std::fs::write(&published, &bytes).unwrap();
-            let err = fx.updater().install(7).err().unwrap();
+            let err = fx.updater().install(7).err().unwrap().to_string();
             assert!(err.contains("bytes"), "{err}");
             fx.assert_untouched();
         }
@@ -1229,14 +1208,14 @@ mod tests {
             let archive = fx.archive(7);
             // An old release served as a new one.
             fx.publish(7, &fx.manifest(5, &archive), &SEED, &archive);
-            let err = fx.updater().install(7).err().unwrap();
+            let err = fx.updater().install(7).err().unwrap().to_string();
             assert!(err.contains("build 5"), "{err}");
             fx.assert_untouched();
 
             let mut other = fx.manifest(7, &archive);
             other.channel = "nightly".into();
             fx.publish(7, &other, &SEED, &archive);
-            let err = fx.updater().install(7).err().unwrap();
+            let err = fx.updater().install(7).err().unwrap().to_string();
             assert!(err.contains("channel nightly"), "{err}");
             fx.assert_untouched();
         }
@@ -1247,7 +1226,7 @@ mod tests {
             fx.publish_build(7);
             let mut updater = fx.updater();
             updater.platform = "darwin-arm64";
-            let err = updater.install(7).err().unwrap();
+            let err = updater.install(7).err().unwrap().to_string();
             assert!(err.contains("no archive for darwin-arm64"), "{err}");
             fx.assert_untouched();
         }
@@ -1256,8 +1235,8 @@ mod tests {
         fn a_release_that_is_not_there_installs_nothing() {
             let fx = Fixture::new("missing");
             let updater = fx.updater();
-            assert!(updater.latest().is_err());
-            assert!(updater.install(7).is_err());
+            assert_eq!(updater.latest(), Ok(None));
+            assert!(matches!(updater.install(7), Err(Failed::Fetch(_))));
             fx.assert_untouched();
         }
 
@@ -1266,7 +1245,7 @@ mod tests {
             let fx = Fixture::new("failed");
             let archive = fx.archive(7);
             fx.publish(7, &fx.manifest(7, &archive), &OTHER, &archive);
-            fx.updater().update(7);
+            assert!(matches!(fx.updater().update(7), Err(Failed::Build(_))));
             assert!(!fx.path("state/updates/7").exists());
             fx.assert_untouched();
         }

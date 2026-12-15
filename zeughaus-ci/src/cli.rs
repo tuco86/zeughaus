@@ -685,7 +685,8 @@ mod tests {
             args,
             crate::service::Args {
                 listen: "127.0.0.1:7444".parse().expect("addr"),
-                hook: None
+                hook: None,
+                https: None,
             }
         );
         let cli = parse(&[
@@ -694,6 +695,8 @@ mod tests {
             "127.0.0.1:8686",
             "--listen",
             "10.8.0.1:7444",
+            "--https",
+            "10.8.0.1:7445",
             "--state-dir",
             "/var/lib/zeughaus-ci",
         ])
@@ -709,7 +712,8 @@ mod tests {
             args,
             crate::service::Args {
                 listen: "10.8.0.1:7444".parse().expect("addr"),
-                hook: Some("127.0.0.1:8686".parse().expect("addr"))
+                hook: Some("127.0.0.1:8686".parse().expect("addr")),
+                https: Some("10.8.0.1:7445".parse().expect("addr")),
             }
         );
         assert!(parse(&["serve"]).is_err());

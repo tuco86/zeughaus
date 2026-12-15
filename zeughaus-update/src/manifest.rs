@@ -94,6 +94,14 @@ impl Manifest {
         json.push(b'\n');
         json
     }
+
+    /// The archive of `platform`.
+    pub fn artifact(&self, platform: &str) -> Result<&Artifact, String> {
+        self.artifacts
+            .iter()
+            .find(|artifact| artifact.platform == platform)
+            .ok_or_else(|| format!("the release has no archive for {platform}"))
+    }
 }
 
 impl Artifact {
@@ -357,6 +365,32 @@ pub fn verify_with(keys: &[[u8; 32]], bytes: &[u8], sig: &[u8]) -> Result<(), St
     } else {
         Err("manifest signature matches no trusted key".to_owned())
     }
+}
+
+/// The manifest fetched into `dir` beside its signature, believed only once
+/// the signature is by one of `keys`, and only as `build` of `channel`: the
+/// signature binds both, so an old release served as a new one, or another
+/// channel's, is refused here.
+pub fn verified(
+    dir: &Path,
+    keys: &[[u8; 32]],
+    build: u64,
+    channel: &str,
+) -> Result<Manifest, String> {
+    let json = crate::read(&dir.join(MANIFEST_FILE))?;
+    let signature = crate::read(&dir.join(SIGNATURE_FILE))?;
+    verify_with(keys, &json, &signature)?;
+    let manifest = parse(&json)?;
+    if manifest.build != build {
+        return Err(format!("the manifest is for build {}", manifest.build));
+    }
+    if manifest.channel != channel {
+        return Err(format!(
+            "the manifest is for channel {}, not {channel}",
+            manifest.channel
+        ));
+    }
+    Ok(manifest)
 }
 
 #[cfg(test)]

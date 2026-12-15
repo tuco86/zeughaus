@@ -23,7 +23,8 @@
 #   2. the CI's bin directory, /var/www/zeughaus-updates, each user's
 #      Storage Box sub-account at <home>/storage (storagebox-mount-setup,
 #      sadala's own helper in /usr/local/sbin) and the links of the CI's
-#      artifact store and the worker's blob cache into it; a CI binary an
+#      artifact store, its release shelf and the worker's blob cache into
+#      it; a CI binary an
 #      older install left in /usr/local/lib/zeughaus moves to its bin, and
 #      the old path becomes a symlink to it, so a process still running from
 #      there finds an executable;
@@ -162,7 +163,7 @@ link_store() {
         fi
     done
 }
-link_store zeughaus-ci $ci_home $ci_home/state blobs sets
+link_store zeughaus-ci $ci_home $ci_home/state blobs sets release
 link_store zeughaus $run_home $worker_state blobs blob-sets
 EOF
 

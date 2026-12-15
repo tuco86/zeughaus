@@ -1,70 +1,12 @@
-//! The editor installed beside the daemon. It is replaced with it so that
-//! the two ends of the link always run the same build, and its running
-//! copies are asked to restart into what was installed.
+//! The running copies of an editor binary or app that `install` replaced,
+//! asked to restart into what was installed. Unix only: the ask is
+//! `SIGUSR1`.
 
-use std::path::{Path, PathBuf};
-
-use crate::replace::Replacement;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Editor {
-    /// `zeughaus` in the daemon's directory.
-    Binary(PathBuf),
-    /// `~/Applications/Zeughaus.app`, where `deploy/macos-app.sh` puts it.
-    App(PathBuf),
-}
-
-impl Editor {
-    pub fn find(exe: &Path, home: Option<&Path>) -> Option<Editor> {
-        if cfg!(target_os = "macos") {
-            let app = home?.join("Applications/Zeughaus.app");
-            app.is_dir().then_some(Editor::App(app))
-        } else {
-            let binary = exe.with_file_name(format!("zeughaus{}", std::env::consts::EXE_SUFFIX));
-            binary.is_file().then_some(Editor::Binary(binary))
-        }
-    }
-
-    /// The path the editor is installed at.
-    pub fn target(&self) -> &Path {
-        match self {
-            Editor::Binary(path) | Editor::App(path) => path,
-        }
-    }
-
-    pub fn is_bundle(&self) -> bool {
-        matches!(self, Editor::App(_))
-    }
-
-    /// This editor's replacement from the unpacked release at `top`.
-    pub fn replacement(&self, top: &Path) -> Replacement {
-        let from = match self {
-            Editor::Binary(path) => top.join(path.file_name().expect("the editor has a name")),
-            Editor::App(_) => top.join("Zeughaus.app"),
-        };
-        Replacement::new(from, self.target().to_path_buf(), self.is_bundle())
-    }
-
-    /// Asks every running copy to restart into what is installed now. `old`
-    /// is the build they run, for what is said where they cannot be asked.
-    pub fn restart(&self, old: u64) {
-        #[cfg(unix)]
-        {
-            let _ = old;
-            match self {
-                Editor::Binary(path) => restart_binary_editors(path),
-                Editor::App(app) => restart_app_editors(app),
-            }
-        }
-        #[cfg(not(unix))]
-        eprintln!("[update] running editors keep build {old} until they are reopened");
-    }
-}
+use std::path::Path;
 
 /// Whether `exe`, what `/proc/<pid>/exe` links to, is the file `editor`, or
 /// was: the kernel names the executable of a process whose file was replaced
 /// `<path> (deleted)`.
-#[cfg(unix)]
 fn runs_file(exe: &Path, editor: &Path) -> bool {
     let mut replaced = editor.as_os_str().to_owned();
     replaced.push(" (deleted)");
@@ -73,7 +15,6 @@ fn runs_file(exe: &Path, editor: &Path) -> bool {
 
 /// Whether a `/proc/<pid>/status` says the process catches `SIGUSR1`. One
 /// that does not would be ended by the signal, not restarted.
-#[cfg(unix)]
 fn catches_usr1(status: &str) -> bool {
     status
         .lines()
@@ -83,8 +24,7 @@ fn catches_usr1(status: &str) -> bool {
 }
 
 /// `SIGUSR1` to every running copy of the editor binary `editor`, after an
-/// update or an install replaced it.
-#[cfg(unix)]
+/// install replaced it.
 pub fn restart_binary_editors(editor: &Path) {
     let Ok(processes) = std::fs::read_dir("/proc") else {
         return;
@@ -114,7 +54,6 @@ pub fn restart_binary_editors(editor: &Path) {
 }
 
 /// `SIGUSR1` to every running copy of the editor inside `app`.
-#[cfg(unix)]
 pub fn restart_app_editors(app: &Path) {
     let pattern = format!("{}/Contents/MacOS/zeughaus", app.display());
     let output = match std::process::Command::new("pgrep")
@@ -137,7 +76,6 @@ pub fn restart_app_editors(app: &Path) {
     }
 }
 
-#[cfg(unix)]
 fn restart_editor(pid: libc::pid_t) {
     // SAFETY: `kill` takes two integers; a process that ended meanwhile
     // answers with `ESRCH`.
@@ -151,7 +89,7 @@ fn restart_editor(pid: libc::pid_t) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -194,13 +132,14 @@ mod tests {
     /// Tests that touch the filesystem or processes: the integration tier.
     #[cfg(target_os = "linux")]
     mod io {
+        use std::path::PathBuf;
         use std::process::Command;
         use std::time::Duration;
 
         use super::*;
 
         /// A copy of the shell at `<root>/editor/zeughaus` running `script`,
-        /// then replaced on disk, the way an update replaces an editor: a
+        /// then replaced on disk, the way an install replaces an editor: a
         /// process whose executable is a file that is gone. `script` is given
         /// the path of a file to create once it has set itself up.
         fn running_editor(root: &Path, script: &str) -> (PathBuf, std::process::Child) {

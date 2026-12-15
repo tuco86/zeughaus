@@ -215,13 +215,28 @@ pub enum Message {
     // The transport is closed; now the process may end.
     #[cfg(not(target_arch = "wasm32"))]
     Exit,
-    // SIGUSR1: save what the window shows and replace the process with a
-    // fresh build of itself.
-    #[cfg(unix)]
+    // Save what the window shows and replace the process with a fresh start
+    // of the newest build this editor has: the one it staged, else the
+    // binary it was started from.
+    #[cfg(not(target_arch = "wasm32"))]
     Restart,
-    // The transport is closed and the restore file written; `exec` now.
+    // SIGUSR1: the binary this editor was started from was replaced; the
+    // same restart, into that binary.
     #[cfg(unix)]
-    RestartExec(std::path::PathBuf),
+    Reinstalled,
+    // The transport is closed and the restore file written; start `exe` now.
+    #[cfg(not(target_arch = "wasm32"))]
+    RestartExec {
+        exe: std::path::PathBuf,
+        restore: std::path::PathBuf,
+    },
+    // A newer build of the channel is staged; `exe` is what a restart into
+    // it starts.
+    #[cfg(not(target_arch = "wasm32"))]
+    UpdateReady {
+        build: u64,
+        exe: std::path::PathBuf,
+    },
     // File operations
     SaveGraph,
     LoadGraph,
@@ -474,6 +489,9 @@ pub enum NoticeTarget {
     /// A view of the CI page.
     #[cfg(not(target_arch = "wasm32"))]
     CiPage(crate::app::PageView),
+    /// The restart into a newer build.
+    #[cfg(not(target_arch = "wasm32"))]
+    Restart,
 }
 
 /// What one runner's CI views say.

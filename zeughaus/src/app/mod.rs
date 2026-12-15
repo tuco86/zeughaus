@@ -357,6 +357,12 @@ pub struct App {
     /// The parts of a restore file that wait for their tabs and panes.
     #[cfg(not(target_arch = "wasm32"))]
     pending_restore: Option<restore::PendingRestore>,
+    /// The release channel this editor follows (`editor.toml`).
+    #[cfg(not(target_arch = "wasm32"))]
+    channel: String,
+    /// The newer build this editor staged, which a restart starts.
+    #[cfg(not(target_arch = "wasm32"))]
+    update_exe: Option<std::path::PathBuf>,
 }
 
 impl App {
@@ -533,6 +539,10 @@ impl App {
             headless: false,
             #[cfg(not(target_arch = "wasm32"))]
             pending_restore: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            channel: prefs.channel,
+            #[cfg(not(target_arch = "wasm32"))]
+            update_exe: None,
         };
         // Without a runner this window edits a scratch document, and a fresh
         // one opens on a canvas rather than on an empty tab bar. A restore
@@ -1023,7 +1033,36 @@ impl App {
             self.theme.name(),
             self.workspace.placement,
             self.projects.open.iter().cloned().collect(),
+            &self.channel,
         );
+    }
+
+    /// Writes the restore file and closes the connections, then
+    /// `RestartExec` starts `exe`, else the binary this editor was started
+    /// from: the clean close of `CloseRequested` with a start in place of
+    /// the exit. A binary that is not there is never started: the window
+    /// keeps its connections instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restart(&mut self, exe: Option<std::path::PathBuf>) -> Task<Message> {
+        let Some(exe) = exe
+            .filter(|exe| exe.is_file())
+            .or_else(crate::restart::remembered)
+            .filter(|exe| exe.is_file())
+        else {
+            self.last_error = "restart failed: no binary of this editor to start".into();
+            return Task::none();
+        };
+        self.flush_pending();
+        let path = restore::path();
+        match restore::write(&path, &self.restore_state()) {
+            Ok(()) => Task::perform(crate::transport::shutdown(), move |()| {
+                Message::RestartExec { exe, restore: path }
+            }),
+            Err(e) => {
+                self.last_error = format!("restart failed: cannot write {}: {e}", path.display());
+                Task::none()
+            }
+        }
     }
 
     fn apply(&mut self, message: Message) -> Task<Message> {
@@ -1693,6 +1732,10 @@ impl App {
                     Some(crate::message::NoticeTarget::CiPage(view)) => {
                         return self.apply_page(Message::PageShow(view));
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Some(crate::message::NoticeTarget::Restart) => {
+                        return self.apply(Message::Restart);
+                    }
                     None => {}
                 }
             }
@@ -1854,28 +1897,27 @@ impl App {
             // window leaves the event loop spinning with nothing to draw.
             #[cfg(not(target_arch = "wasm32"))]
             Message::Exit => return iced::exit(),
-            // The same clean close as `CloseRequested`, with a restore file
-            // written first and an `exec` instead of the exit.
+            // A restart into the newest build this editor has.
+            #[cfg(not(target_arch = "wasm32"))]
+            Message::Restart => return self.restart(self.update_exe.clone()),
             #[cfg(unix)]
-            Message::Restart => {
-                self.flush_pending();
-                let path = restore::path();
-                match restore::write(&path, &self.restore_state()) {
-                    Ok(()) => {
-                        return Task::perform(crate::transport::shutdown(), move |()| {
-                            Message::RestartExec(path)
-                        });
-                    }
-                    Err(e) => {
-                        self.last_error =
-                            format!("restart failed: cannot write {}: {e}", path.display());
-                    }
-                }
-            }
-            #[cfg(unix)]
-            Message::RestartExec(path) => {
-                let e = crate::restart::exec(&path);
+            Message::Reinstalled => return self.restart(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            Message::RestartExec { exe, restore } => {
+                let e = crate::restart::exec(&exe, &restore);
                 self.last_error = format!("restart failed: {e}");
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Message::UpdateReady { build, exe } => {
+                self.update_exe = Some(exe);
+                self.raise(
+                    Some("update".into()),
+                    crate::notices::Severity::Info,
+                    format!("Build {build} is ready"),
+                    "Restart now to switch to it; the next start switches too.",
+                    true,
+                    Some(crate::message::NoticeTarget::Restart),
+                );
             }
             // One of a runner's own terminals, shown in a tab or killed.
             // The answer is the next workspace snapshot, so nothing about the
@@ -3248,7 +3290,12 @@ impl App {
         // Always subscribed, in a window and headless alike: without the
         // handler, SIGUSR1's default action ends the process.
         #[cfg(unix)]
-        subs.push(Subscription::run(crate::restart::sigusr1).map(|()| Message::Restart));
+        subs.push(Subscription::run(crate::restart::sigusr1).map(|()| Message::Reinstalled));
+        #[cfg(not(target_arch = "wasm32"))]
+        subs.push(crate::update::subscription(
+            self.ci_urls.first().cloned(),
+            self.channel.clone(),
+        ));
 
         // The library only auto-redraws for animated edges, not node borders.
         // While any node is in error, drive ~30fps redraws so its marching-ants

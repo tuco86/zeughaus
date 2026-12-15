@@ -38,7 +38,8 @@ use crate::config::{Shared, valid_name};
 use crate::manual;
 use crate::route::via_runner;
 use crate::runners::Runners;
-use crate::scheduler::{JobStatus, Pipeline, load_pipeline};
+use crate::scheduler::{JobStatus, Pipeline, Publish, load_pipeline};
+use crate::shelf::{Shelf, blob_heads};
 use crate::transport::principal_of;
 
 /// Time until the producer offers the manifest, and again until it starts
@@ -67,6 +68,14 @@ pub struct ArtifactService {
     /// and no budget.
     state_store: Arc<Store>,
     state_sets: PathBuf,
+    /// The channel releases (`Shelf::release`): kept by count only, as the
+    /// state store.
+    release_store: Arc<Store>,
+    release_sets: PathBuf,
+    /// Held while a release is linked into the release store and recorded,
+    /// and while that store is swept: a linked blob keeps the old mtime of
+    /// the artifact store's, so the sweep's grace would not cover it.
+    shelving: Mutex<()>,
     /// Bytes of compressed blobs the store may hold (`artifact_store_gb`).
     budget: u64,
     /// The fill in flight for a run, so concurrent consumers ask its
@@ -109,13 +118,20 @@ impl ArtifactService {
         let blobs = state_dir.join("ci/blobs");
         let store = Store::open(&blobs, true)
             .map_err(|e| format!("cannot open {}: {e}", blobs.display()))?;
-        let state_blobs = crate::state::blobs_dir(&state_dir);
-        let state_store = Store::open(&state_blobs, true)
-            .map_err(|e| format!("cannot open {}: {e}", state_blobs.display()))?;
+        let open = |dir: &Path| {
+            Store::open(dir, true)
+                .map(Arc::new)
+                .map_err(|e| format!("cannot open {}: {e}", dir.display()))
+        };
+        let state = Shelf::state(&state_dir);
+        let release = Shelf::release(&state_dir);
         Ok(ArtifactService {
             budget: config.get().artifact_store_gb << 30,
-            state_store: Arc::new(state_store),
-            state_sets: crate::state::sets_dir(&state_dir),
+            state_store: open(&state.blobs)?,
+            state_sets: state.sets,
+            release_store: open(&release.blobs)?,
+            release_sets: release.sets,
+            shelving: Mutex::new(()),
             sets: state_dir.join("ci/sets"),
             state_dir,
             config,
@@ -145,21 +161,27 @@ impl ArtifactService {
                 swept.bytes >> 20
             );
         }
-        // Versions go only by count (`state::record`) and by hand, so this
+        // Versions go only by count (`Shelf::record`) and by hand, so this
         // takes the blobs no kept version names and stale temp files.
-        let state = Retention {
+        let kept = Retention {
             keep: Duration::MAX,
             budget: u64::MAX,
             grace,
         };
-        let swept = zeughaus_blobs::sweep(&self.state_store, &self.state_sets, &state);
-        if swept.sets > 0 || swept.blobs > 0 {
-            eprintln!(
-                "[ci] state store: removed {} sets, {} blobs, {} MB",
-                swept.sets,
-                swept.blobs,
-                swept.bytes >> 20
-            );
+        for (what, store, sets) in [
+            ("state", &self.state_store, &self.state_sets),
+            ("release", &self.release_store, &self.release_sets),
+        ] {
+            let _shelving = (what == "release").then(|| lock(&self.shelving));
+            let swept = zeughaus_blobs::sweep(store, sets, &kept);
+            if swept.sets > 0 || swept.blobs > 0 {
+                eprintln!(
+                    "[ci] {what} store: removed {} sets, {} blobs, {} MB",
+                    swept.sets,
+                    swept.blobs,
+                    swept.bytes >> 20
+                );
+            }
         }
     }
 
@@ -281,6 +303,38 @@ impl ArtifactService {
         }
         filled?;
         read_set(&self.sets, run)?.ok_or_else(|| format!("the set of {run} is gone"))
+    }
+
+    /// Keeps the output set of `order.run` as build `order.number` of its
+    /// channel: filled from the producer when the artifact store lacks it,
+    /// its blobs linked (or copied) into the release store, then recorded on
+    /// the release shelf. Answers the build.
+    pub async fn publish(self: Arc<Self>, order: Publish) -> Result<u64, String> {
+        let manifest = self.ensure_stored(&order.run, &order.producer).await?;
+        let service = Arc::clone(&self);
+        let Publish {
+            repo,
+            channel,
+            number,
+            ..
+        } = order;
+        let line = format!("[ci] released {repo} {channel} build {number}");
+        tokio::task::spawn_blocking(move || {
+            let _shelving = lock(&service.shelving);
+            for head in blob_heads(&manifest) {
+                if !service.release_store.has(&head.root, head.size) {
+                    shelve(
+                        &service.store.path(&head.root),
+                        &service.release_store.path(&head.root),
+                    )?;
+                }
+            }
+            Shelf::release(&service.state_dir).record(&repo, &channel, number, &manifest)
+        })
+        .await
+        .map_err(|e| format!("the store failed: {e}"))??;
+        eprintln!("{line}");
+        Ok(number)
     }
 
     /// Asks `producer` for the set of `run` and waits until it is stored.
@@ -528,7 +582,8 @@ impl ArtifactService {
         version: u64,
     ) -> Result<SetManifest, String> {
         let (repo, _, _) = self.state_run(requester, run, name, false)?;
-        crate::state::read(&self.state_dir, &repo, name, version)?
+        Shelf::state(&self.state_dir)
+            .read(&repo, name, version)?
             .ok_or_else(|| format!("no version #{version} of state {name} in {repo}"))
     }
 
@@ -989,10 +1044,30 @@ async fn record_state(
 ) -> Result<(), String> {
     let (state_dir, repo, name) = (state_dir.to_owned(), repo.to_owned(), name.to_owned());
     tokio::task::spawn_blocking(move || {
-        crate::state::record(&state_dir, &repo, &name, number, &manifest)
+        Shelf::state(&state_dir).record(&repo, &name, number, &manifest)
     })
     .await
     .map_err(|e| format!("the store failed: {e}"))?
+}
+
+/// Puts the blob at `from` into another store at `to`: a hard link where
+/// both are on one filesystem, else a copy renamed into place.
+fn shelve(from: &Path, to: &Path) -> Result<(), String> {
+    if std::fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    // `tmp-*`: what a store's sweep takes for a file being received.
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = to.with_file_name(format!("tmp-{name}-{}", std::process::id()));
+    std::fs::copy(from, &tmp)
+        .and_then(|_| std::fs::rename(&tmp, to))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cannot copy {} to {}: {e}", from.display(), to.display())
+        })
 }
 
 /// A poisoned lock still holds a consistent map: every critical section is a
