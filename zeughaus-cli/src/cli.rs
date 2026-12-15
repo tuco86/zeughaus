@@ -164,6 +164,11 @@ pub enum Command {
         #[command(subcommand)]
         command: ClaudeCommand,
     },
+    /// The secrets of this terminal in OpenBao
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
     /// Signed release bundles
     Release {
         #[command(subcommand)]
@@ -1145,6 +1150,100 @@ pub enum ClaudeCommand {
     Token,
 }
 
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum SecretCommand {
+    /// List the names of this terminal's secrets.
+    ///
+    /// A zeughaus terminal reads its documents (ZEUGHAUS_SECRET_DOCUMENTS)
+    /// with its own token; elsewhere the documents of the checkout at the
+    /// working directory, or zeughaus/shell, as your user. Stdout: one line
+    /// per name, `<NAME> <document>`, sorted by name, the document the one
+    /// whose value wins; --json: [{"name": "...", "document": "..."}].
+    ///
+    /// Exit 3: none. Exit 4: no token, or no document readable.
+    ///
+    /// Example: zh secret list
+    List,
+    /// Print the value of one secret.
+    ///
+    /// Only inside the command that needs it: a value printed where an
+    /// agent reads it has to be rotated. Stdout: the value alone, without a
+    /// line end; --json: {"name", "document", "value"}.
+    ///
+    /// Exit 3: the name is in none of the documents. Exit 4: no token, or no
+    /// document readable.
+    ///
+    /// Example: cargo publish --token "$(zh secret get CRATES_IO_TOKEN)"
+    Get {
+        /// The secret's name
+        #[arg(value_parser = env_name)]
+        name: String,
+
+        /// Read it from this document only [default: the first that has it]
+        #[arg(long, value_name = "DOCUMENT")]
+        document: Option<String>,
+    },
+    /// Run a command with secrets in its environment.
+    ///
+    /// Each NAME is set under its own name, NAME=VAR sets it as VAR; --all
+    /// sets every name `list` shows that is a valid environment name,
+    /// before the named ones. No --json.
+    ///
+    /// Exit codes: COMMAND's own; 3 and 4 as `get` before COMMAND starts.
+    ///
+    /// Example: zh secret exec FORGEJO_NPM_TOKEN=NPM_TOKEN -- npm publish
+    Exec {
+        /// Set every secret under its own name
+        #[arg(long)]
+        all: bool,
+
+        /// NAME or NAME=VAR
+        #[arg(value_parser = binding, value_name = "NAME[=VAR]")]
+        names: Vec<String>,
+
+        /// The command and its arguments, after --
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// Store a secret, its value read from stdin.
+    ///
+    /// One trailing line end is stripped; a value over several lines is
+    /// refused (store it as base64 -w0). Writes act as your user, through
+    /// the AppRole files get-secret uses. Stdout: `<NAME> set in <document>
+    /// (version <n>)`; --json: {"name", "document", "version"}.
+    ///
+    /// Exit 4: no answer from OpenBao, or it refused.
+    ///
+    /// Example: read -rs v && printf %s "$v" | zh secret set NPM_TOKEN; unset v
+    Set {
+        /// The secret's name
+        #[arg(value_parser = env_name)]
+        name: String,
+
+        /// The document to store it in [default: the terminal's first]
+        #[arg(long, value_name = "DOCUMENT")]
+        document: Option<String>,
+    },
+    /// Delete a secret from a document.
+    ///
+    /// Writes act as your user. Stdout: `<NAME> deleted from <document>
+    /// (version <n>)`; --json: {"name", "document", "version"}.
+    ///
+    /// Exit 3: the name is not in that document. Exit 4: no answer from
+    /// OpenBao, or it refused.
+    ///
+    /// Example: zh secret delete NPM_TOKEN
+    Delete {
+        /// The secret's name
+        #[arg(value_parser = env_name)]
+        name: String,
+
+        /// The document to delete it from [default: the terminal's first]
+        #[arg(long, value_name = "DOCUMENT")]
+        document: Option<String>,
+    },
+}
+
 /// What a claim is on.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimKind {
@@ -1214,6 +1313,23 @@ fn grant(text: &str) -> Result<(String, Vec<String>), String> {
         return Err(wrong());
     }
     Ok((secret.trim().to_owned(), events))
+}
+
+/// An environment variable's name: `[A-Za-z_][A-Za-z0-9_]*`.
+fn env_name(text: &str) -> Result<String, String> {
+    if crate::secret::is_env_name(text) {
+        Ok(text.to_owned())
+    } else {
+        Err("a secret's name is letters, digits and _, not starting with a digit".to_owned())
+    }
+}
+
+/// `NAME` or `NAME=VAR`: a secret and the variable it is set as.
+fn binding(text: &str) -> Result<String, String> {
+    let (name, var) = crate::secret::split_binding(text);
+    env_name(name)?;
+    env_name(var)?;
+    Ok(text.to_owned())
 }
 
 #[cfg(test)]
@@ -1973,6 +2089,56 @@ mod tests {
             &["release", "stamp", "7"][..],
             &["release", "bundle", "--channel", "dev", "a.zip"][..],
             &["mcp"][..],
+        ] {
+            let error = refused(args);
+            assert_eq!(error.exit_code(), 2, "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn secret_commands_parse() {
+        assert_eq!(
+            command(&["secret", "get", "X"]),
+            Command::Secret {
+                command: SecretCommand::Get {
+                    name: "X".into(),
+                    document: None
+                }
+            }
+        );
+        assert_eq!(
+            command(&["secret", "exec", "A", "B=C", "--", "npm", "publish"]),
+            Command::Secret {
+                command: SecretCommand::Exec {
+                    all: false,
+                    names: vec!["A".into(), "B=C".into()],
+                    command: vec!["npm".into(), "publish".into()],
+                }
+            }
+        );
+        assert_eq!(
+            command(&["secret", "exec", "--all", "--", "env"]),
+            Command::Secret {
+                command: SecretCommand::Exec {
+                    all: true,
+                    names: Vec::new(),
+                    command: vec!["env".into()],
+                }
+            }
+        );
+        assert_eq!(
+            command(&["secret", "set", "X", "--document", "zeughaus/shell"]),
+            Command::Secret {
+                command: SecretCommand::Set {
+                    name: "X".into(),
+                    document: Some("zeughaus/shell".into())
+                }
+            }
+        );
+        for args in [
+            &["secret", "exec", "A"][..],
+            &["secret", "get", "1X"][..],
+            &["secret", "exec", "A=1B", "--", "env"][..],
         ] {
             let error = refused(args);
             assert_eq!(error.exit_code(), 2, "{args:?}: {error}");

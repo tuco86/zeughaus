@@ -7266,6 +7266,7 @@ dependencies = [
  "tokio",
  "toml",
  "weida",
+ "weida-openbao",
  "windows-sys 0.61.2",
  "zeughaus-blobs",
  "zeughaus-link",

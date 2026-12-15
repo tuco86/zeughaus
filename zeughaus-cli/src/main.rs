@@ -18,6 +18,7 @@ mod exit;
 mod hosts;
 mod maintain;
 mod release;
+mod secret;
 #[cfg(test)]
 mod sim;
 mod term;
@@ -97,6 +98,7 @@ fn main() -> ExitCode {
             ci::ask(&client, command).await
         }),
         Command::Claude { command } => claude::run(ci_url, state_dir, command, json),
+        Command::Secret { command } => return secret::run(command, json),
         Command::Release { command } => command.run().map_err(Failure::from),
         Command::Version => Ok(version()),
     };
