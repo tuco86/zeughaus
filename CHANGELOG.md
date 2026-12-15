@@ -923,6 +923,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before, so each task keeps the log of its last run only. Before, every
   run left a finished terminal with its log in memory, about ten more per
   hour on a host with a few tasks.
+- The daemon raises its soft limit of open files to the hard limit at start
+  (`[daemon] open files: soft limit <n> (was <m>)`), and gives the shims and
+  workers it starts the original one back. Every terminal holds about seven
+  descriptors of the daemon, so under launchd's 256 a macOS daemon stopped
+  starting shims (`Too many open files`) at a few dozen terminals.
 
 ## [0.2.1] - 2026-10-16
 

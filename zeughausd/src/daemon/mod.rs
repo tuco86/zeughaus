@@ -16,6 +16,8 @@ pub mod log;
 #[cfg(windows)]
 pub mod logon;
 pub mod net;
+#[cfg(unix)]
+pub mod nofile;
 pub mod release_source;
 pub mod router;
 #[cfg(windows)]
@@ -136,6 +138,8 @@ pub fn main(
     if service.is_some() {
         return service::run(serve);
     }
+    #[cfg(unix)]
+    nofile::raise();
     let stopped = run(&serve, Controls::Signals).and_then(|signal| match signal {
         Signal::Restart => restart(&serve.exe),
         Signal::Stop => Ok(()),
@@ -453,6 +457,7 @@ async fn signals(updated: &tokio::sync::Notify) -> Signal {
 fn restart(exe: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     eprintln!("[daemon] restarting");
+    nofile::restore();
     let e = std::process::Command::new(exe)
         .args(std::env::args_os().skip(1))
         .env(REEXEC_ENV, "1")

@@ -210,6 +210,7 @@ impl Spawner {
                 .map(|g| *g as libc::gid_t)
                 .collect::<Vec<_>>(),
         );
+        let nofile = super::nofile::original();
         if switch {
             command.env_clear();
             command
@@ -227,11 +228,16 @@ impl Spawner {
             }
         }
         // SAFETY: the closure runs in the forked child before exec and calls
-        // only async-signal-safe functions (setsid, fork, _exit, setgroups,
-        // setgid, setuid, chdir) on values prepared before the fork.
+        // only async-signal-safe functions (setsid, fork, _exit, setrlimit,
+        // setgroups, setgid, setuid, chdir) on values prepared before the
+        // fork.
         unsafe {
             command.pre_exec(move || {
                 libc::setsid();
+                // The limit the daemon raised for itself is not the child's.
+                if let Some(limit) = nofile {
+                    libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                }
                 // A session leader acquires the first terminal it opens as
                 // its controlling one; the grandchild is none, and is never
                 // the daemon's child, so a daemon that `exec`s itself cannot
