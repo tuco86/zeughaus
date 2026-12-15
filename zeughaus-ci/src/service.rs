@@ -151,10 +151,6 @@ fn announced_host(bind: SocketAddr) -> String {
 }
 
 fn serve(args: Args, state_dir: &Path) -> Result<std::convert::Infallible, String> {
-    let config = match CiConfig::load(state_dir)? {
-        Some(config) => Shared::new(config),
-        None => return Err("no ci.toml".to_owned()),
-    };
     std::fs::create_dir_all(state_dir)
         .map_err(|e| format!("cannot create {}: {e}", state_dir.display()))?;
     eprintln!("[ci] state dir {}", state_dir.display());
@@ -163,9 +159,15 @@ fn serve(args: Args, state_dir: &Path) -> Result<std::convert::Infallible, Strin
     let exe = std::env::current_exe();
     // A build on trial counts this start, and the one that failed to come up
     // too often is replaced by the previous build before anything is bound.
+    // Counted before `ci.toml` is read: a build that refuses it must be
+    // rolled back, not restarted forever.
     if let Ok(exe) = &exe {
         zeughaus_update::boot(state_dir, exe, zeughaus_update::Product::Ci);
     }
+    let config = match CiConfig::load(state_dir)? {
+        Some(config) => Shared::new(config),
+        None => return Err("no ci.toml".to_owned()),
+    };
 
     let secrets = Secrets::new(config.get().secrets.clone(), state_dir);
     match secrets::check(&secrets, &config.get()) {
