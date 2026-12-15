@@ -60,6 +60,7 @@ pub mod names;
 pub mod projects;
 pub mod route;
 pub mod runs;
+pub mod secrets;
 pub mod selector;
 pub mod ticket_text;
 pub mod worker;

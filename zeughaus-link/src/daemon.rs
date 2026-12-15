@@ -70,7 +70,7 @@ pub enum Placement {
     Project(String),
 }
 
-/// Which secret documents the shim merges into the child's environment.
+/// Which secret documents the terminal's OpenBao token reads (zeughaus_link::secrets).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecretDocs {
     None,
