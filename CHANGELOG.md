@@ -905,6 +905,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   job's log). Apple's `container image delete` and `prune` collect blobs no
   tag references yet, which made a parallel `container build` fail with
   exit 71.
+- Windows: an update no longer fails with `cannot remove
+  <binary>.previous.old: access denied` while a terminal of the build before
+  the previous one is still open. A running executable cannot be removed
+  there, so that build is moved aside under a name of its own and removed
+  by a later update once nothing runs from it.
 
 ## [0.2.1] - 2026-10-16
 

@@ -126,7 +126,7 @@ pub fn replace_aside(
     // The previous build stays until the new one is in place: a replace
     // that fails leaves both builds as they were.
     let older = sibling(previous, ".old");
-    remove(&older, dir).map_err(|e| format!("cannot remove {}: {e}", older.display()))?;
+    clear_older(&older, dir)?;
     let had_previous = previous.exists();
     if had_previous {
         std::fs::rename(previous, &older)
@@ -150,6 +150,32 @@ pub fn replace_aside(
     // tries again.
     let _ = remove(&older, dir);
     Ok(())
+}
+
+/// Clears the way for `older`, the build an earlier replace moved aside:
+/// removed, or, when a process still runs from it (a terminal's shim of that
+/// build: Windows refuses to remove a running executable but renames it),
+/// parked under a name of its own. Parked ones of earlier replaces go once
+/// nothing runs from them any more.
+fn clear_older(older: &Path, dir: bool) -> Result<(), String> {
+    if let (Some(parent), Some(name)) = (older.parent(), older.file_name()) {
+        let mut prefix = name.to_owned();
+        prefix.push(".");
+        let prefix = prefix.to_string_lossy().into_owned();
+        for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = remove(&entry.path(), dir);
+            }
+        }
+    }
+    let Err(e) = remove(older, dir) else {
+        return Ok(());
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let parked = sibling(older, &format!(".{}-{stamp}", std::process::id()));
+    std::fs::rename(older, &parked).map_err(|_| format!("cannot remove {}: {e}", older.display()))
 }
 
 /// Puts `<target>.previous` back in place of `target`. `Ok(false)` when there

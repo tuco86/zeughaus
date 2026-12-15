@@ -1169,6 +1169,48 @@ mod tests {
         }
 
         #[test]
+        fn an_older_build_a_process_still_runs_is_parked_not_in_the_way() {
+            let fx = Fixture::new("parked");
+            let target = fx.path("bin/zeughausd");
+            let staged = fx.path("bin/zeughausd.new");
+            let previous = previous_of(&target);
+            std::fs::write(&previous, "older runner").unwrap();
+            // What a shim of that build still runs from: removing fails, a
+            // rename does not, as for a running Windows executable.
+            let older = fx.path("bin/zeughausd.previous.old");
+            std::fs::create_dir_all(older.join("held")).unwrap();
+            std::fs::write(&staged, "new runner").unwrap();
+
+            replace_aside(&staged, &target, &previous, false).unwrap();
+            assert_eq!(fx.text("bin/zeughausd"), "new runner");
+            assert_eq!(fx.text("bin/zeughausd.previous"), "old runner");
+            let parked = |fx: &Fixture| -> Vec<PathBuf> {
+                std::fs::read_dir(fx.path("bin"))
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with("zeughausd.previous.old.")
+                    })
+                    .collect()
+            };
+            let held = parked(&fx);
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert!(held[0].join("held").is_dir());
+
+            // Once nothing runs from it, the next replace removes it.
+            std::fs::remove_dir_all(&held[0]).unwrap();
+            std::fs::write(&held[0], "older runner, no longer held").unwrap();
+            std::fs::write(&staged, "newer runner").unwrap();
+            replace_aside(&staged, &target, &previous, false).unwrap();
+            assert_eq!(fx.text("bin/zeughausd"), "newer runner");
+            assert!(parked(&fx).is_empty(), "{:?}", parked(&fx));
+        }
+
+        #[test]
         fn a_release_signed_by_another_key_installs_nothing() {
             let fx = Fixture::new("foreign");
             let archive = fx.archive(7);
