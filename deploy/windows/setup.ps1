@@ -56,6 +56,27 @@ Get-Process -Name 'zeughausd', 'zeughaus-runner', 'zeughaus-cli' -ErrorAction Si
     ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit(30000) | Out-Null }
 Remove-Item -Recurse -Force $bin -ErrorAction SilentlyContinue
 
+# What the worker's state directory kept for the old runner alone: its
+# listener's key and pinned URL, its own updater's records, the keys of
+# enlist.toml the worker refuses, and its listener's firewall rule.
+$workerState = Join-Path $Root 'state'
+$enlist = Join-Path $workerState 'enlist.toml'
+if (Test-Path $enlist) {
+    $kept = New-Object System.Collections.Generic.List[string]
+    $top = $true
+    foreach ($line in [IO.File]::ReadAllLines($enlist)) {
+        if ($line.StartsWith('[')) { $top = $false }
+        if ($top -and $line -match '^\s*(name|addresses)\s*=') { continue }
+        $kept.Add($line)
+    }
+    # UTF-8 without a byte order mark, as the file came.
+    [IO.File]::WriteAllLines($enlist, $kept)
+}
+foreach ($name in 'endpoint', 'runner.pem', 'update.toml', 'install.toml', 'updates') {
+    Remove-Item -Recurse -Force (Join-Path $workerState $name) -ErrorAction SilentlyContinue
+}
+Get-NetFirewallRule -DisplayName 'zeughaus-runner' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+
 # The service's directory, LocalSystem's and the administrators' alone (the
 # service sets the same at every start); what the boot task's daemon kept
 # moves there.
