@@ -92,8 +92,10 @@ impl Daemon {
 const WORKER_MISSING: Duration = Duration::from_secs(30);
 /// How often the workers' parks are looked at.
 const WORKER_CHECK: Duration = Duration::from_secs(5);
-/// Set in the environment of a daemon that `exec`ed itself: its workers
-/// still run and park again by themselves.
+/// Set by a daemon that `exec`s itself to its process id, which `exec`
+/// keeps: the new process's workers still run and park again by
+/// themselves. Another id is a value some other daemon's restart left in an
+/// environment this process inherited.
 const REEXEC_ENV: &str = "ZEUGHAUSD_REEXEC";
 
 /// What a daemon serves with.
@@ -108,6 +110,8 @@ pub struct Serve {
     /// This binary, resolved before anything can replace it: a restart
     /// executes this path.
     pub exe: PathBuf,
+    /// Whether this process is a daemon that `exec`ed itself.
+    pub reexec: bool,
 }
 
 /// `zeughausd serve`: `state_dir`, `config` and `service` are what
@@ -117,6 +121,11 @@ pub fn main(
     config_path: Option<PathBuf>,
     service: Option<String>,
 ) -> ExitCode {
+    let reexec = std::env::var(REEXEC_ENV).is_ok_and(|id| id == std::process::id().to_string());
+    // Out of the environment, so nothing the daemon starts inherits it: its
+    // workers and shims, and what runs in their terminals.
+    // SAFETY: this is the process's only thread yet.
+    unsafe { std::env::remove_var(REEXEC_ENV) };
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => {
@@ -133,6 +142,7 @@ pub fn main(
         state_dir,
         name,
         exe,
+        reexec,
     };
     #[cfg(windows)]
     if service.is_some() {
@@ -207,6 +217,7 @@ fn run(serve: &Serve, controls: Controls) -> Result<Signal, String> {
         config: config_path,
         name: service,
         exe,
+        reexec,
     } = serve;
     let root = *root;
     let own = users::current().ok_or("this process's user is not in the user database")?;
@@ -311,7 +322,7 @@ fn run(serve: &Serve, controls: Controls) -> Result<Signal, String> {
         root,
     )?;
     let _upstream = upstream::start(&daemon);
-    supervise_workers(&daemon);
+    supervise_workers(&daemon, *reexec);
     let updated = Arc::new(tokio::sync::Notify::new());
     match shared.config.ci.first() {
         Some(ci) => {
@@ -349,10 +360,9 @@ fn run(serve: &Serve, controls: Controls) -> Result<Signal, String> {
 }
 
 /// Starts each user's worker, and again when its parks have been missing
-/// for [`WORKER_MISSING`]. A daemon that `exec`ed itself waits that long
-/// first: its workers still run.
-fn supervise_workers(daemon: &Arc<Daemon>) {
-    let reexec = std::env::var_os(REEXEC_ENV).is_some();
+/// for [`WORKER_MISSING`]. A daemon that `exec`ed itself (`reexec`) waits
+/// that long first: its workers still run.
+fn supervise_workers(daemon: &Arc<Daemon>, reexec: bool) {
     for (name, host) in &daemon.users {
         let shared = Arc::clone(&daemon.shared);
         let key: Key = (name.clone(), Service::Worker);
@@ -460,7 +470,7 @@ fn restart(exe: &Path) -> Result<(), String> {
     nofile::restore();
     let e = std::process::Command::new(exe)
         .args(std::env::args_os().skip(1))
-        .env(REEXEC_ENV, "1")
+        .env(REEXEC_ENV, std::process::id().to_string())
         .exec();
     Err(format!("restart failed: {e}"))
 }

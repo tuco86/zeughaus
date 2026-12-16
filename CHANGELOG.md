@@ -928,6 +928,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workers it starts the original one back. Every terminal holds about seven
   descriptors of the daemon, so under launchd's 256 a macOS daemon stopped
   starting shims (`Too many open files`) at a few dozen terminals.
+- A daemon started from a terminal of a daemon that restarted itself starts
+  its worker at once again. The restart marked the new process through
+  `ZEUGHAUSD_REEXEC`, which every worker, shim and terminal of it
+  inherited, so such a daemon (a test daemon of a macOS CI job, nightly
+  #287) took itself for a restart and waited 30 s for a worker it never
+  started. The marker now names the restarted process's id and leaves the
+  daemon's environment at its start.
 
 ## [0.2.1] - 2026-10-16
 
