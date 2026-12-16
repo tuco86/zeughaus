@@ -60,7 +60,8 @@ open but none may create an instance of), or as one user for that user
 alone (the `desktop` and `macos` profiles: state `<state-dir>/zeughausd` of
 the user's state directory, socket `<state>/sock`; on Windows the pipe
 `zeughausd-<user>-<hash of the state directory>`, which that user alone may
-open). `zeughausd.toml` in its state directory
+open; `serve --user-mode` runs such a daemon as root too, the only user of
+a container). `zeughausd.toml` in its state directory
 (`daemon/config.rs`, unknown keys refused; a missing file serves the local
 user alone) names the host's `alias` (the hostname by default), `listen`
 (QUIC addresses for direct dials), `announce` (the addresses a CI tells
@@ -780,7 +781,7 @@ results keyed by (pin, tier, sequence).
 | what | where |
 |---|---|
 | hosts to reach | this machine's daemon by its `local.json` (`/var/lib/zeughausd/local.json` or on Windows `%ProgramData%\zeughausd\local.json`, else `<state-dir>/zeughausd/local.json`), direct daemon URLs in `remotes = ["weida://..."]` and CIs in `ci = [..]` of `<state-dir>/zeughaus.toml`, and the hosts the CIs list; the editor re-reads the files when they change. A graph lives on the worker it was created on and in that user's `<state-dir>/graphs/<id>.zgh` |
-| a host's daemon | `zeughausd serve [--state-dir D] [--config F] [--service NAME]`; its state directory is `/var/lib/zeughausd` as root, `%ProgramData%\<NAME>` as the Windows service `NAME`, else `<state-dir>/zeughausd`, and holds `zeughausd.toml` (section 1), `host.pem`, `local.json`, `zeughausd.lock`, a user daemon's `sock`, the Windows service's `zeughausd.log` and `share\maintain.toml`, and per user `users/<user>/workspace.json` |
+| a host's daemon | `zeughausd serve [--state-dir D] [--config F] [--service NAME \| --user-mode]`; its state directory is `/var/lib/zeughausd` as root without `--user-mode`, `%ProgramData%\<NAME>` as the Windows service `NAME`, else `<state-dir>/zeughausd`, and holds `zeughausd.toml` (section 1), `host.pem`, `local.json`, `zeughausd.lock`, a user daemon's `sock`, the Windows service's `zeughausd.log` and `share\maintain.toml`, and per user `users/<user>/workspace.json` |
 | credentials | `<state-dir>` is `ZEUGHAUS_STATE_DIR`, else `$XDG_STATE_HOME/zeughaus`, else `~/.local/state/zeughaus` (`%LOCALAPPDATA%\zeughaus\state` on Windows; a root daemon takes a user's from the user's home, the Windows service from the environment of the user's logon). `client.pem` there is what the user's editor, `zh` and the omp plugin's CI tools present: a host lets it in through `[[allow]]`, a CI through its certificate under the CI's `clients/` |
 | editor preferences | `<state-dir>/editor.toml` (`theme`, `tabs`, `projects`, and `channel`, the release channel the editor updates itself from, `dev` when absent), written by the editor when they change; `<state-dir>/themes/*.toml` are WezTerm colour schemes offered as themes by file name |
 | capture backend | the portal is used when `WAYLAND_DISPLAY` is set |

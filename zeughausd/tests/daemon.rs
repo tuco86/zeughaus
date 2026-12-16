@@ -1,4 +1,5 @@
-//! The host daemon through the built binary, in user mode: it starts its
+//! The host daemon through the built binary, in user mode (`--user-mode`,
+//! also where the tests run as root, as in a container): it starts its
 //! user's worker, starts a terminal's shim as a run asks it to, masks the
 //! run's secrets in the log, answers the run's end, and routes a viewer to
 //! the shim and a client to the worker. On unix over its socket, on Windows
@@ -133,11 +134,11 @@ mod io {
         }
     }
 
-    /// A daemon serving the state directory `dir`, whose worker keeps its
-    /// state in `dir` too.
+    /// A daemon serving the state directory `dir` for the user the test runs
+    /// as, whose worker keeps its state in `dir` too.
     fn daemon(dir: &Path) -> Child {
         Command::new(env!("CARGO_BIN_EXE_zeughausd"))
-            .args(["serve", "--state-dir"])
+            .args(["serve", "--user-mode", "--state-dir"])
             .arg(dir.join("zeughausd"))
             // The worker's state directory is the user's, which this names.
             .env("ZEUGHAUS_STATE_DIR", dir)

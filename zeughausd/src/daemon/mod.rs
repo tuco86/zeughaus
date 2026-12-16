@@ -115,11 +115,13 @@ pub struct Serve {
 }
 
 /// `zeughausd serve`: `state_dir`, `config` and `service` are what
-/// `--state-dir`, `--config` and `--service` named.
+/// `--state-dir`, `--config` and `--service` named; `user_mode`, given by
+/// `--user-mode`, serves this process's user alone even as root.
 pub fn main(
     state_dir: Option<PathBuf>,
     config_path: Option<PathBuf>,
     service: Option<String>,
+    user_mode: bool,
 ) -> ExitCode {
     let reexec = std::env::var(REEXEC_ENV).is_ok_and(|id| id == std::process::id().to_string());
     // Out of the environment, so nothing the daemon starts inherits it: its
@@ -133,7 +135,7 @@ pub fn main(
             return ExitCode::FAILURE;
         }
     };
-    let root = users::is_root();
+    let root = !user_mode && users::is_root();
     let name = service.clone().unwrap_or_else(|| SERVICE.to_owned());
     let state_dir = state_dir.unwrap_or_else(|| default_state_dir(root, &name));
     let serve = Serve {

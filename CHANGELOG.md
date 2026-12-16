@@ -18,8 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run as), on systemd each worker and shim in the user's own manager; on
   Windows the service `zeughausd` (LocalSystem, `install windows`) does the
   same, logging each user on without a password (S4U, the right "Log on as
-  a batch job"); otherwise it serves the user it runs as. Clients on the
-  machine find it through `local.json` in its state directory.
+  a batch job"); otherwise, and as root with `serve --user-mode`, it
+  serves the user it runs as. Clients on the machine find it through
+  `local.json` in its state directory.
 
 - Terminals record with kraxn. A shim holds the PTY and the terminal's log
   in memory, outlives restarts of the daemon and the worker, and serves

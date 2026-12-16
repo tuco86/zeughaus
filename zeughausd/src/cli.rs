@@ -38,6 +38,10 @@ pub(crate) enum Command {
         /// Runs as the Windows service of this name.
         #[arg(long, value_name = "NAME")]
         service: Option<String>,
+        /// Serves the user it runs as alone, on `<state-dir>/sock`, also as
+        /// root: the only user of a container, a test's daemon.
+        #[arg(long, conflicts_with = "service")]
+        user_mode: bool,
     },
     /// Installs the unpacked release on this host as one of the ways the daemon runs.
     Install(crate::install::Request),
@@ -79,7 +83,11 @@ pub fn run() -> ExitCode {
     }
     let Cli { state_dir, command } = Cli::parse();
     match command {
-        Command::Serve { config, service } => {
+        Command::Serve {
+            config,
+            service,
+            user_mode,
+        } => {
             if cfg!(not(windows)) && service.is_some() {
                 Cli::command()
                     .error(
@@ -88,7 +96,7 @@ pub fn run() -> ExitCode {
                     )
                     .exit();
             }
-            crate::daemon::main(state_dir, config, service)
+            crate::daemon::main(state_dir, config, service, user_mode)
         }
         Command::Shim { terminal, connect } => crate::shim::main(terminal, connect),
         // The installed daemon follows the release channel and owns the
@@ -182,11 +190,25 @@ mod tests {
     fn serve_takes_its_config_and_service_and_the_state_dir_anywhere() {
         let cli = parse(&["serve", "--config", "/c.toml", "--state-dir", "/s"]).unwrap();
         assert_eq!(cli.state_dir.as_deref(), Some(Path::new("/s")));
-        let Command::Serve { config, service } = cli.command else {
+        let Command::Serve {
+            config,
+            service,
+            user_mode,
+        } = cli.command
+        else {
             panic!("{:?}", cli.command)
         };
         assert_eq!(config.as_deref(), Some(Path::new("/c.toml")));
         assert_eq!(service, None);
+        assert!(!user_mode);
+        assert!(matches!(
+            parse(&["serve", "--user-mode"]).unwrap().command,
+            Command::Serve {
+                user_mode: true,
+                ..
+            }
+        ));
+        assert!(parse(&["serve", "--user-mode", "--service", "zeughausd"]).is_err());
         let cli = parse(&["--state-dir", "/s", "serve", "--service", "zeughausd-try"]).unwrap();
         assert_eq!(cli.state_dir.as_deref(), Some(Path::new("/s")));
         assert!(matches!(
