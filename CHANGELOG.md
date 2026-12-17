@@ -848,6 +848,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Windows: what a host job or maintenance task leaves running gets 5 s to
+  end by itself before its job object ends it. `rustup update` replaces
+  itself there from a helper that copies the new `rustup.exe` once rustup
+  has exited; `timeout` ended the helper with rustup, mid-copy, which left
+  `rustup.exe` empty and every cargo and rustc proxy failing with "not a
+  valid application" (wohnzimmer, rustup 1.29.4; griasdi dev #857).
+
 - Windows: a terminal whose child exited closes its pseudo console. ConPTY
   keeps its output open until then, so the reader never ended and every
   terminal the runner ever ran left a `conhost.exe` behind (wohnzimmer had

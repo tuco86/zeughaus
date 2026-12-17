@@ -1286,9 +1286,10 @@ it starts the job:
   `launch.sh` and `inner.sh`: the same checkout, the secrets dot-sourced from
   `env.ps1` and deleted, the job under `timeout`, whose job object ends the
   whole process tree at the deadline with 124 and when the launcher ends (a
-  closed terminal signals nothing on Windows), and the script's exit code is
-  the job's. A run a restarted worker finds no terminal for is recorded as
-  killed.
+  closed terminal signals nothing on Windows), and what the script left
+  running 5 s after its exit (a self-updater's helper gets to finish), and
+  the script's exit code is the job's. A run a restarted worker finds no
+  terminal for is recorded as killed.
 - **Container:** `podman run --rm -it` with the workspace at `/work` and the
   inputs read-only. On macOS the engine is Apple's `container` instead
   (`stage::Engine`, chosen by the host OS, no setting): the launcher runs

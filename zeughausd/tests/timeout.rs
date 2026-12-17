@@ -140,4 +140,76 @@ mod io {
             "the sleep {pid} that ignores TERM outlived the deadline"
         );
     }
+
+    /// Whether process `pid` is gone within `within`. One that is not is
+    /// killed, so a failing test leaves nothing behind.
+    #[cfg(windows)]
+    fn ended_within(pid: &str, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        let alive = format!("if (Get-Process -Id {pid} -ErrorAction Ignore) {{ exit 1 }}");
+        loop {
+            let gone = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &alive])
+                .status()
+                .expect("run powershell")
+                .success();
+            if gone {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                let _ = Command::new("taskkill").args(["/F", "/PID", pid]).status();
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// rustup's self-update on Windows: a helper finishes the work after the
+    /// program exited, and must not be killed with it.
+    #[test]
+    #[cfg(windows)]
+    fn a_helper_left_behind_finishes_before_the_run_ends() {
+        let marker =
+            std::env::temp_dir().join(format!("zeughaus-timeout-helper-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!(
+            "Start-Process powershell -NoNewWindow -ArgumentList '-NoProfile -Command \
+             \"Start-Sleep -Milliseconds 1500; Set-Content -LiteralPath ''{}'' done\"'",
+            marker.display()
+        );
+        let status = runner()
+            .args(["timeout", "30", "--"])
+            .args(shell(&script))
+            .status()
+            .expect("run the runner");
+        let finished = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(status.code(), Some(0));
+        assert!(finished, "the helper was ended before it wrote its file");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_leftover_that_does_not_end_is_ended_after_its_grace() {
+        let started = Instant::now();
+        let output = runner()
+            .args(["timeout", "60", "--"])
+            .args(shell(
+                "(Start-Process powershell -NoNewWindow -PassThru \
+                 -ArgumentList '-NoProfile -Command Start-Sleep 6013').Id",
+            ))
+            .output()
+            .expect("run the runner");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "took {:?}",
+            started.elapsed()
+        );
+        let pid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        assert!(
+            ended_within(&pid, Duration::from_secs(5)),
+            "the leftover {pid} outlived its grace"
+        );
+    }
 }

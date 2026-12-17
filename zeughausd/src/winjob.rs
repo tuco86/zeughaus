@@ -14,8 +14,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -71,6 +72,24 @@ impl Job {
     pub fn terminate(&self, code: u32) {
         // SAFETY: the job handle is open.
         unsafe { TerminateJobObject(self.raw(), code) };
+    }
+
+    /// How many processes the job holds now; 0 when it cannot be asked, so
+    /// that nobody waits for a job they cannot see.
+    pub fn active_processes(&self) -> u32 {
+        // SAFETY: a plain-data struct of integers, valid when zeroed.
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the pointer and size describe `info`, which outlives the call.
+        let asked = unsafe {
+            QueryInformationJobObject(
+                self.raw(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if asked == 0 { 0 } else { info.ActiveProcesses }
     }
 
     fn raw(&self) -> HANDLE {

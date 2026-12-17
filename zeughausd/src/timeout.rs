@@ -14,9 +14,13 @@
 //! do.
 //!
 //! On Windows the child runs in a job object, which has no gentle stop: the
-//! deadline terminates every process in it with 124. The job also ends with
-//! this process and with the launcher that started it, so a run that is
-//! killed takes its build with it.
+//! deadline terminates every process in it with 124. Once the child has
+//! exited, what it left in the job has `SETTLE` to end by itself before the
+//! job ends it: no process can leave a job the way a unix helper leaves its
+//! group (`setsid`), and Windows self-updaters such as rustup's finish from
+//! a helper that waits for the program to exit. The job also ends with this
+//! process and with the launcher that started it, so a run that is killed
+//! takes its build with it.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -24,6 +28,13 @@ use std::time::{Duration, Instant};
 /// How often the child is looked at. A deadline is seconds at the least, so
 /// this is latency nobody can perceive.
 const POLL: Duration = Duration::from_millis(20);
+
+/// How long what the child left in its job has to end by itself once the
+/// child exited. rustup cannot replace its own running binary on Windows: a
+/// helper copies the new one over it after rustup exited, and a helper killed
+/// then leaves `rustup.exe` empty and every cargo and rustc proxy broken.
+#[cfg(windows)]
+const SETTLE: Duration = Duration::from_secs(5);
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -221,6 +232,13 @@ pub fn run(request: &Request) -> i32 {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let until = deadline.min(Instant::now() + SETTLE);
+                while job.active_processes() != 0
+                    && Instant::now() < until
+                    && !launcher.as_ref().is_some_and(winjob::has_exited)
+                {
+                    std::thread::sleep(POLL);
+                }
                 // An NTSTATUS such as 0xC0000005 does not fit an exit code
                 // of this process; it stays a failure.
                 return if timed_out {
